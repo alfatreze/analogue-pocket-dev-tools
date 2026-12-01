@@ -6,12 +6,15 @@ use apdt_core::{
     image_convert,
     mcp::{self, McpCallbacks},
     mcp_http::{self, McpHttpConfig, McpHttpServer},
-    openfpga_submit, package_editor, screenshots, taud,
+    openfpga_submit, package_editor, screenshots,
+    skill_kb::{self, SkillGitHubApi},
+    taud,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    env, fs, io,
+    env, fs,
+    io::{self, Read as _},
     path::Path,
     process::{Command, ExitCode},
     thread,
@@ -613,7 +616,16 @@ fn run_auth(args: &[String], json: bool) -> Result<(), String> {
                         };
                         github_oauth::write_stored_auth(&cfg_dir, &auth)
                             .map_err(|e| e.to_string())?;
-                        return emit(json, &auth, || format!("Signed in to GitHub as @{login}"));
+                        let redacted = json!({
+                            "connected": true,
+                            "method": auth.method,
+                            "login": auth.login,
+                            "name": auth.name,
+                            "avatar_url": auth.avatar_url,
+                        });
+                        return emit(json, &redacted, || {
+                            format!("Signed in to GitHub as @{login}")
+                        });
                     }
                 }
             }
@@ -629,9 +641,124 @@ fn run_auth(args: &[String], json: bool) -> Result<(), String> {
     }
 }
 
+fn resolve_cli_github_token() -> Option<String> {
+    let cfg_dir = github_oauth::default_config_dir();
+    if let Some(saved) = github_oauth::read_stored_auth(&cfg_dir)
+        && !saved.token.trim().is_empty()
+    {
+        return Some(saved.token);
+    }
+    if let Ok(out) = Command::new("gh").args(["auth", "token"]).output()
+        && out.status.success()
+    {
+        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
+}
+
+struct CliSkillGitHub {
+    token: Option<String>,
+}
+
+impl SkillGitHubApi for CliSkillGitHub {
+    fn get_json(&self, url: &str) -> Result<Value, TauError> {
+        let mut req = http_agent()
+            .get(url)
+            .header("User-Agent", "analogue-pocket-dev-tools/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28");
+        if let Some(tok) = self.token.as_deref().filter(|s| !s.is_empty()) {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| tau_err(ErrorCode::Io, format!("GitHub request failed: {e}")))?;
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| tau_err(ErrorCode::Io, e.to_string()))?;
+        serde_json::from_str(&body).map_err(|e| tau_err(ErrorCode::Json, e.to_string()))
+    }
+
+    fn post_json(&self, url: &str, payload: Value) -> Result<Value, TauError> {
+        github_post_json(url, self.token.as_deref(), payload).map_err(|e| tau_err(ErrorCode::Io, e))
+    }
+
+    fn put_json(&self, url: &str, payload: Value) -> Result<Value, TauError> {
+        let tok = self
+            .token
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                tau_err(
+                    ErrorCode::InstallRefused,
+                    "No linked GitHub account found. Run `apdt auth login` or connect GitHub inside the desktop app first.",
+                )
+            })?;
+        let raw =
+            serde_json::to_vec(&payload).map_err(|e| tau_err(ErrorCode::Json, e.to_string()))?;
+        let mut resp = http_agent()
+            .put(url)
+            .header("User-Agent", "analogue-pocket-dev-tools/0.1")
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", &format!("Bearer {tok}"))
+            .header("Content-Type", "application/json")
+            .send(&raw)
+            .map_err(|e| tau_err(ErrorCode::Io, format!("GitHub PUT failed: {e}")))?;
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| tau_err(ErrorCode::Io, e.to_string()))?;
+        serde_json::from_str(&body).map_err(|e| tau_err(ErrorCode::Json, e.to_string()))
+    }
+
+    fn download_bytes(&self, url: &str) -> Result<Vec<u8>, TauError> {
+        let mut req = http_agent()
+            .get(url)
+            .header("User-Agent", "analogue-pocket-dev-tools/0.1");
+        if let Some(tok) = self.token.as_deref().filter(|s| !s.is_empty()) {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let mut resp = req
+            .call()
+            .map_err(|e| tau_err(ErrorCode::Io, format!("Download failed: {e}")))?;
+        let mut buf = Vec::new();
+        resp.body_mut()
+            .as_reader()
+            .take(32 << 20)
+            .read_to_end(&mut buf)
+            .map_err(|e| tau_err(ErrorCode::Io, e.to_string()))?;
+        Ok(buf)
+    }
+}
+
 fn run_mcp(args: &[String]) -> Result<(), String> {
     let callbacks = McpCallbacks {
         submit_openfpga_core: Some(Box::new(submit_openfpga_core_from_host)),
+        sync_skill: Some(Box::new(|force: bool, check_only: bool| {
+            let root = skill_kb::default_skill_root();
+            let api = CliSkillGitHub {
+                token: resolve_cli_github_token(),
+            };
+            let outcome = skill_kb::sync_from_github(&root, &api, force, check_only)?;
+            serde_json::to_value(outcome).map_err(|e| tau_err(ErrorCode::Json, e.to_string()))
+        })),
+        submit_skill_pr: Some(Box::new(|id: &str| {
+            let token = resolve_cli_github_token().ok_or_else(|| {
+                tau_err(
+                    ErrorCode::InstallRefused,
+                    "No linked GitHub account found. Run `apdt auth login` or connect GitHub inside the desktop app first.",
+                )
+            })?;
+            let root = skill_kb::default_skill_root();
+            let api = CliSkillGitHub { token: Some(token) };
+            let outcome = skill_kb::submit_learning_pr(&root, &api, id)?;
+            serde_json::to_value(outcome).map_err(|e| tau_err(ErrorCode::Json, e.to_string()))
+        })),
         skill_root: None,
     };
     if flag(args, "--http") {
@@ -646,8 +773,17 @@ fn run_mcp(args: &[String]) -> Result<(), String> {
                 .map_err(|_| format!("invalid --port '{raw}'"))?,
             None => mcp_http::DEFAULT_PORT,
         };
+        let auth_token = value(args, "--token").map(str::to_string).or_else(|| {
+            env::var("APDT_MCP_TOKEN")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
         let server = McpHttpServer::start(
-            McpHttpConfig { host, port },
+            McpHttpConfig {
+                host,
+                port,
+                auth_token,
+            },
             Some(std::sync::Arc::new(callbacks)),
         )
         .map_err(|e| e.to_string())?;
@@ -656,6 +792,11 @@ fn run_mcp(args: &[String]) -> Result<(), String> {
             "apdt MCP HTTP server listening on {} (health: http://{}:{}/health)",
             snap.url, snap.host, snap.port
         );
+        if snap.auth_required
+            && let Some(tok) = snap.auth_token.as_deref()
+        {
+            eprintln!("Authorization required: Bearer {tok}");
+        }
         loop {
             thread::sleep(Duration::from_secs(3600));
         }

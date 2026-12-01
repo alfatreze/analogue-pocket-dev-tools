@@ -13,10 +13,11 @@ let mockMcpPort = 41737;
 let mockMcpExposeLan = false;
 let mockMcpAutoStart = true;
 let mockRunInBackground = true;
+let mockAppAutoUpdate = true;
 const mockMcpClients = [
-  { id: 'antigravity', name: 'Antigravity', config_path: '/Users/dev/.gemini/antigravity/mcp_config.json', exists: true, parent_exists: true, status: 'not_configured', configured_url: null as string | null },
-  { id: 'claude-desktop', name: 'Claude Desktop', config_path: '/Users/dev/Library/Application Support/Claude/claude_desktop_config.json', exists: false, parent_exists: true, status: 'not_configured', configured_url: null as string | null },
-  { id: 'cursor', name: 'Cursor', config_path: '/Users/dev/.cursor/mcp.json', exists: false, parent_exists: false, status: 'not_configured', configured_url: null as string | null },
+  { id: 'antigravity', name: 'Antigravity', config_path: '/Users/dev/.gemini/antigravity/mcp_config.json', exists: true, parent_exists: true, supports_http: true, status: 'not_configured', configured_url: null as string | null },
+  { id: 'claude-desktop', name: 'Claude Desktop', config_path: '/Users/dev/Library/Application Support/Claude/claude_desktop_config.json', exists: false, parent_exists: true, supports_http: false, status: 'not_configured', configured_url: null as string | null },
+  { id: 'cursor', name: 'Cursor', config_path: '/Users/dev/.cursor/mcp.json', exists: false, parent_exists: false, supports_http: true, status: 'not_configured', configured_url: null as string | null },
 ];
 let mockSkillAutoUpdate = true;
 let mockSkillSha = 'a1b2c3d4e5f60123456789';
@@ -152,6 +153,8 @@ const mockMcpStatus = () => ({
   port: mockMcpPort,
   url: `http://127.0.0.1:${mockMcpPort}/mcp`,
   expose_lan: mockMcpExposeLan,
+  auth_required: mockMcpExposeLan,
+  auth_token: mockMcpExposeLan ? 'mock-lan-bearer-token-0123456789abcdef' : null,
   auto_start: mockMcpAutoStart,
   started_at: mockMcpRunning ? 1796144000 : 0,
   request_count: mockMcpRunning ? 2 : 0,
@@ -204,6 +207,7 @@ export function installDevMock(): void {
             mcp_expose_lan: mockMcpExposeLan,
             mcp_port: mockMcpPort,
             skill_auto_update: mockSkillAutoUpdate,
+            app_auto_update: mockAppAutoUpdate,
             run_in_background: mockRunInBackground,
             recent_cards: ['/Volumes/POCKET_DEV'],
           };
@@ -622,7 +626,13 @@ export function installDevMock(): void {
         case 'skill_learning_save': {
           const draft = (args.draft as Record<string, unknown>) ?? {};
           const id = String(draft.id || `learn-${Date.now()}`);
-          const saved = { ...draft, id, created_at: draft.created_at || 1796144000, created_by: draft.created_by || 'user' };
+          const saved = {
+            local_only: false,
+            ...draft,
+            id,
+            created_at: draft.created_at || 1796144000,
+            created_by: draft.created_by || 'user',
+          };
           const idx = mockLearnings.findIndex((x) => x.id === id);
           if (idx >= 0) mockLearnings[idx] = saved;
           else mockLearnings = [saved, ...mockLearnings];
@@ -642,6 +652,9 @@ export function installDevMock(): void {
         case 'skill_learning_submit_pr': {
           const idx = mockLearnings.findIndex((x) => x.id === args.id);
           const item: Record<string, unknown> = idx >= 0 ? { ...mockLearnings[idx] } : { id: String(args.id) };
+          if (item.local_only) {
+            throw new Error('Draft is marked local_only and cannot be submitted as a public Pull Request.');
+          }
           item.pr_number = 77;
           item.pr_url = 'https://github.com/alfatreze/analogue-pocket-dev-skill/pull/77';
           item.assigned_kb_id = 'KB-261';
@@ -654,8 +667,68 @@ export function installDevMock(): void {
             learning: item,
           };
         }
+        case 'plugin:event|listen':
+          return 1;
+        case 'plugin:event|unlisten':
+          return null;
         case 'open_external_url':
           return null;
+        case 'app_update_status':
+          return {
+            current_version: '0.2.0',
+            latest_version: '0.2.0',
+            update_available: false,
+            auto_check: mockAppAutoUpdate,
+            release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
+            release_title: 'Analogue Pocket Dev Tools v0.2.0',
+            release_notes: 'Running the latest release.',
+            published_at: '',
+            asset_name: 'Analogue Pocket Dev Tools_0.2.0_aarch64.dmg',
+            asset_size: 18_500_000,
+            can_install_in_place: true,
+            checked_at: 1796144000,
+            error: null,
+          };
+        case 'app_update_check':
+          return {
+            current_version: '0.2.0',
+            latest_version: '0.2.0',
+            update_available: false,
+            auto_check: mockAppAutoUpdate,
+            release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
+            release_title: 'Analogue Pocket Dev Tools v0.2.0',
+            release_notes: 'You are on the latest available release.',
+            published_at: '2026-12-01T20:00:00Z',
+            asset_name: 'Analogue Pocket Dev Tools_0.2.0_aarch64.dmg',
+            asset_size: 18_500_000,
+            can_install_in_place: true,
+            checked_at: 1796144100,
+            error: null,
+          };
+        case 'app_update_set_auto_check':
+          mockAppAutoUpdate = Boolean(args.enabled);
+          return {
+            current_version: '0.2.0',
+            latest_version: '0.2.0',
+            update_available: false,
+            auto_check: mockAppAutoUpdate,
+            release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
+            release_title: 'Analogue Pocket Dev Tools v0.2.0',
+            release_notes: '',
+            published_at: '',
+            asset_name: null,
+            asset_size: null,
+            can_install_in_place: true,
+            checked_at: 1796144100,
+            error: null,
+          };
+        case 'app_update_install':
+          return {
+            installed_in_place: false,
+            relaunching: false,
+            downloaded_path: null,
+            message: 'Already on latest version v0.2.0.',
+          };
         default:
           return null;
       }

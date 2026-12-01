@@ -8,23 +8,25 @@
 use crate::{
     ErrorCode, TauError, build_series, builder, builds, card_role, core_install, core_lint,
     core_package::Limits,
-    diag, diagnostics,
+    device, diag, diagnostics,
     icon::Fit,
     image_convert::{self, ImageSlot},
     inspect_card, menu_symptoms, openfpga_submit,
     package_editor::{self, PackagePatch, ScaffoldSpec},
+    quartus_report::{self, QuartusReportInput},
     skill_kb::{self, LearningDraft, LearningKind},
     taud,
 };
 use serde_json::{Map, Value, json};
 use std::{
     env, fs,
-    io::{self, BufRead, Write},
-    path::{Path, PathBuf},
+    io::{self, BufRead, Read as _, Write},
+    path::{Component, Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub const PROTOCOL_VERSION: &str = "2024-11-05";
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_NAME: &str = "analogue-pocket-dev-tools";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -32,11 +34,15 @@ const LIBRARY_PLATFORMS_JSON: &str = include_str!("../data/library_platforms.jso
 
 type SubmitCallback =
     Box<dyn Fn(&openfpga_submit::SubmissionDraft) -> Result<Value, TauError> + Send + Sync>;
+type SyncSkillCallback = Box<dyn Fn(bool, bool) -> Result<Value, TauError> + Send + Sync>;
+type SubmitSkillPrCallback = Box<dyn Fn(&str) -> Result<Value, TauError> + Send + Sync>;
 
 /// Host callbacks and environment configuration injected by CLI/app binaries.
 #[derive(Default)]
 pub struct McpCallbacks {
     pub submit_openfpga_core: Option<SubmitCallback>,
+    pub sync_skill: Option<SyncSkillCallback>,
+    pub submit_skill_pr: Option<SubmitSkillPrCallback>,
     pub skill_root: Option<PathBuf>,
 }
 
@@ -101,11 +107,17 @@ fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn json_tool_ok<T: serde::Serialize>(data: &T) -> Result<Value, TauError> {
-    let text = serde_json::to_string_pretty(data)
-        .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+    let text =
+        serde_json::to_string(data).map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+    let val =
+        serde_json::to_value(data).map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+    let structured = match val {
+        Value::Object(_) => val,
+        other => json!({ "value": other }),
+    };
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
-        "structuredContent": data,
+        "structuredContent": structured,
         "isError": false
     }))
 }
@@ -117,11 +129,251 @@ fn json_tool_err(msg: impl Into<String>) -> Value {
     })
 }
 
-fn tool_def(name: &str, description: &str, input_schema: Value) -> Value {
+struct ToolHints {
+    title: &'static str,
+    read_only: bool,
+    destructive: bool,
+    idempotent: bool,
+    open_world: bool,
+}
+
+impl ToolHints {
+    const fn read_only(title: &'static str) -> Self {
+        Self {
+            title,
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        }
+    }
+
+    const fn write(title: &'static str, idempotent: bool) -> Self {
+        Self {
+            title,
+            read_only: false,
+            destructive: false,
+            idempotent,
+            open_world: false,
+        }
+    }
+
+    const fn destructive(title: &'static str, idempotent: bool, open_world: bool) -> Self {
+        Self {
+            title,
+            read_only: false,
+            destructive: true,
+            idempotent,
+            open_world,
+        }
+    }
+}
+
+fn tool_def(name: &str, description: &str, input_schema: Value, hints: ToolHints) -> Value {
     json!({
         "name": name,
         "description": description,
-        "inputSchema": input_schema
+        "inputSchema": input_schema,
+        "annotations": {
+            "title": hints.title,
+            "readOnlyHint": hints.read_only,
+            "destructiveHint": hints.destructive,
+            "idempotentHint": hints.idempotent,
+            "openWorldHint": hints.open_world
+        }
+    })
+}
+
+fn extra_file_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["src", "dest"],
+        "properties": {
+            "src": { "type": "string", "description": "Source host file path." },
+            "dest": { "type": "string", "description": "Package-relative target path (Cores/<id>/..., Assets/..., or Platforms/...). Supports {id}." }
+        }
+    })
+}
+
+fn build_spec_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["rbf", "template", "shortname", "version", "date_release"],
+        "properties": {
+            "rbf": { "type": "string", "description": "Path to raw Quartus .rbf bitstream (never .sof or already-reversed .rbf_r)." },
+            "template": template_source_schema(),
+            "shortname": { "type": "string", "description": "Core shortname (metadata.shortname)." },
+            "version": { "type": "string", "description": "Core version string (e.g. 0.2.0)." },
+            "date_release": { "type": "string", "description": "Release date formatted as YYYY-MM-DD." },
+            "description": { "type": "string", "description": "Optional core description override." },
+            "icon_png": { "type": "string", "description": "Optional PNG/JPEG path to encode as Cores/<id>/icon.bin." },
+            "extra": {
+                "type": "array",
+                "description": "Extra files to bundle (defaults to []).",
+                "items": extra_file_schema()
+            },
+            "edits": {
+                "type": "object",
+                "description": "Optional template metadata, capability flags, platform JSON, and banner overrides.",
+                "properties": {
+                    "icon_fit": { "type": "string", "enum": ["contain", "cover", "stretch"] },
+                    "author": { "type": "string" },
+                    "url": { "type": "string" },
+                    "firmware_required": { "type": "string" },
+                    "dock_supported": { "type": "boolean" },
+                    "link_port": { "type": "boolean" },
+                    "sleep_supported": { "type": "boolean" },
+                    "platform_ids": { "type": "array", "items": { "type": "string" } },
+                    "platform": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "name": { "type": "string" },
+                            "category": { "type": "string" },
+                            "manufacturer": { "type": "string" },
+                            "year": { "type": "integer" }
+                        }
+                    },
+                    "banner": {
+                        "type": "object",
+                        "required": ["path"],
+                        "properties": {
+                            "path": { "type": "string" },
+                            "fit": { "type": "string", "enum": ["contain", "cover", "stretch"] }
+                        }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn package_patch_schema() -> Value {
+    let mut props = Map::new();
+    for k in [
+        "author",
+        "shortname",
+        "description",
+        "url",
+        "version",
+        "target_product",
+        "version_required",
+        "platform_id",
+        "platform_name",
+        "platform_category",
+        "platform_manufacturer",
+        "info_txt",
+    ] {
+        props.insert(k.into(), json!({ "type": "string" }));
+    }
+    props.insert(
+        "date_release".into(),
+        json!({ "type": "string", "description": "YYYY-MM-DD." }),
+    );
+    props.insert(
+        "platform_ids".into(),
+        json!({ "type": "array", "items": { "type": "string" } }),
+    );
+    for k in [
+        "sleep_supported",
+        "dock_supported",
+        "dock_analog_output",
+        "link_port",
+    ] {
+        props.insert(k.into(), json!({ "type": "boolean" }));
+    }
+    props.insert("cartridge_adapter".into(), json!({ "type": "integer" }));
+    props.insert(
+        "cores".into(),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "id": { "type": "integer" },
+                    "filename": { "type": "string" }
+                }
+            }
+        }),
+    );
+    props.insert(
+        "platform_year".into(),
+        json!({ "type": "integer", "description": "Platform release year (set clear_platform_year=true to clear)." }),
+    );
+    props.insert(
+        "clear_platform_year".into(),
+        json!({ "type": "boolean", "description": "Clear platform.year to null." }),
+    );
+    props.insert(
+        "new_icon_path".into(),
+        json!({ "type": "string", "description": "Host PNG/JPEG path to encode as icon.bin." }),
+    );
+    props.insert(
+        "new_icon_fit".into(),
+        json!({ "type": "string", "enum": ["contain", "cover", "stretch"] }),
+    );
+    props.insert(
+        "new_banner_path".into(),
+        json!({ "type": "string", "description": "Host PNG/JPEG path to encode as Platforms/_images/<id>.bin." }),
+    );
+    props.insert(
+        "new_banner_fit".into(),
+        json!({ "type": "string", "enum": ["contain", "cover", "stretch"] }),
+    );
+    for k in [
+        "data_json",
+        "interact_json",
+        "video_json",
+        "audio_json",
+        "input_json",
+        "variants_json",
+    ] {
+        let fname = k.replace('_', ".");
+        props.insert(
+            k.into(),
+            json!({ "type": "string", "description": format!("Full JSON text for {fname}.") }),
+        );
+    }
+    props.insert(
+        "updaters".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "license_filename": { "type": "string" },
+                "previous": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "author": { "type": "string" },
+                            "shortname": { "type": "string" },
+                            "platform_id": { "type": "string" }
+                        }
+                    }
+                },
+                "plugins": { "type": "array", "items": { "type": "string" } },
+                "declare_ai": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    props.insert(
+        "instance_packager_json".into(),
+        json!({ "type": "string", "description": "Full JSON text for instance-packager.json (empty clears)." }),
+    );
+    props.insert(
+        "new_rbf_path".into(),
+        json!({ "type": "string", "description": "Raw Quartus .rbf path to bit-reverse as the replacement core bitstream (empty clears)." }),
+    );
+    props.insert(
+        "extra_files".into(),
+        json!({ "type": "array", "items": extra_file_schema() }),
+    );
+
+    json!({
+        "type": "object",
+        "description": "Partial PackagePatch fields to override; omitted fields remain untouched.",
+        "properties": Value::Object(props)
     })
 }
 
@@ -130,20 +382,25 @@ fn template_source_schema() -> Value {
         "type": "object",
         "description": "Source openFPGA package: Zip, Folder, or Card.",
         "required": ["kind"],
-        "oneOf": [
-            {
-                "properties": { "kind": { "const": "zip" }, "path": { "type": "string" } },
-                "required": ["kind", "path"]
+        "properties": {
+            "kind": {
+                "type": "string",
+                "enum": ["zip", "folder", "card"],
+                "description": "Source kind: 'zip' or 'folder' (uses path), or 'card' (uses card and id)."
             },
-            {
-                "properties": { "kind": { "const": "folder" }, "path": { "type": "string" } },
-                "required": ["kind", "path"]
+            "path": {
+                "type": "string",
+                "description": "Path to .zip package or unpacked folder (when kind is 'zip' or 'folder')."
             },
-            {
-                "properties": { "kind": { "const": "card" }, "card": { "type": "string" }, "id": { "type": "string" } },
-                "required": ["kind", "card", "id"]
+            "card": {
+                "type": "string",
+                "description": "SD card root path (when kind is 'card')."
+            },
+            "id": {
+                "type": "string",
+                "description": "Installed core ID Author.Shortname (when kind is 'card')."
             }
-        ]
+        }
     })
 }
 
@@ -161,6 +418,7 @@ pub fn list_tools() -> Vec<Value> {
                     "known_converted_sha256s": { "type": "array", "items": { "type": "string" } }
                 }
             }),
+            ToolHints::write("Reverse Quartus Bitstream", true),
         ),
         tool_def(
             "pocket_plan_build",
@@ -169,10 +427,11 @@ pub fn list_tools() -> Vec<Value> {
                 "type": "object",
                 "required": ["spec"],
                 "properties": {
-                    "spec": { "type": "object" },
+                    "spec": build_spec_schema(),
                     "known_converted_sha256s": { "type": "array", "items": { "type": "string" } }
                 }
             }),
+            ToolHints::read_only("Plan Core Build"),
         ),
         tool_def(
             "pocket_build_core",
@@ -181,10 +440,11 @@ pub fn list_tools() -> Vec<Value> {
                 "type": "object",
                 "required": ["spec", "out_dir"],
                 "properties": {
-                    "spec": { "type": "object" },
-                    "out_dir": { "type": "string" }
+                    "spec": build_spec_schema(),
+                    "out_dir": { "type": "string", "description": "Output directory where <core_id>.zip and .zip.build.json are written." }
                 }
             }),
+            ToolHints::write("Build Core Package", false),
         ),
         tool_def(
             "pocket_package_scaffold",
@@ -219,6 +479,7 @@ pub fn list_tools() -> Vec<Value> {
                     "dest": { "type": "string", "description": "Destination directory or .zip path." }
                 }
             }),
+            ToolHints::write("Scaffold openFPGA Package", false),
         ),
         tool_def(
             "pocket_package_open",
@@ -231,6 +492,7 @@ pub fn list_tools() -> Vec<Value> {
                     "include_previews": { "type": "boolean", "description": "Include base64 PNG previews of icon.bin/platform banner (default false)." }
                 }
             }),
+            ToolHints::read_only("Inspect openFPGA Package"),
         ),
         tool_def(
             "pocket_package_edit_save",
@@ -240,10 +502,11 @@ pub fn list_tools() -> Vec<Value> {
                 "required": ["source", "edits", "dest_zip"],
                 "properties": {
                     "source": template_source_schema(),
-                    "edits": { "type": "object", "description": "Partial PackagePatch fields to override." },
+                    "edits": package_patch_schema(),
                     "dest_zip": { "type": "string" }
                 }
             }),
+            ToolHints::write("Edit & Save Package Zip", true),
         ),
         tool_def(
             "pocket_lint_package",
@@ -253,6 +516,37 @@ pub fn list_tools() -> Vec<Value> {
                 "required": ["path"],
                 "properties": { "path": { "type": "string" } }
             }),
+            ToolHints::read_only("Lint openFPGA Package"),
+        ),
+        tool_def(
+            "pocket_quartus_report",
+            "Parse Quartus Prime .map.rpt / .fit.rpt / .sta.rpt reports for Cyclone V 5CEBA4F23C8 (ALMs, M10K, MLAB, DSP, PLLs, 4-corner setup/hold/recovery/removal/Fmax timing, unconstrained paths, and ignored SDC filter warnings).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Quartus build directory or project root (auto-searches dir and dir/output_files)." },
+                    "map_rpt": { "type": "string", "description": "Explicit .map.rpt path." },
+                    "fit_rpt": { "type": "string", "description": "Explicit .fit.rpt path." },
+                    "sta_rpt": { "type": "string", "description": "Explicit .sta.rpt path." }
+                }
+            }),
+            ToolHints::read_only("Analyze Quartus Reports"),
+        ),
+        tool_def(
+            "pocket_verify_bitstream",
+            "Verify that an installed card bitstream (.rbf_r) or target .rbf_r matches the expected reversed SHA-256 of a raw .rbf, .rbf_r, or .build.json record (detecting stale or accidentally unreversed raw bitstreams).",
+            json!({
+                "type": "object",
+                "required": ["source_path"],
+                "properties": {
+                    "source_path": { "type": "string", "description": "Path to raw .rbf, converted .rbf_r, or *.build.json." },
+                    "target_rbf_r": { "type": "string", "description": "Direct path to target .rbf_r file." },
+                    "card_root": { "type": "string", "description": "SD card root (used with core_id when target_rbf_r is omitted)." },
+                    "core_id": { "type": "string", "description": "Installed core ID (Author.Shortname) on card_root." },
+                    "bitstream_filename": { "type": "string", "description": "Optional filename inside Cores/<core_id>/ (defaults to core.json cores[0].filename or bitstream.rbf_r)." }
+                }
+            }),
+            ToolHints::read_only("Verify Installed Bitstream SHA-256"),
         ),
         tool_def(
             "pocket_convert_image",
@@ -267,6 +561,7 @@ pub fn list_tools() -> Vec<Value> {
                     "fit": { "type": "string", "enum": ["contain", "cover", "stretch"] }
                 }
             }),
+            ToolHints::write("Convert Image to Pocket .bin", true),
         ),
         tool_def(
             "pocket_decode_bin",
@@ -279,15 +574,30 @@ pub fn list_tools() -> Vec<Value> {
                     "dest_png": { "type": "string" }
                 }
             }),
+            ToolHints::write("Decode Pocket .bin to PNG", true),
+        ),
+        tool_def(
+            "pocket_list_mounted_cards",
+            "Discover mounted Analogue Pocket SD cards or removable volumes containing Cores/ or Platforms/ directories.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+            ToolHints::read_only("List Mounted Pocket SD Cards"),
         ),
         tool_def(
             "pocket_check_card",
-            "Scan an Analogue Pocket SD card root, lint every installed core, and diagnose menu-visibility symptoms.",
+            "Scan an Analogue Pocket SD card root, lint installed cores, and diagnose menu-visibility symptoms.",
             json!({
                 "type": "object",
                 "required": ["card_root"],
-                "properties": { "card_root": { "type": "string" } }
+                "properties": {
+                    "card_root": { "type": "string", "description": "Mounted SD card root directory." },
+                    "core_id": { "type": "string", "description": "Optional installed core ID filter (Author.Shortname)." },
+                    "only_issues": { "type": "boolean", "description": "Return only cores with lint errors/warnings or menu symptoms (default false)." }
+                }
             }),
+            ToolHints::read_only("Check Pocket SD Card"),
         ),
         tool_def(
             "pocket_card_install_plan",
@@ -296,14 +606,31 @@ pub fn list_tools() -> Vec<Value> {
                 "type": "object",
                 "required": ["zip_path", "card_root"],
                 "properties": {
-                    "zip_path": { "type": "string" },
-                    "card_root": { "type": "string" }
+                    "zip_path": { "type": "string", "description": "Path to core package .zip." },
+                    "card_root": { "type": "string", "description": "Mounted SD card root directory." }
                 }
             }),
+            ToolHints::read_only("Plan Card Package Install"),
+        ),
+        tool_def(
+            "pocket_card_install",
+            "Install a vetted core .zip onto a Pocket SD card with backup, per-file SHA-256 read-back verification, and /System/*_cache.bin clearing. Requires confirm: true and confirmation_token matching plan.id.",
+            json!({
+                "type": "object",
+                "required": ["zip_path", "card_root", "confirmation_token", "confirm"],
+                "properties": {
+                    "zip_path": { "type": "string", "description": "Path to core package .zip." },
+                    "card_root": { "type": "string", "description": "Mounted SD card root directory." },
+                    "backup_dir": { "type": "string", "description": "Backup directory outside card_root (defaults to system temp apdt-card-backups)." },
+                    "confirmation_token": { "type": "string", "description": "Exact plan.id token returned by pocket_card_install_plan for this zip and card_root." },
+                    "confirm": { "type": "boolean", "description": "Must be true to execute the SD card write." }
+                }
+            }),
+            ToolHints::destructive("Install Core Package to Card", false, false),
         ),
         tool_def(
             "pocket_card_role",
-            "Read or set a card's .omega-role safeguard ('real' or 'test').",
+            "[Tau-specific] Read or set a card's .omega-role safeguard ('real' or 'test').",
             json!({
                 "type": "object",
                 "required": ["card_root"],
@@ -312,19 +639,21 @@ pub fn list_tools() -> Vec<Value> {
                     "set_role": { "type": "string", "enum": ["real", "test"] }
                 }
             }),
+            ToolHints::write("Read or Set Tau Card Role", true),
         ),
         tool_def(
             "pocket_decode_screenshot_report",
-            "Decode a Tau Alpha TAUD1 QR or TPG pixel-grid check screenshot PNG.",
+            "[Tau-specific] Decode a Tau Alpha TAUD1 QR or TPG pixel-grid check screenshot PNG.",
             json!({
                 "type": "object",
                 "required": ["png_path"],
                 "properties": { "png_path": { "type": "string" } }
             }),
+            ToolHints::read_only("Decode Tau Screenshot Report"),
         ),
         tool_def(
             "pocket_read_persisted_settings",
-            "Decode interact_persist.json as saved settings rows or a Tau Alpha check summary.",
+            "[Tau-specific] Decode interact_persist.json as saved settings rows or a Tau Alpha check summary.",
             json!({
                 "type": "object",
                 "required": ["path"],
@@ -333,6 +662,7 @@ pub fn list_tools() -> Vec<Value> {
                     "mode": { "type": "string", "enum": ["settings", "check_summary"] }
                 }
             }),
+            ToolHints::read_only("Read Tau Persisted Settings"),
         ),
         tool_def(
             "pocket_collect_diagnostics",
@@ -346,6 +676,7 @@ pub fn list_tools() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 0, "maximum": 50 }
                 }
             }),
+            ToolHints::write("Collect Pocket Diagnostics", false),
         ),
         tool_def(
             "pocket_builds_list",
@@ -359,6 +690,7 @@ pub fn list_tools() -> Vec<Value> {
                     "field": { "type": "string", "enum": ["core_id", "shortname", "version", "file"] }
                 }
             }),
+            ToolHints::read_only("List Core Builds"),
         ),
         tool_def(
             "pocket_openfpga_validate_submission",
@@ -373,6 +705,7 @@ pub fn list_tools() -> Vec<Value> {
                     "content_path": { "type": "string" }
                 }
             }),
+            ToolHints::read_only("Validate openFPGA Library Issue"),
         ),
         tool_def(
             "pocket_openfpga_submit",
@@ -388,6 +721,59 @@ pub fn list_tools() -> Vec<Value> {
                     "confirm": { "type": "boolean" }
                 }
             }),
+            ToolHints::destructive("Submit Issue to openFPGA Library", false, true),
+        ),
+        tool_def(
+            "pocket_skill_list",
+            "List all documents (SKILL.md, references/*.md, and KB-NNN entries) available in the analogue-pocket-dev skill.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["all", "skill", "reference", "kb"] },
+                    "prefix": { "type": "string", "description": "Optional path prefix filter (e.g. references/knowledge-base/)." },
+                    "status": {
+                        "type": "string",
+                        "enum": ["all", "hardware-validated", "source-verified", "docs-verified", "community-reported", "disputed", "refuted"]
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                }
+            }),
+            ToolHints::read_only("List Skill & KB Files"),
+        ),
+        tool_def(
+            "pocket_skill_status",
+            "Return active analogue-pocket-dev skill version/commit metadata, doc/KB counts, queued /learn drafts, and optional upstream GitHub drift check.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "check_upstream": { "type": "boolean", "description": "Also query GitHub for upstream commit SHA drift (default false)." }
+                }
+            }),
+            ToolHints {
+                title: "Get Skill Sync & KB Status",
+                read_only: true,
+                destructive: false,
+                idempotent: true,
+                open_world: true,
+            },
+        ),
+        tool_def(
+            "pocket_skill_sync",
+            "Check or pull updates for the bundled analogue-pocket-dev skill & KB from GitHub (alfatreze/analogue-pocket-dev-skill).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "force": { "type": "boolean", "description": "Re-extract archive even when local commit SHA matches upstream (default false)." },
+                    "check_only": { "type": "boolean", "description": "Report local vs upstream commit SHA without downloading or modifying files (default false)." }
+                }
+            }),
+            ToolHints {
+                title: "Sync Skill & KB from GitHub",
+                read_only: false,
+                destructive: false,
+                idempotent: true,
+                open_world: true,
+            },
         ),
         tool_def(
             "pocket_skill_search",
@@ -404,6 +790,7 @@ pub fn list_tools() -> Vec<Value> {
                     "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
                 }
             }),
+            ToolHints::read_only("Search Skill & Knowledge Base"),
         ),
         tool_def(
             "pocket_skill_read",
@@ -415,16 +802,18 @@ pub fn list_tools() -> Vec<Value> {
                     "target": { "type": "string" }
                 }
             }),
+            ToolHints::read_only("Read Skill Document or KB Entry"),
         ),
         tool_def(
             "pocket_skill_learn",
-            "Record a new evidence-graded Analogue Pocket finding or evidence update into the local /learn queue so the developer can review and open a GitHub PR to analogue-pocket-dev-skill.",
+            "Record a validated Analogue Pocket finding, evidence update, or local-only project note into the /learn queue (enforces leak-guard and required title_contains for evidence_update).",
             json!({
                 "type": "object",
                 "required": ["kind", "evidence"],
                 "properties": {
                     "kind": { "type": "string", "enum": ["new_entry", "evidence_update"] },
                     "target_kb_id": { "type": "string" },
+                    "title_contains": { "type": "string", "description": "Required distinctive substring of target KB title when kind=evidence_update." },
                     "title": { "type": "string" },
                     "status": {
                         "type": "string",
@@ -436,11 +825,121 @@ pub fn list_tools() -> Vec<Value> {
                     "claim": { "type": "string" },
                     "evidence": { "type": "string" },
                     "how_to_validate": { "type": "string" },
-                    "sources": { "type": "array", "items": { "type": "string" } }
+                    "sources": { "type": "array", "items": { "type": "string" } },
+                    "local_only": { "type": "boolean", "description": "Keep private to this workspace/queue and never submit as a public PR (default false)." },
+                    "project_note": { "type": "string", "description": "Optional private project note kept out of public PR markdown." },
+                    "private_patterns": { "type": "array", "items": { "type": "string" }, "description": "Additional project-private strings blocked by the leak guard." }
                 }
             }),
+            ToolHints::write("Queue Skill Learning Draft", false),
+        ),
+        tool_def(
+            "pocket_skill_queue_list",
+            "List queued /learn drafts and local-only notes with validation status and optional markdown previews.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "filter": { "type": "string", "enum": ["all", "public", "local_only", "submitted"] },
+                    "include_preview": { "type": "boolean" }
+                }
+            }),
+            ToolHints::read_only("List Queued Learnings"),
+        ),
+        tool_def(
+            "pocket_skill_validate",
+            "Validate a queued draft (by id) or an inline learning payload for schema completeness, title_contains guard, claim immutability, duplicates, and leak-guard rules.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Queued learning draft ID to validate." },
+                    "kind": { "type": "string", "enum": ["new_entry", "evidence_update"] },
+                    "target_kb_id": { "type": "string" },
+                    "title_contains": { "type": "string" },
+                    "title": { "type": "string" },
+                    "status": {
+                        "type": "string",
+                        "enum": ["community-reported", "docs-verified", "source-verified", "hardware-validated", "disputed", "refuted"]
+                    },
+                    "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "applies_to": { "type": "string" },
+                    "claim": { "type": "string" },
+                    "evidence": { "type": "string" },
+                    "how_to_validate": { "type": "string" },
+                    "sources": { "type": "array", "items": { "type": "string" } },
+                    "local_only": { "type": "boolean" },
+                    "project_note": { "type": "string" },
+                    "private_patterns": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+            ToolHints::read_only("Validate Skill Learning Draft"),
+        ),
+        tool_def(
+            "pocket_skill_queue_remove",
+            "Remove a queued draft or local note from the /learn queue. Requires confirm: true.",
+            json!({
+                "type": "object",
+                "required": ["id", "confirm"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "confirm": { "type": "boolean" }
+                }
+            }),
+            ToolHints::destructive("Remove Queued Learning", true, false),
+        ),
+        tool_def(
+            "pocket_skill_submit_pr",
+            "Validate a public queued /learn draft (refusing local_only notes or leak-guard errors) and open a GitHub PR against alfatreze/analogue-pocket-dev-skill. Requires confirm: true.",
+            json!({
+                "type": "object",
+                "required": ["id", "confirm"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "confirm": { "type": "boolean" }
+                }
+            }),
+            ToolHints::destructive("Submit Skill KB Pull Request", false, true),
         ),
     ]
+}
+
+pub fn list_resource_templates() -> Vec<Value> {
+    vec![
+        json!({
+            "uriTemplate": "apdt://skill/analogue-pocket-dev/{+path}",
+            "name": "analogue-pocket-dev Skill Document",
+            "description": "Read any SKILL.md, references/*.md, or KB markdown file from the analogue-pocket-dev skill by relative path.",
+            "mimeType": "text/markdown"
+        }),
+        json!({
+            "uriTemplate": "apdt://skill/analogue-pocket-dev/kb/{id}",
+            "name": "analogue-pocket-dev Knowledge Base Entry",
+            "description": "Read a specific evidence-graded knowledge base entry by ID (e.g. KB-079).",
+            "mimeType": "text/markdown"
+        }),
+    ]
+}
+
+pub(crate) fn pct_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((h << 4) | l) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn list_resources() -> Vec<Value> {
@@ -483,9 +982,10 @@ pub fn read_resource(uri: &str) -> Result<Value, TauError> {
 }
 
 pub fn read_resource_at(uri: &str, callbacks: Option<&McpCallbacks>) -> Result<Value, TauError> {
-    if uri == "apdt://skill/analogue-pocket-dev/SKILL.md" {
+    if let Some(id_raw) = uri.strip_prefix("apdt://skill/analogue-pocket-dev/kb/") {
         let root = resolve_skill_root(callbacks);
-        let (_, text) = skill_kb::read_file(&root, "SKILL.md")?;
+        let id = pct_decode(id_raw);
+        let (_, text) = skill_kb::read_file(&root, &id)?;
         return Ok(json!({
             "contents": [{
                 "uri": uri,
@@ -494,9 +994,10 @@ pub fn read_resource_at(uri: &str, callbacks: Option<&McpCallbacks>) -> Result<V
             }]
         }));
     }
-    if uri == "apdt://skill/analogue-pocket-dev/INDEX.md" {
+    if let Some(rel_raw) = uri.strip_prefix("apdt://skill/analogue-pocket-dev/") {
         let root = resolve_skill_root(callbacks);
-        let (_, text) = skill_kb::read_file(&root, "INDEX.md")?;
+        let rel = pct_decode(rel_raw);
+        let (_, text) = skill_kb::read_file(&root, &rel)?;
         return Ok(json!({
             "contents": [{
                 "uri": uri,
@@ -508,8 +1009,24 @@ pub fn read_resource_at(uri: &str, callbacks: Option<&McpCallbacks>) -> Result<V
     let limits = Limits::default();
     let text = match uri {
         "apdt://specs/pocket-limits" => serde_json::to_string_pretty(&json!({
-            "icon_bin": { "path": "Cores/<author>.<shortname>/icon.bin", "width": 36, "height": 36, "bytes": 2592, "format": "16bpp BE monochrome" },
-            "platform_bin": { "path": "Platforms/_images/<platform_id>.bin", "width": 521, "height": 165, "bytes": 171930, "format": "16bpp BE monochrome" },
+            "icon_bin": {
+                "path": "Cores/<author>.<shortname>/icon.bin",
+                "width": 36,
+                "height": 36,
+                "bytes": 2592,
+                "format": "16bpp monochrome, 2 bytes/pixel [brightness, 0x00] (0xFF00 BE / 0x00FF LE = on), stored rotated 90 deg CCW",
+                "byte_layout": "[brightness_u8, 0x00]",
+                "rotation": "90deg_ccw"
+            },
+            "platform_bin": {
+                "path": "Platforms/_images/<platform_id>.bin",
+                "width": 521,
+                "height": 165,
+                "bytes": 171930,
+                "format": "16bpp monochrome, 2 bytes/pixel [brightness, 0x00] (0xFF00 BE / 0x00FF LE = on), stored rotated 90 deg CCW",
+                "byte_layout": "[brightness_u8, 0x00]",
+                "rotation": "90deg_ccw"
+            },
             "bitstream": { "extension": ".rbf_r", "rule": "reverse bits of every byte once from raw Quartus .rbf; converting twice causes Bridge not responding" },
             "required_json_files": ["audio.json", "core.json", "data.json", "input.json", "interact.json", "variants.json", "video.json"],
             "interact_max_variables": core_lint::INTERACT_CAP,
@@ -550,28 +1067,50 @@ pub fn list_prompts() -> Vec<Value> {
     vec![
         json!({
             "name": "build-and-lint-core",
+            "title": "Build and Lint openFPGA Core",
             "description": "Convert a raw Quartus .rbf bitstream, assemble an openFPGA package from a template, and verify lint/install readiness.",
             "arguments": [
-                { "name": "rbf_path", "required": true },
-                { "name": "template_path", "required": true },
-                { "name": "shortname", "required": true },
-                { "name": "version", "required": false }
+                { "name": "rbf_path", "description": "Path to raw Quartus .rbf bitstream.", "required": true },
+                { "name": "template_path", "description": "Path to template core folder or .zip.", "required": true },
+                { "name": "shortname", "description": "Target core shortname (metadata.shortname).", "required": true },
+                { "name": "version", "description": "Target core release version string.", "required": false },
+                { "name": "date_release", "description": "Release date formatted as YYYY-MM-DD.", "required": false }
             ]
         }),
         json!({
             "name": "prepare-openfpga-submission",
+            "title": "Prepare openFPGA Library Submission",
             "description": "Lint a core package zip, verify its metadata, and prepare an openfpga-library submission payload.",
             "arguments": [
-                { "name": "package_path", "required": true },
-                { "name": "repository", "required": true }
+                { "name": "package_path", "description": "Path to built core .zip package.", "required": true },
+                { "name": "repository", "description": "GitHub owner/repo slug for the core.", "required": true }
             ]
         }),
         json!({
             "name": "learn-pocket-finding",
-            "description": "Gemini /learn workflow: search existing KB entries, verify evidence & leak hygiene, and save a draft PR entry via pocket_skill_learn.",
+            "title": "Capture Skill Knowledge Finding",
+            "description": "Structured /learn workflow: search existing KB entries, verify evidence & leak hygiene, and save a draft PR entry via pocket_skill_learn.",
             "arguments": [
-                { "name": "topic", "required": true },
-                { "name": "hardware_result", "required": false }
+                { "name": "topic", "description": "Finding topic or keyword to search first.", "required": true },
+                { "name": "hardware_result", "description": "Observed hardware/Quartus result summary.", "required": false }
+            ]
+        }),
+        json!({
+            "name": "triage-quartus-timing",
+            "title": "Triage Quartus Fit & Timing Reports",
+            "description": "Inspect Quartus .map/.fit/.sta reports for Cyclone V resource limits, 4-corner setup/hold/recovery/removal slack, Fmax, and ignored SDC filters.",
+            "arguments": [
+                { "name": "quartus_dir", "description": "Quartus build directory or project root.", "required": true },
+                { "name": "target_fmax_mhz", "description": "Optional target clock frequency in MHz.", "required": false }
+            ]
+        }),
+        json!({
+            "name": "diagnose-pocket-card",
+            "title": "Diagnose Pocket SD Card & Bitstream",
+            "description": "Discover mounted SD cards, check core lint/menu symptoms, verify bitstream SHA-256 parity, and collect diagnostics if needed.",
+            "arguments": [
+                { "name": "card_root", "description": "Mounted SD card root directory.", "required": true },
+                { "name": "core_id", "description": "Optional core ID (Author.Shortname) to focus on.", "required": false }
             ]
         }),
     ]
@@ -583,13 +1122,14 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value, TauError> {
         "build-and-lint-core" => format!(
             "Build and verify an Analogue Pocket openFPGA core without Python scripts:\n\
              1. Read `apdt://specs/pocket-limits`.\n\
-             2. Call `pocket_plan_build` with `rbf`: `{}`, template: `{}`, `shortname`: `{}`, `version`: `{}`.\n\
+             2. Call `pocket_plan_build` with `spec.rbf`: `{}`, `spec.template`: {{ `kind`: `folder` or `zip`, `path`: `{}` }}, `spec.shortname`: `{}`, `spec.version`: `{}`, and `spec.date_release`: `{}` (use today's YYYY-MM-DD if unset).\n\
              3. Resolve any `lint` errors via `pocket_package_edit_save` or `pocket_convert_image`.\n\
              4. Call `pocket_build_core` to emit the final `.zip` and `.build.json`, then verify with `pocket_lint_package`.",
             get("rbf_path"),
             get("template_path"),
             get("shortname"),
             get("version"),
+            get("date_release"),
         ),
         "prepare-openfpga-submission" => format!(
             "Prepare an openFPGA Library submission:\n\
@@ -604,10 +1144,29 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value, TauError> {
             "Capture a new verified learning for `analogue-pocket-dev` (/learn workflow):\n\
              1. Call `pocket_skill_search` for `{}` to check if a `KB-NNN` entry already exists.\n\
              2. Ensure zero project-private identifiers leak into public notes and classify confidence conservatively (`community-reported` vs `hardware-validated`).\n\
-             3. Call `pocket_skill_learn` (with `{}` observation details if provided) using `evidence_update` for an existing KB or `new_entry` for a new finding.\n\
-             4. Tell the developer the draft is ready in `MCP & Skill → Learn & Pull Requests` to review and open a PR.",
+             3. Call `pocket_skill_learn` (with `{}` observation details if provided) using `evidence_update` (with `title_contains`) for an existing KB or `new_entry` for a new finding.\n\
+             4. Review with `pocket_skill_queue_list` / `pocket_skill_validate` before submitting a PR.",
             get("topic"),
             get("hardware_result"),
+        ),
+        "triage-quartus-timing" => format!(
+            "Triage Quartus synthesis, fitter, and TimeQuest timing reports:\n\
+             1. Call `pocket_quartus_report` with `dir`: `{}`.\n\
+             2. Compare worst 4-corner setup/hold/recovery/removal slack and Fmax against target `{}` MHz.\n\
+             3. Inspect `ignored_sdc_filters`, `unconstrained_paths`, and M10K/ALM/MLAB usage against Cyclone V 5CEBA4F23C8 budgets.\n\
+             4. Search `pocket_skill_search` for relevant timing closure or SDRAM/Clock KB notes if violations exist.",
+            get("quartus_dir"),
+            get("target_fmax_mhz"),
+        ),
+        "diagnose-pocket-card" => format!(
+            "Diagnose an Analogue Pocket SD card:\n\
+             1. Call `pocket_list_mounted_cards` if card path isn't confirmed, then call `pocket_check_card` on `{}` (filtering `core_id`: `{}` if provided).\n\
+             2. Check `symptoms`, `lint`, and `card_role` for missing core.json/rbf_r or `.omega-role` safeguards.\n\
+             3. If testing a recent build, call `pocket_verify_bitstream` against `core_id`: `{}` to confirm the installed `.rbf_r` hash matches and wasn't unreversed.\n\
+             4. Optionally collect offline telemetry with `pocket_collect_diagnostics`.",
+            get("card_root"),
+            get("core_id"),
+            get("core_id"),
         ),
         other => {
             return Err(TauError::e(
@@ -625,6 +1184,119 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value, TauError> {
     }))
 }
 
+fn str_vec(args: &Value, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|xs| {
+            xs.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn draft_from_args(args: &Value, allow_empty_evidence: bool) -> Result<LearningDraft, TauError> {
+    let kind = match args.get("kind").and_then(Value::as_str).map(str::trim) {
+        Some("evidence_update") => LearningKind::EvidenceUpdate,
+        _ => LearningKind::NewEntry,
+    };
+    let evidence = if allow_empty_evidence {
+        opt_str(args, "evidence").unwrap_or_default().to_string()
+    } else {
+        req_str(args, "evidence")?.to_string()
+    };
+    Ok(LearningDraft {
+        id: opt_str(args, "id").unwrap_or_default().to_string(),
+        kind,
+        target_kb_id: opt_str(args, "target_kb_id").map(str::to_string),
+        title: opt_str(args, "title").unwrap_or_default().to_string(),
+        status: opt_str(args, "status")
+            .unwrap_or("community-reported")
+            .to_string(),
+        confidence: opt_str(args, "confidence").unwrap_or("low").to_string(),
+        tags: str_vec(args, "tags"),
+        applies_to: opt_str(args, "applies_to").unwrap_or_default().to_string(),
+        claim: opt_str(args, "claim").unwrap_or_default().to_string(),
+        evidence,
+        how_to_validate: opt_str(args, "how_to_validate")
+            .unwrap_or_default()
+            .to_string(),
+        sources: str_vec(args, "sources"),
+        created_at: unix_now(),
+        created_by: "mcp-agent".to_string(),
+        pr_url: None,
+        pr_number: None,
+        assigned_kb_id: None,
+        local_only: args
+            .get("local_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        project_note: opt_str(args, "project_note").map(str::to_string),
+        title_contains: opt_str(args, "title_contains").map(str::to_string),
+        private_patterns: str_vec(args, "private_patterns"),
+    })
+}
+
+fn validate_safe_filename(name: &str, what: &str) -> Result<String, TauError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+        || trimmed.contains('\\')
+        || trimmed.contains('/')
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid {what} '{trimmed}'"),
+        ));
+    }
+    let mut comps = Path::new(trimmed).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed.to_string()),
+        _ => Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid {what} '{trimmed}'"),
+        )),
+    }
+}
+
+fn read_capped_file(path: &Path, cap: u64, what: &str) -> Result<Vec<u8>, TauError> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("{what} '{}' is not a file.", path.display()),
+        ));
+    }
+    if meta.len() > cap {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!(
+                "{what} '{}' exceeds the {} MB limit.",
+                path.display(),
+                cap >> 20
+            ),
+        ));
+    }
+    let f = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    f.take(cap + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > cap {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!(
+                "{what} '{}' exceeds the {} MB limit.",
+                path.display(),
+                cap >> 20
+            ),
+        ));
+    }
+    Ok(buf)
+}
+
 fn call_tool_inner(
     name: &str,
     args: &Value,
@@ -634,15 +1306,7 @@ fn call_tool_inner(
         "pocket_reverse_bitstream" => {
             let src = Path::new(req_str(args, "src_rbf")?);
             let dest = Path::new(req_str(args, "dest_rbf_r")?);
-            let known: Vec<String> = args
-                .get("known_converted_sha256s")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let known = str_vec(args, "known_converted_sha256s");
             let raw = builder::read_raw_bitstream(src, &known)?;
             let rev = builder::reverse_bits(&raw);
             if let Some(parent) = dest.parent() {
@@ -661,15 +1325,7 @@ fn call_tool_inner(
             let spec: builder::BuildSpec =
                 serde_json::from_value(args.get("spec").cloned().unwrap_or(Value::Null))
                     .map_err(|e| TauError::e(ErrorCode::Json, format!("invalid BuildSpec: {e}")))?;
-            let known: Vec<String> = args
-                .get("known_converted_sha256s")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let known = str_vec(args, "known_converted_sha256s");
             let plan = builder::plan(&spec, &known)?;
             json_tool_ok(&plan)
         }
@@ -735,6 +1391,124 @@ fn call_tool_inner(
             };
             json_tool_ok(&report)
         }
+        "pocket_quartus_report" => {
+            let input = QuartusReportInput {
+                dir: opt_str(args, "dir").map(str::to_string),
+                map_rpt: opt_str(args, "map_rpt").map(str::to_string),
+                fit_rpt: opt_str(args, "fit_rpt").map(str::to_string),
+                sta_rpt: opt_str(args, "sta_rpt").map(str::to_string),
+            };
+            let summary = quartus_report::analyze(&input)?;
+            json_tool_ok(&summary)
+        }
+        "pocket_verify_bitstream" => {
+            let src_path = Path::new(req_str(args, "source_path")?);
+            if !src_path.is_file() {
+                return Err(TauError::e(
+                    ErrorCode::NotFound,
+                    format!("source_path '{}' does not exist.", src_path.display()),
+                ));
+            }
+            let src_name_lower = src_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let (source_kind, expected_rbf_r_sha256, raw_sha256) = if src_name_lower
+                .ends_with(".json")
+            {
+                let v: Value =
+                    serde_json::from_slice(&read_capped_file(src_path, 1024 * 1024, "build JSON")?)
+                        .map_err(|e| {
+                            TauError::e(ErrorCode::Json, format!("Invalid build JSON: {e}"))
+                        })?;
+                let conv = v
+                    .pointer("/bitstream/converted_sha256")
+                    .or_else(|| v.get("converted_sha256"))
+                    .or_else(|| v.pointer("/plan/converted_sha256"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        TauError::e(
+                            ErrorCode::InvalidPathReference,
+                            "Build JSON is missing bitstream.converted_sha256.",
+                        )
+                    })?
+                    .to_string();
+                let raw = v
+                    .pointer("/bitstream/raw_sha256")
+                    .or_else(|| v.get("raw_sha256"))
+                    .or_else(|| v.pointer("/plan/raw_sha256"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                ("build_json", conv, raw)
+            } else if src_name_lower.ends_with(".rbf_r") {
+                let bytes = read_capped_file(src_path, builder::MAX_RBF, "bitstream")?;
+                let conv = builder::sha256(&bytes);
+                let raw = builder::sha256(&builder::reverse_bits(&bytes));
+                ("converted_rbf_r", conv, Some(raw))
+            } else {
+                let bytes = read_capped_file(src_path, builder::MAX_RBF, "bitstream")?;
+                let raw = builder::sha256(&bytes);
+                let conv = builder::sha256(&builder::reverse_bits(&bytes));
+                ("raw_rbf", conv, Some(raw))
+            };
+
+            let target_path = if let Some(tp) = opt_str(args, "target_rbf_r") {
+                PathBuf::from(tp)
+            } else {
+                let card = Path::new(req_str(args, "card_root")?);
+                let core_id = req_str(args, "core_id")?;
+                core_install::validate_core_id(core_id)?;
+                let core_dir = card.join("Cores").join(core_id);
+                let filename = if let Some(f) = opt_str(args, "bitstream_filename") {
+                    validate_safe_filename(f, "bitstream_filename")?
+                } else {
+                    let cj = core_dir.join("core.json");
+                    let from_cj = fs::read(&cj)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|v| {
+                            v.pointer("/core/cores/0/filename")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| "bitstream.rbf_r".to_string());
+                    validate_safe_filename(&from_cj, "core.json bitstream filename")?
+                };
+                core_dir.join(filename)
+            };
+
+            let (status, matches, target_sha256, target_bytes) = if !target_path.is_file() {
+                ("missing", false, None, None)
+            } else {
+                let tbytes = read_capped_file(&target_path, builder::MAX_RBF, "target bitstream")?;
+                let tsha = builder::sha256(&tbytes);
+                let len = tbytes.len() as u64;
+                if tsha == expected_rbf_r_sha256 {
+                    ("match", true, Some(tsha), Some(len))
+                } else if raw_sha256.as_deref() == Some(tsha.as_str()) {
+                    ("unreversed_raw_on_target", false, Some(tsha), Some(len))
+                } else {
+                    ("mismatch", false, Some(tsha), Some(len))
+                }
+            };
+
+            json_tool_ok(&json!({
+                "status": status,
+                "matches": matches,
+                "source_path": src_path.to_string_lossy(),
+                "source_kind": source_kind,
+                "expected_rbf_r_sha256": expected_rbf_r_sha256,
+                "raw_sha256": raw_sha256,
+                "target_path": target_path.to_string_lossy(),
+                "target_sha256": target_sha256,
+                "target_bytes": target_bytes,
+            }))
+        }
         "pocket_convert_image" => {
             let src = Path::new(req_str(args, "src")?);
             let dest = Path::new(req_str(args, "dest")?);
@@ -749,13 +1523,33 @@ fn call_tool_inner(
             let res = image_convert::export_pocket_bin_to_png(src, dest)?;
             json_tool_ok(&res)
         }
+        "pocket_list_mounted_cards" => {
+            let cards = device::discover_mounted_cards();
+            json_tool_ok(&json!({
+                "count": cards.len(),
+                "cards": cards,
+            }))
+        }
         "pocket_check_card" => {
             let root = Path::new(req_str(args, "card_root")?);
+            let core_filter = opt_str(args, "core_id");
+            let only_issues = args
+                .get("only_issues")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let card_info = inspect_card(root)?;
             let mut reports = Vec::with_capacity(card_info.cores.len());
             for c in &card_info.cores {
+                if let Some(id) = core_filter
+                    && c.id != id
+                {
+                    continue;
+                }
                 let lint = core_lint::lint_card_core(root, &c.id)?;
                 let symptoms = menu_symptoms::symptoms(root, &c.id);
+                if only_issues && lint.errors == 0 && lint.warnings == 0 && symptoms.is_empty() {
+                    continue;
+                }
                 reports.push(json!({
                     "id": c.id,
                     "shortname": c.shortname,
@@ -766,6 +1560,7 @@ fn call_tool_inner(
             }
             json_tool_ok(&json!({
                 "card_root": root.to_string_lossy(),
+                "card_role": card_role::read(root),
                 "core_count": reports.len(),
                 "cores": reports,
             }))
@@ -775,6 +1570,45 @@ fn call_tool_inner(
             let root = Path::new(req_str(args, "card_root")?);
             let plan = core_install::plan_install(zip_path, root)?;
             json_tool_ok(&plan)
+        }
+        "pocket_card_install" => {
+            let confirm = args
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !confirm {
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    "Refused: pass confirm=true after reviewing pocket_card_install_plan before writing to the SD card.",
+                ));
+            }
+            let _card_lock = core_install::try_lock_card_write()?;
+            let zip_path = Path::new(req_str(args, "zip_path")?);
+            let root = Path::new(req_str(args, "card_root")?);
+            let tok = req_str(args, "confirmation_token")?;
+            let backup_dir = opt_str(args, "backup_dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| env::temp_dir().join("apdt-card-backups"));
+            if crate::sync::backup_is_inside(&backup_dir, root) {
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    "Refused: backup_dir must not be inside card_root.",
+                ));
+            }
+            let plan = core_install::plan_install(zip_path, root)?;
+            if tok != plan.id {
+                return Err(TauError::e(
+                    ErrorCode::ConfirmationMismatch,
+                    format!(
+                        "Install confirmation_token '{tok}' does not match planned install id '{}'.",
+                        plan.id
+                    ),
+                ));
+            }
+            let stamp = unix_now().to_string();
+            let report =
+                core_install::execute_install(zip_path, root, &backup_dir, &plan.id, &stamp)?;
+            json_tool_ok(&report)
         }
         "pocket_card_role" => {
             let root = Path::new(req_str(args, "card_root")?);
@@ -816,7 +1650,10 @@ fn call_tool_inner(
                 }
                 _ => {
                     let s = diag::read_persisted_settings(p)?;
-                    json_tool_ok(&s)
+                    json_tool_ok(&json!({
+                        "count": s.len(),
+                        "settings": s,
+                    }))
                 }
             }
         }
@@ -899,6 +1736,101 @@ fn call_tool_inner(
             let res = submit_fn(&draft)?;
             json_tool_ok(&res)
         }
+        "pocket_skill_list" => {
+            let root = resolve_skill_root(callbacks);
+            let ov = skill_kb::overview(&root)?;
+            let kind_filter = opt_str(args, "kind")
+                .map(str::to_ascii_lowercase)
+                .filter(|k| k != "all");
+            let prefix_filter = opt_str(args, "prefix").map(str::to_ascii_lowercase);
+            let status_filter = opt_str(args, "status")
+                .map(str::to_ascii_lowercase)
+                .filter(|s| s != "all");
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| usize::try_from(n).unwrap_or(200))
+                .unwrap_or(200)
+                .clamp(1, 500);
+
+            let docs: Vec<_> = ov
+                .docs
+                .into_iter()
+                .filter(|d| kind_filter.as_ref().is_none_or(|k| d.kind == *k))
+                .filter(|d| {
+                    prefix_filter
+                        .as_ref()
+                        .is_none_or(|p| d.path.to_ascii_lowercase().starts_with(p))
+                })
+                .filter(|d| {
+                    status_filter.as_ref().is_none_or(|want| {
+                        d.kb.as_ref()
+                            .is_some_and(|kb| kb.status.eq_ignore_ascii_case(want))
+                    })
+                })
+                .take(limit)
+                .collect();
+
+            json_tool_ok(&json!({
+                "root": ov.root,
+                "sync": ov.sync,
+                "total_docs": ov.total_docs,
+                "kb_count": ov.kb_count,
+                "returned": docs.len(),
+                "docs": docs,
+            }))
+        }
+        "pocket_skill_status" => {
+            let root = resolve_skill_root(callbacks);
+            let ov = skill_kb::overview(&root)?;
+            let learnings = skill_kb::list_learnings(&root)?;
+            let local_only_notes = learnings.iter().filter(|l| l.local_only).count();
+            let pending_public = learnings
+                .iter()
+                .filter(|l| !l.local_only && l.pr_url.is_none())
+                .count();
+            let check_upstream = args
+                .get("check_upstream")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let upstream_check = if check_upstream {
+                match callbacks.and_then(|c| c.sync_skill.as_ref()) {
+                    Some(sync_fn) => Some(sync_fn(false, true)?),
+                    None => Some(json!({
+                        "available": false,
+                        "reason": "sync_skill callback unavailable in offline core mode; run via `apdt mcp` or desktop app."
+                    })),
+                }
+            } else {
+                None
+            };
+            json_tool_ok(&json!({
+                "root": ov.root,
+                "sync": ov.sync,
+                "total_docs": ov.total_docs,
+                "kb_count": ov.kb_count,
+                "status_counts": ov.status_counts,
+                "queued_learnings": learnings.len(),
+                "pending_public_learnings": pending_public,
+                "local_only_notes": local_only_notes,
+                "upstream_check": upstream_check,
+            }))
+        }
+        "pocket_skill_sync" => {
+            let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let check_only = args
+                .get("check_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let Some(sync_fn) = callbacks.and_then(|c| c.sync_skill.as_ref()) else {
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    "Skill sync callback is unavailable in offline core mode; run via `apdt mcp` or desktop app.",
+                ));
+            };
+            let res = sync_fn(force, check_only)?;
+            json_tool_ok(&res)
+        }
         "pocket_skill_search" => {
             let root = resolve_skill_root(callbacks);
             let query = req_str(args, "query")?;
@@ -909,7 +1841,10 @@ fn call_tool_inner(
                 .map(|n| usize::try_from(n).unwrap_or(15))
                 .unwrap_or(15);
             let hits = skill_kb::search(&root, query, status, limit)?;
-            json_tool_ok(&hits)
+            json_tool_ok(&json!({
+                "count": hits.len(),
+                "hits": hits,
+            }))
         }
         "pocket_skill_read" => {
             let root = resolve_skill_root(callbacks);
@@ -919,53 +1854,146 @@ fn call_tool_inner(
         }
         "pocket_skill_learn" => {
             let root = resolve_skill_root(callbacks);
-            let kind = match req_str(args, "kind")? {
-                "evidence_update" => LearningKind::EvidenceUpdate,
-                _ => LearningKind::NewEntry,
-            };
-            let str_vec = |k: &str| -> Vec<String> {
-                args.get(k)
-                    .and_then(Value::as_array)
-                    .map(|xs| {
-                        xs.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            };
-            let draft = LearningDraft {
-                id: String::new(),
-                kind,
-                target_kb_id: opt_str(args, "target_kb_id").map(str::to_string),
-                title: opt_str(args, "title").unwrap_or_default().to_string(),
-                status: opt_str(args, "status")
-                    .unwrap_or("community-reported")
-                    .to_string(),
-                confidence: opt_str(args, "confidence").unwrap_or("low").to_string(),
-                tags: str_vec("tags"),
-                applies_to: opt_str(args, "applies_to").unwrap_or_default().to_string(),
-                claim: opt_str(args, "claim").unwrap_or_default().to_string(),
-                evidence: req_str(args, "evidence")?.to_string(),
-                how_to_validate: opt_str(args, "how_to_validate")
-                    .unwrap_or_default()
-                    .to_string(),
-                sources: str_vec("sources"),
-                created_at: unix_now(),
-                created_by: "mcp-agent".to_string(),
-                pr_url: None,
-                pr_number: None,
-                assigned_kb_id: None,
-            };
+            let draft = draft_from_args(args, false)?;
+            if draft.kind == LearningKind::EvidenceUpdate
+                && draft
+                    .title_contains
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                return Err(TauError::e(
+                    ErrorCode::InvalidPathReference,
+                    "evidence_update requires 'title_contains' (a distinctive substring of the target KB title) to prevent updating the wrong KB entry.",
+                ));
+            }
+            let validation = skill_kb::validate_learning(&root, &draft, &draft.private_patterns)?;
+            if !validation.valid {
+                return Err(TauError::e(
+                    ErrorCode::InvalidPathReference,
+                    format!(
+                        "Learning validation failed: {}",
+                        validation.errors.join("; ")
+                    ),
+                ));
+            }
             let saved = skill_kb::save_learning(&root, draft)?;
             let (rel_path, preview_markdown) = skill_kb::preview_learning_markdown(&root, &saved)?;
             json_tool_ok(&json!({
                 "draft": saved,
                 "target_path": rel_path,
                 "markdown_preview": preview_markdown,
+                "validation": validation,
             }))
+        }
+        "pocket_skill_queue_list" => {
+            let root = resolve_skill_root(callbacks);
+            let filter = opt_str(args, "filter").unwrap_or("all");
+            let include_preview = args
+                .get("include_preview")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let all = skill_kb::list_learnings(&root)?;
+            let mut items = Vec::new();
+            for d in all {
+                let keep = match filter {
+                    "public" => !d.local_only && d.pr_url.is_none(),
+                    "local_only" => d.local_only,
+                    "submitted" => d.pr_url.is_some(),
+                    _ => true,
+                };
+                if !keep {
+                    continue;
+                }
+                let validation = skill_kb::validate_learning(&root, &d, &[]).ok();
+                let preview = if include_preview {
+                    skill_kb::preview_learning_markdown(&root, &d).ok().map(
+                        |(path, markdown)| json!({ "target_path": path, "markdown": markdown }),
+                    )
+                } else {
+                    None
+                };
+                items.push(json!({
+                    "draft": d,
+                    "validation": validation,
+                    "preview": preview,
+                }));
+            }
+            json_tool_ok(&json!({
+                "count": items.len(),
+                "items": items,
+            }))
+        }
+        "pocket_skill_validate" => {
+            let root = resolve_skill_root(callbacks);
+            let private_patterns = str_vec(args, "private_patterns");
+            let draft = if let Some(id) = opt_str(args, "id") {
+                skill_kb::load_learning(&root, id)?
+            } else {
+                draft_from_args(args, true)?
+            };
+            let validation = skill_kb::validate_learning(&root, &draft, &private_patterns)?;
+            json_tool_ok(&validation)
+        }
+        "pocket_skill_queue_remove" => {
+            let confirm = args
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !confirm {
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    "Refused: pass confirm=true to delete a queued learning draft.",
+                ));
+            }
+            let root = resolve_skill_root(callbacks);
+            let id = req_str(args, "id")?;
+            let loaded = skill_kb::load_learning(&root, id)?;
+            skill_kb::delete_learning(&root, &loaded.id)?;
+            json_tool_ok(&json!({
+                "removed": true,
+                "id": loaded.id,
+            }))
+        }
+        "pocket_skill_submit_pr" => {
+            let confirm = args
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !confirm {
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    "Refused: pass confirm=true after reviewing pocket_skill_queue_list / pocket_skill_validate to open a public GitHub Pull Request.",
+                ));
+            }
+            let root = resolve_skill_root(callbacks);
+            let id = req_str(args, "id")?;
+            let draft = skill_kb::load_learning(&root, id)?;
+            if draft.local_only {
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    "Refused: draft is marked local_only and cannot be submitted as a public Pull Request.",
+                ));
+            }
+            let validation = skill_kb::validate_learning(&root, &draft, &[])?;
+            if !validation.valid {
+                return Err(TauError::e(
+                    ErrorCode::InvalidPathReference,
+                    format!(
+                        "Refused: draft failed validation ({}).",
+                        validation.errors.join("; ")
+                    ),
+                ));
+            }
+            let Some(submit_pr_fn) = callbacks.and_then(|c| c.submit_skill_pr.as_ref()) else {
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    "Skill PR submission callback is unavailable in offline core mode; run via `apdt mcp` or desktop app.",
+                ));
+            };
+            let res = submit_pr_fn(&draft.id)?;
+            json_tool_ok(&res)
         }
         other => Err(TauError::e(
             ErrorCode::InvalidPathReference,
@@ -993,34 +2021,176 @@ fn rpc_err(id: Value, code: i64, message: impl Into<String>) -> Value {
     })
 }
 
-/// Dispatches one parsed JSON-RPC 2.0 MCP message (`None` for notifications).
-pub fn handle_message(msg: &Value, callbacks: Option<&McpCallbacks>) -> Option<Value> {
-    let method = msg
-        .get("method")
+fn complete_reference(params: &Value, callbacks: Option<&McpCallbacks>) -> Result<Value, TauError> {
+    let ref_obj = params
+        .get("ref")
+        .and_then(Value::as_object)
+        .ok_or_else(|| TauError::e(ErrorCode::InvalidPathReference, "missing params.ref object"))?;
+    let ref_type = ref_obj
+        .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    let id = msg.get("id").cloned();
+    let arg = params
+        .get("argument")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            TauError::e(
+                ErrorCode::InvalidPathReference,
+                "missing params.argument object",
+            )
+        })?;
+    let arg_name = arg.get("name").and_then(Value::as_str).unwrap_or_default();
+    let prefix = arg
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    let root = resolve_skill_root(callbacks);
+    let mut candidates: Vec<String> = match ref_type {
+        "ref/resource" => {
+            let uri = ref_obj
+                .get("uri")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let docs = skill_kb::overview(&root)
+                .map(|ov| ov.docs)
+                .unwrap_or_default();
+            if uri.contains("/kb/{id}") || arg_name == "id" {
+                docs.into_iter()
+                    .filter_map(|d| d.kb.map(|k| k.id))
+                    .collect()
+            } else {
+                docs.into_iter().map(|d| d.path).collect()
+            }
+        }
+        "ref/prompt" => {
+            let prompt_name = ref_obj
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match (prompt_name, arg_name) {
+                ("learn-pocket-finding", "topic") => skill_kb::overview(&root)
+                    .map(|ov| ov.docs)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|d| d.kb.map(|k| k.id))
+                    .collect(),
+                ("build-and-lint-core", "version") => {
+                    vec!["0.1.0".into(), "0.2.0".into(), "1.0.0".into()]
+                }
+                ("triage-quartus-timing", "target_fmax_mhz") => {
+                    vec![
+                        "50".into(),
+                        "74.25".into(),
+                        "96".into(),
+                        "100".into(),
+                        "133".into(),
+                    ]
+                }
+                ("diagnose-pocket-card", "card_root") => device::discover_mounted_cards()
+                    .into_iter()
+                    .map(|c| c.path)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+
+    candidates.retain(|v| v.to_ascii_lowercase().starts_with(&prefix));
+    candidates.sort();
+    candidates.dedup();
+    let total = candidates.len();
+    let has_more = total > 100;
+    candidates.truncate(100);
+    Ok(json!({
+        "completion": {
+            "values": candidates,
+            "total": total,
+            "hasMore": has_more
+        }
+    }))
+}
+
+const SERVER_INSTRUCTIONS: &str = "Analogue Pocket Dev Tools exposes openFPGA core building, package editing/linting, Quartus timing analysis, verified SD card installation, and the analogue-pocket-dev knowledge base. Call pocket_lint_package before packaging/installing, review pocket_card_install_plan and pass confirm=true + confirmation_token for SD card writes, and check pocket_skill_search before writing /learn entries.";
+
+/// Dispatches one parsed JSON-RPC 2.0 MCP message (`None` for notifications or responses).
+pub fn handle_message(msg: &Value, callbacks: Option<&McpCallbacks>) -> Option<Value> {
+    handle_message_with_protocol(msg, callbacks, None)
+}
+
+/// Dispatches one parsed JSON-RPC 2.0 MCP message under an optional negotiated `protocolVersion`.
+pub fn handle_message_with_protocol(
+    msg: &Value,
+    callbacks: Option<&McpCallbacks>,
+    protocol: Option<&str>,
+) -> Option<Value> {
+    let Some(obj) = msg.as_object() else {
+        return Some(rpc_err(
+            Value::Null,
+            -32600,
+            "Invalid Request: expected JSON-RPC object",
+        ));
+    };
+    let id_raw = obj.get("id").cloned();
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_err(
+            id_raw.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: jsonrpc must be '2.0'",
+        ));
+    }
+    let Some(method_val) = obj.get("method") else {
+        if obj.contains_key("result") || obj.contains_key("error") {
+            return None;
+        }
+        return Some(rpc_err(
+            id_raw.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: missing method",
+        ));
+    };
+    let Some(method) = method_val.as_str().map(str::trim).filter(|m| !m.is_empty()) else {
+        return Some(rpc_err(
+            id_raw.unwrap_or(Value::Null),
+            -32600,
+            "Invalid Request: method must be a non-empty string",
+        ));
+    };
 
     // Notifications (no `id`) must never emit a response frame.
-    let req_id = id.filter(|v| !v.is_null())?;
-    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let req_id = id_raw.filter(|v| !v.is_null())?;
+    let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     let resp = match method {
-        "initialize" => rpc_ok(
-            req_id,
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false },
-                    "prompts": { "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": SERVER_NAME,
-                    "version": SERVER_VERSION
-                }
-            }),
-        ),
+        "initialize" => {
+            let negotiated = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+                .unwrap_or(PROTOCOL_VERSION);
+            rpc_ok(
+                req_id,
+                json!({
+                    "protocolVersion": negotiated,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false },
+                        "prompts": { "listChanged": false },
+                        "completions": {}
+                    },
+                    "serverInfo": {
+                        "name": SERVER_NAME,
+                        "title": "Analogue Pocket Dev Tools",
+                        "version": SERVER_VERSION
+                    },
+                    "instructions": SERVER_INSTRUCTIONS
+                }),
+            )
+        }
         "ping" => rpc_ok(req_id, json!({})),
         "tools/list" => rpc_ok(req_id, json!({ "tools": list_tools() })),
         "tools/call" => {
@@ -1028,17 +2198,36 @@ pub fn handle_message(msg: &Value, callbacks: Option<&McpCallbacks>) -> Option<V
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if !list_tools()
+                .iter()
+                .any(|t| t.get("name").and_then(Value::as_str) == Some(name))
+            {
+                return Some(rpc_err(
+                    req_id,
+                    -32602,
+                    format!("Unknown MCP tool '{name}'"),
+                ));
+            }
             let args = params
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| Value::Object(Map::new()));
-            let result = match call_tool_inner(name, &args, callbacks) {
+            let mut result = match call_tool_inner(name, &args, callbacks) {
                 Ok(v) => v,
                 Err(e) => json_tool_err(e.to_string()),
             };
+            if protocol == Some("2024-11-05")
+                && let Some(robj) = result.as_object_mut()
+            {
+                robj.remove("structuredContent");
+            }
             rpc_ok(req_id, result)
         }
         "resources/list" => rpc_ok(req_id, json!({ "resources": list_resources() })),
+        "resources/templates/list" => rpc_ok(
+            req_id,
+            json!({ "resourceTemplates": list_resource_templates() }),
+        ),
         "resources/read" => {
             let uri = params
                 .get("uri")
@@ -1046,6 +2235,14 @@ pub fn handle_message(msg: &Value, callbacks: Option<&McpCallbacks>) -> Option<V
                 .unwrap_or_default();
             match read_resource_at(uri, callbacks) {
                 Ok(v) => rpc_ok(req_id, v),
+                Err(e)
+                    if matches!(
+                        e.code,
+                        ErrorCode::NotFound | ErrorCode::InvalidPathReference
+                    ) =>
+                {
+                    rpc_err(req_id, -32002, e.to_string())
+                }
                 Err(e) => rpc_err(req_id, -32602, e.to_string()),
             }
         }
@@ -1064,9 +2261,62 @@ pub fn handle_message(msg: &Value, callbacks: Option<&McpCallbacks>) -> Option<V
                 Err(e) => rpc_err(req_id, -32602, e.to_string()),
             }
         }
+        "completion/complete" => match complete_reference(&params, callbacks) {
+            Ok(v) => rpc_ok(req_id, v),
+            Err(e) => rpc_err(req_id, -32602, e.to_string()),
+        },
         other => rpc_err(req_id, -32601, format!("Method not found: {other}")),
     };
     Some(resp)
+}
+
+fn dispatch_stdio_frame(
+    val: &Value,
+    callbacks: Option<&McpCallbacks>,
+    protocol: &mut Option<String>,
+) -> Option<Value> {
+    match val {
+        Value::Array(items) => {
+            if items.is_empty() {
+                return Some(rpc_err(
+                    Value::Null,
+                    -32600,
+                    "Invalid Request: empty JSON-RPC batch",
+                ));
+            }
+            let mut out = Vec::new();
+            for item in items {
+                if let Some(resp) =
+                    handle_message_with_protocol(item, callbacks, protocol.as_deref())
+                {
+                    if item.get("method").and_then(Value::as_str) == Some("initialize")
+                        && let Some(pv) = resp
+                            .pointer("/result/protocolVersion")
+                            .and_then(Value::as_str)
+                    {
+                        *protocol = Some(pv.to_string());
+                    }
+                    out.push(resp);
+                }
+            }
+            if out.is_empty() {
+                None
+            } else {
+                Some(Value::Array(out))
+            }
+        }
+        single => {
+            let resp = handle_message_with_protocol(single, callbacks, protocol.as_deref())?;
+            if single.get("method").and_then(Value::as_str) == Some("initialize")
+                && let Some(pv) = resp
+                    .pointer("/result/protocolVersion")
+                    .and_then(Value::as_str)
+            {
+                *protocol = Some(pv.to_string());
+            }
+            Some(resp)
+        }
+    }
 }
 
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server loop over `reader` and `writer`.
@@ -1076,6 +2326,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     callbacks: Option<&McpCallbacks>,
 ) -> io::Result<()> {
     let mut line = String::new();
+    let mut protocol: Option<String> = None;
     loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
@@ -1087,7 +2338,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
             continue;
         }
         let reply = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => handle_message(&msg, callbacks),
+            Ok(msg) => dispatch_stdio_frame(&msg, callbacks, &mut protocol),
             Err(e) => Some(rpc_err(Value::Null, -32700, format!("Parse error: {e}"))),
         };
         if let Some(frame) = reply {

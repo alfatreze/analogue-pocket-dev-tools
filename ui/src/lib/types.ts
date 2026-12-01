@@ -546,6 +546,7 @@ export type Prefs = {
   mcp_expose_lan?: boolean;
   mcp_port?: number;
   skill_auto_update?: boolean;
+  app_auto_update?: boolean;
   run_in_background?: boolean;
 };
 
@@ -659,6 +660,8 @@ export type McpServerStatus = {
   port: number;
   url: string;
   expose_lan: boolean;
+  auth_required?: boolean;
+  auth_token?: string | null;
   auto_start: boolean;
   started_at: number;
   request_count: number;
@@ -676,6 +679,7 @@ export type McpClientEntry = {
   config_path: string;
   exists: boolean;
   parent_exists: boolean;
+  supports_http?: boolean;
   status: 'connected_http' | 'connected_stdio' | 'not_configured';
   configured_url: string | null;
 };
@@ -758,6 +762,9 @@ export type LearningDraft = {
   pr_url: string | null;
   pr_number: number | null;
   assigned_kb_id: string | null;
+  local_only?: boolean;
+  project_note?: string | null;
+  title_contains?: string | null;
 };
 
 export type SkillOverviewDto = {
@@ -849,4 +856,35 @@ export type SubmissionResult = {
   html_url: string;
   title: string;
   submitted_as: string;
+};
+
+export type AppUpdateStatus = {
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  auto_check: boolean;
+  release_url: string;
+  release_title: string;
+  release_notes: string;
+  published_at: string;
+  asset_name: string | null;
+  asset_size: number | null;
+  can_install_in_place: boolean;
+  checked_at: number;
+  error: string | null;
+};
+
+export type AppUpdateProgress = {
+  stage: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  message: string;
+};
+
+export type AppUpdateInstallResult = {
+  installed_in_place: boolean;
+  relaunching: boolean;
+  downloaded_path: string | null;
+  message: string;
 };

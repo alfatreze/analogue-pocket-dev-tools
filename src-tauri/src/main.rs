@@ -13,6 +13,7 @@ mod package_editor_cmds;
 mod results_cmds;
 mod role_cmds;
 mod skill_cmds;
+mod update_cmds;
 
 use apdt_core::{ErrorCode, TauError, build_series, core_install, core_state, corehub};
 use serde::{Deserialize, Serialize};
@@ -20,12 +21,12 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::{
-        Mutex, MutexGuard,
+        MutexGuard,
         atomic::{AtomicBool, Ordering},
     },
 };
 use tauri::{
-    Manager,
+    Emitter, Manager,
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -48,6 +49,7 @@ pub(crate) struct Prefs {
     pub mcp_expose_lan: bool,
     pub mcp_port: u16,
     pub skill_auto_update: bool,
+    pub app_auto_update: bool,
     pub run_in_background: bool,
 }
 
@@ -63,9 +65,16 @@ impl Default for Prefs {
             mcp_expose_lan: false,
             mcp_port: apdt_core::mcp_http::DEFAULT_PORT,
             skill_auto_update: true,
+            app_auto_update: true,
             run_in_background: true,
         }
     }
+}
+
+pub(crate) fn request_quit(app: &tauri::AppHandle) {
+    QUITTING.store(true, Ordering::Relaxed);
+    mcp_cmds::stop_internal(app);
+    app.exit(0);
 }
 
 pub(crate) fn config_dir(app: &tauri::AppHandle) -> Result<PathBuf, TauError> {
@@ -103,20 +112,11 @@ pub(crate) fn write_prefs(app: &tauri::AppHandle, prefs: &Prefs) -> Result<(), T
     Ok(())
 }
 
-static CARD_WRITE: Mutex<()> = Mutex::new(());
-
 pub(crate) fn begin_card_write(
     _app: &tauri::AppHandle,
     _card: &str,
 ) -> Result<MutexGuard<'static, ()>, TauError> {
-    match CARD_WRITE.try_lock() {
-        Ok(g) => Ok(g),
-        Err(std::sync::TryLockError::Poisoned(p)) => Ok(p.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => Err(TauError {
-            code: ErrorCode::Io,
-            message: "another change to a card is already running; wait for it to finish".into(),
-        }),
-    }
+    core_install::try_lock_card_write()
 }
 
 #[tauri::command(async)]
@@ -243,6 +243,12 @@ fn ensure_or_toggle_tray(app: &tauri::AppHandle, enabled: bool) -> Result<(), Ta
             code: ErrorCode::Io,
             message: e.to_string(),
         })?;
+    let updates_item = MenuItemBuilder::with_id("check_updates", "Check for Updates…")
+        .build(app)
+        .map_err(|e| TauError {
+            code: ErrorCode::Io,
+            message: e.to_string(),
+        })?;
     let quit_item = MenuItemBuilder::with_id("quit", "Quit Analogue Pocket Dev Tools")
         .build(app)
         .map_err(|e| TauError {
@@ -253,6 +259,7 @@ fn ensure_or_toggle_tray(app: &tauri::AppHandle, enabled: bool) -> Result<(), Ta
         .item(&show_item)
         .item(&hide_item)
         .item(&reload_item)
+        .item(&updates_item)
         .separator()
         .item(&quit_item)
         .build()
@@ -286,11 +293,11 @@ fn ensure_or_toggle_tray(app: &tauri::AppHandle, enabled: bool) -> Result<(), Ta
                     let _ = win.eval("window.location.reload()");
                 }
             }
-            "quit" => {
-                QUITTING.store(true, Ordering::Relaxed);
-                mcp_cmds::stop_internal(app);
-                app.exit(0);
+            "check_updates" => {
+                restore_main_window(app);
+                let _ = app.emit("app-update-check-requested", ());
             }
+            "quit" => request_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {
@@ -362,7 +369,8 @@ fn main() {
                 };
                 let _ = mcp_cmds::start_internal(&handle, port, prefs.mcp_expose_lan);
             }
-            skill_cmds::seed_and_maybe_autoupdate(handle);
+            skill_cmds::seed_and_maybe_autoupdate(handle.clone());
+            update_cmds::maybe_check_on_startup(handle);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -464,6 +472,10 @@ fn main() {
             diag_cmds::read_core_icon,
             diag_cmds::read_platform_image,
             diag_cmds::describe_persisted_layout,
+            update_cmds::app_update_status,
+            update_cmds::app_update_check,
+            update_cmds::app_update_set_auto_check,
+            update_cmds::app_update_install,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Analogue Pocket Dev Tools")

@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::{
     env, fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const BEACON_FILE: &str = "mcp-server.json";
@@ -26,24 +26,54 @@ struct ManagedServer {
 }
 
 static MCP_STATE: Mutex<Option<ManagedServer>> = Mutex::new(None);
+static MCP_METADATA: OnceLock<(Vec<McpToolInfo>, Vec<McpResourceInfo>, Vec<McpPromptInfo>)> =
+    OnceLock::new();
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct McpToolInfo {
     pub name: String,
     pub description: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct McpResourceInfo {
     pub uri: String,
     pub name: String,
     pub description: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct McpPromptInfo {
     pub name: String,
     pub description: String,
+}
+
+fn cached_metadata() -> &'static (Vec<McpToolInfo>, Vec<McpResourceInfo>, Vec<McpPromptInfo>) {
+    MCP_METADATA.get_or_init(|| {
+        let tools = mcp::list_tools()
+            .into_iter()
+            .map(|v| McpToolInfo {
+                name: v["name"].as_str().unwrap_or_default().to_string(),
+                description: v["description"].as_str().unwrap_or_default().to_string(),
+            })
+            .collect();
+        let resources = mcp::list_resources()
+            .into_iter()
+            .map(|v| McpResourceInfo {
+                uri: v["uri"].as_str().unwrap_or_default().to_string(),
+                name: v["name"].as_str().unwrap_or_default().to_string(),
+                description: v["description"].as_str().unwrap_or_default().to_string(),
+            })
+            .collect();
+        let prompts = mcp::list_prompts()
+            .into_iter()
+            .map(|v| McpPromptInfo {
+                name: v["name"].as_str().unwrap_or_default().to_string(),
+                description: v["description"].as_str().unwrap_or_default().to_string(),
+            })
+            .collect();
+        (tools, resources, prompts)
+    })
 }
 
 #[derive(Serialize)]
@@ -53,6 +83,8 @@ pub struct McpStatusDto {
     pub port: u16,
     pub url: String,
     pub expose_lan: bool,
+    pub auth_required: bool,
+    pub auth_token: Option<String>,
     pub auto_start: bool,
     pub started_at: u64,
     pub request_count: u64,
@@ -71,6 +103,7 @@ pub struct McpClientEntry {
     pub config_path: String,
     pub exists: bool,
     pub parent_exists: bool,
+    pub supports_http: bool,
     pub status: String,
     pub configured_url: Option<String>,
 }
@@ -90,7 +123,7 @@ fn beacon_path(app: &tauri::AppHandle) -> Option<PathBuf> {
     config_dir(app).ok().map(|d| d.join(BEACON_FILE))
 }
 
-fn write_beacon(app: &tauri::AppHandle, url: &str, host: &str, port: u16) {
+fn write_beacon(app: &tauri::AppHandle, url: &str, host: &str, port: u16, auth_required: bool) {
     let Some(path) = beacon_path(app) else {
         return;
     };
@@ -105,6 +138,7 @@ fn write_beacon(app: &tauri::AppHandle, url: &str, host: &str, port: u16) {
         "url": url,
         "host": host,
         "port": port,
+        "authRequired": auth_required,
         "pid": std::process::id(),
     });
     if let Ok(bytes) = serde_json::to_vec_pretty(&body) {
@@ -121,9 +155,29 @@ pub(crate) fn remove_beacon(app: &tauri::AppHandle) {
 fn build_callbacks(app: &tauri::AppHandle) -> Arc<McpCallbacks> {
     let auth_dir = app_auth_dir(app);
     let skill_root = skill_cmds::skill_dir(app);
+    let app_for_submit = app.clone();
+    let app_for_sync = app.clone();
+    let app_for_pr = app.clone();
+    let root_for_sync = skill_root.clone();
+    let root_for_pr = skill_root.clone();
     Arc::new(McpCallbacks {
         submit_openfpga_core: Some(Box::new(move |draft: &openfpga_submit::SubmissionDraft| {
+            let _ = &app_for_submit;
             let res = github_cmds::submit_openfpga_core_from_dir(&auth_dir, draft)?;
+            serde_json::to_value(res).map_err(|e| err(ErrorCode::Json, e.to_string()))
+        })),
+        sync_skill: Some(Box::new(move |force: bool, check_only: bool| {
+            let tok = github_cmds::resolve_token(&app_for_sync);
+            skill_cmds::sync_skill_from_dir(&root_for_sync, tok.as_deref(), force, check_only)
+        })),
+        submit_skill_pr: Some(Box::new(move |id: &str| {
+            let tok = github_cmds::resolve_token(&app_for_pr).ok_or_else(|| {
+                err(
+                    ErrorCode::InstallRefused,
+                    "Sign in with GitHub (OAuth / PAT / gh CLI) first to open a Pull Request.",
+                )
+            })?;
+            let res = skill_cmds::submit_skill_pr_from_dir(&root_for_pr, &tok, id)?;
             serde_json::to_value(res).map_err(|e| err(ErrorCode::Json, e.to_string()))
         })),
         skill_root: Some(skill_root),
@@ -141,28 +195,7 @@ fn status_from_state(app: &tauri::AppHandle) -> McpStatusDto {
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    let tools = mcp::list_tools()
-        .into_iter()
-        .map(|v| McpToolInfo {
-            name: v["name"].as_str().unwrap_or_default().to_string(),
-            description: v["description"].as_str().unwrap_or_default().to_string(),
-        })
-        .collect();
-    let resources = mcp::list_resources()
-        .into_iter()
-        .map(|v| McpResourceInfo {
-            uri: v["uri"].as_str().unwrap_or_default().to_string(),
-            name: v["name"].as_str().unwrap_or_default().to_string(),
-            description: v["description"].as_str().unwrap_or_default().to_string(),
-        })
-        .collect();
-    let prompts = mcp::list_prompts()
-        .into_iter()
-        .map(|v| McpPromptInfo {
-            name: v["name"].as_str().unwrap_or_default().to_string(),
-            description: v["description"].as_str().unwrap_or_default().to_string(),
-        })
-        .collect();
+    let (tools, resources, prompts) = cached_metadata().clone();
 
     if let Ok(guard) = MCP_STATE.lock()
         && let Some(managed) = guard.as_ref()
@@ -175,6 +208,8 @@ fn status_from_state(app: &tauri::AppHandle) -> McpStatusDto {
                 port: snap.port,
                 url: snap.url,
                 expose_lan: managed.expose_lan,
+                auth_required: snap.auth_required,
+                auth_token: snap.auth_token,
                 auto_start: prefs.mcp_auto_start,
                 started_at: snap.started_at,
                 request_count: snap.request_count,
@@ -196,6 +231,8 @@ fn status_from_state(app: &tauri::AppHandle) -> McpStatusDto {
             port: port_pref,
             url: mcp_http::endpoint_url("127.0.0.1", port_pref),
             expose_lan: prefs.mcp_expose_lan,
+            auth_required: false,
+            auth_token: None,
             auto_start: prefs.mcp_auto_start,
             started_at: 0,
             request_count: 0,
@@ -218,6 +255,8 @@ fn status_from_state(app: &tauri::AppHandle) -> McpStatusDto {
         port: port_pref,
         url: mcp_http::endpoint_url("127.0.0.1", port_pref),
         expose_lan: prefs.mcp_expose_lan,
+        auth_required: false,
+        auth_token: None,
         auto_start: prefs.mcp_auto_start,
         started_at: 0,
         request_count: 0,
@@ -261,12 +300,13 @@ pub(crate) fn start_internal(
         McpHttpConfig {
             host: host.clone(),
             port: bind_port,
+            auth_token: None,
         },
         Some(callbacks),
     ) {
         Ok(srv) => {
             let snap = srv.snapshot();
-            write_beacon(app, &snap.url, &snap.host, snap.port);
+            write_beacon(app, &snap.url, &snap.host, snap.port, snap.auth_required);
             if let Ok(mut guard) = MCP_STATE.lock() {
                 *guard = Some(ManagedServer {
                     server: Some(srv),
@@ -351,6 +391,7 @@ struct KnownClient {
     id: &'static str,
     name: &'static str,
     root_key: &'static str,
+    supports_http: bool,
     path: PathBuf,
 }
 
@@ -380,6 +421,7 @@ fn known_clients() -> Vec<KnownClient> {
             id: "antigravity",
             name: "Antigravity",
             root_key: "mcpServers",
+            supports_http: true,
             path: home
                 .join(".gemini")
                 .join("antigravity")
@@ -389,18 +431,21 @@ fn known_clients() -> Vec<KnownClient> {
             id: "gemini-cli",
             name: "Gemini CLI",
             root_key: "mcpServers",
+            supports_http: true,
             path: home.join(".gemini").join("settings.json"),
         },
         KnownClient {
             id: "claude-code",
             name: "Claude Code",
             root_key: "mcpServers",
+            supports_http: true,
             path: home.join(".claude.json"),
         },
         KnownClient {
             id: "claude-desktop",
             name: "Claude Desktop",
             root_key: "mcpServers",
+            supports_http: false,
             path: app_support
                 .join("Claude")
                 .join("claude_desktop_config.json"),
@@ -409,12 +454,14 @@ fn known_clients() -> Vec<KnownClient> {
             id: "cursor",
             name: "Cursor",
             root_key: "mcpServers",
+            supports_http: true,
             path: home.join(".cursor").join("mcp.json"),
         },
         KnownClient {
             id: "windsurf",
             name: "Windsurf",
             root_key: "mcpServers",
+            supports_http: true,
             path: home
                 .join(".codeium")
                 .join("windsurf")
@@ -424,6 +471,7 @@ fn known_clients() -> Vec<KnownClient> {
             id: "vscode",
             name: "VS Code",
             root_key: "servers",
+            supports_http: true,
             path: app_support.join("Code").join("User").join("mcp.json"),
         },
     ]
@@ -443,6 +491,7 @@ fn inspect_client(c: &KnownClient) -> McpClientEntry {
         if let Some(url) = entry
             .get("url")
             .or_else(|| entry.get("serverUrl"))
+            .or_else(|| entry.get("httpUrl"))
             .and_then(Value::as_str)
         {
             status = "connected_http".to_string();
@@ -458,6 +507,7 @@ fn inspect_client(c: &KnownClient) -> McpClientEntry {
         config_path: c.path.to_string_lossy().into_owned(),
         exists,
         parent_exists,
+        supports_http: c.supports_http,
         status,
         configured_url,
     }
@@ -524,18 +574,51 @@ pub fn mcp_client_configure(
 
     match mode.as_str() {
         "http" => {
-            let live_url = status_from_state(&app).url;
-            let entry = if client.id == "vscode" {
-                json!({ "type": "http", "url": live_url })
-            } else {
-                json!({ "url": live_url })
-            };
-            servers.insert(mcp::SERVER_NAME.to_string(), entry);
+            if !client.supports_http {
+                return Err(err(
+                    ErrorCode::InstallRefused,
+                    format!(
+                        "{} only supports stdio MCP servers in {}; use Connect (stdio).",
+                        client.name,
+                        client.path.display()
+                    ),
+                ));
+            }
+            let live = status_from_state(&app);
+            let mut entry = Map::new();
+            match client.id {
+                "vscode" | "claude-code" => {
+                    entry.insert("type".into(), json!("http"));
+                    entry.insert("url".into(), json!(live.url));
+                }
+                "gemini-cli" => {
+                    entry.insert("httpUrl".into(), json!(live.url));
+                }
+                "antigravity" | "windsurf" => {
+                    entry.insert("serverUrl".into(), json!(live.url));
+                }
+                _ => {
+                    entry.insert("url".into(), json!(live.url));
+                }
+            }
+            if live.auth_required
+                && let Some(tok) = live.auth_token.as_deref()
+            {
+                entry.insert(
+                    "headers".into(),
+                    json!({ "Authorization": format!("Bearer {tok}") }),
+                );
+            }
+            servers.insert(mcp::SERVER_NAME.to_string(), Value::Object(entry));
         }
         "stdio" => {
+            #[cfg(windows)]
+            let bin_name = "apdt.exe";
+            #[cfg(not(windows))]
+            let bin_name = "apdt";
             let cmd = env::current_exe()
                 .ok()
-                .and_then(|exe| exe.parent().map(|dir| dir.join("apdt")))
+                .and_then(|exe| exe.parent().map(|dir| dir.join(bin_name)))
                 .filter(|p| p.is_file())
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "apdt".to_string());
@@ -562,6 +645,8 @@ pub fn mcp_client_configure(
     let serialized = serde_json::to_vec_pretty(&Value::Object(root))
         .map_err(|e| err(ErrorCode::Json, e.to_string()))?;
     fs::write(&tmp, serialized)?;
+    #[cfg(windows)]
+    let _ = fs::remove_file(&client.path);
     fs::rename(&tmp, &client.path)?;
 
     Ok(known_clients().iter().map(inspect_client).collect())

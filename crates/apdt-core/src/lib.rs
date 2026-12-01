@@ -4,6 +4,7 @@
 //! QR/TPG diagnostics & check-summary decoding, SD-card role detection, and
 //! monochrome `.bin` image conversion (`icon.bin` 36×36, `platform.bin` 521×165).
 
+pub mod app_update;
 pub mod build_series;
 pub mod builder;
 pub mod builds;
@@ -21,6 +22,7 @@ pub mod core_preview;
 pub mod core_state;
 pub mod core_version;
 pub mod corehub;
+pub mod device;
 pub mod diag;
 pub mod diagnostics;
 mod error;
@@ -36,6 +38,7 @@ pub mod menu_symptoms;
 pub mod openfpga_submit;
 pub mod package_editor;
 pub mod persist_layout;
+pub mod quartus_report;
 pub mod results;
 pub mod run_notes;
 pub mod screenshots;

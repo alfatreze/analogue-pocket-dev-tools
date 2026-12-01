@@ -5,6 +5,7 @@
 use apdt_core::{
     ErrorCode,
     github_oauth::{self, DevicePollOutcome, OAuthClientIdSource, OAuthConfig, StoredGitHubAuth},
+    mcp::PROTOCOL_VERSION,
     mcp::{self, McpCallbacks},
     mcp_http::{McpHttpConfig, McpHttpServer},
     skill_kb::{self, KbEntrySummary, LearningDraft, LearningKind},
@@ -270,8 +271,36 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
     let callbacks = McpCallbacks {
         submit_openfpga_core: None,
         skill_root: Some(dir.path().to_path_buf()),
+        ..McpCallbacks::default()
     };
 
+    // Default 2025-06-18 + 2025-03-26 negotiation
+    let init_default = rpc_call(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "initialize",
+            "params": {}
+        }),
+        Some(&callbacks),
+    );
+    assert_eq!(init_default["result"]["protocolVersion"], "2025-06-18");
+    assert!(init_default["result"]["capabilities"]["completions"].is_object());
+    assert!(init_default["result"]["instructions"].is_string());
+    assert!(init_default["result"]["serverInfo"]["title"].is_string());
+
+    let init_2025 = rpc_call(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        }),
+        Some(&callbacks),
+    );
+    assert_eq!(init_2025["result"]["protocolVersion"], "2025-03-26");
+
+    // Backward-compatible 2024-11-05 negotiation
     let init = rpc_call(
         json!({
             "jsonrpc": "2.0",
@@ -311,12 +340,23 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 32);
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
+        "pocket_list_mounted_cards",
+        "pocket_quartus_report",
+        "pocket_verify_bitstream",
+        "pocket_card_install",
+        "pocket_skill_list",
+        "pocket_skill_status",
+        "pocket_skill_sync",
         "pocket_skill_search",
         "pocket_skill_read",
         "pocket_skill_learn",
+        "pocket_skill_queue_list",
+        "pocket_skill_validate",
+        "pocket_skill_queue_remove",
+        "pocket_skill_submit_pr",
     ] {
         assert!(
             tool_names.contains(&expected),
@@ -327,15 +367,89 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
         assert!(t["name"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(t["description"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(t["inputSchema"].is_object());
+        let ann = &t["annotations"];
+        assert!(ann.is_object(), "missing annotations on {}", t["name"]);
+        assert!(ann["title"].is_string());
+        assert!(ann["readOnlyHint"].is_boolean());
+        assert!(ann["destructiveHint"].is_boolean());
+        assert!(ann["idempotentHint"].is_boolean());
+        assert!(ann["openWorldHint"].is_boolean());
+    }
+    for typed_check in [
+        ("pocket_plan_build", "spec"),
+        ("pocket_build_core", "spec"),
+        ("pocket_package_edit_save", "edits"),
+    ] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == typed_check.0)
+            .expect("tool present");
+        let props = &tool["inputSchema"]["properties"][typed_check.1]["properties"];
+        assert!(
+            props.is_object() && !props.as_object().unwrap().is_empty(),
+            "{}.{} must expose typed properties",
+            typed_check.0,
+            typed_check.1
+        );
+    }
+    for tau_tool in [
+        "pocket_card_role",
+        "pocket_decode_screenshot_report",
+        "pocket_read_persisted_settings",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == tau_tool)
+            .expect("tau tool present");
+        assert!(
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("[Tau-specific]"),
+            "expected [Tau-specific] prefix on {tau_tool}"
+        );
     }
 
-    // Resources list + read
+    // Resources list + templates + read
     let res_list = rpc_call(
         json!({ "jsonrpc": "2.0", "id": 4, "method": "resources/list" }),
         Some(&callbacks),
     );
     let resources = res_list["result"]["resources"].as_array().unwrap();
     assert_eq!(resources.len(), 5);
+
+    let tpl_list = rpc_call(
+        json!({ "jsonrpc": "2.0", "id": 40, "method": "resources/templates/list" }),
+        Some(&callbacks),
+    );
+    let templates = tpl_list["result"]["resourceTemplates"].as_array().unwrap();
+    assert_eq!(templates.len(), 2);
+    assert_eq!(
+        templates[0]["uriTemplate"],
+        "apdt://skill/analogue-pocket-dev/{+path}"
+    );
+
+    let limits_read = rpc_call(
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": { "uri": "apdt://specs/pocket-limits" }
+        }),
+        Some(&callbacks),
+    );
+    let limits_json: Value = serde_json::from_str(
+        limits_read["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        limits_json["icon_bin"]["byte_layout"],
+        "[brightness_u8, 0x00]"
+    );
+    assert_eq!(limits_json["icon_bin"]["rotation"], "90deg_ccw");
+
     for uri in [
         "apdt://specs/pocket-limits",
         "apdt://specs/library-platforms",
@@ -359,6 +473,8 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
     for uri in [
         "apdt://skill/analogue-pocket-dev/SKILL.md",
         "apdt://skill/analogue-pocket-dev/INDEX.md",
+        "apdt://skill/analogue-pocket-dev/references/sd-packaging-assets.md",
+        "apdt://skill/analogue-pocket-dev/kb/KB-079",
     ] {
         let read = rpc_call(
             json!({
@@ -381,10 +497,8 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
         json!({ "jsonrpc": "2.0", "id": 6, "method": "prompts/list" }),
         Some(&callbacks),
     );
-    assert_eq!(
-        prompts_list["result"]["prompts"].as_array().unwrap().len(),
-        3
-    );
+    let prompts = prompts_list["result"]["prompts"].as_array().unwrap();
+    assert_eq!(prompts.len(), 5);
 
     let p1 = rpc_call(
         json!({
@@ -469,7 +583,7 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
         }),
         Some(&callbacks),
     );
-    assert_eq!(unknown_res["error"]["code"], -32602);
+    assert_eq!(unknown_res["error"]["code"], -32002);
 }
 
 #[test]
@@ -671,7 +785,7 @@ fn mcp_end_to_end_core_authoring_and_submission_pipeline() {
                 "submitted_as": "oauth-dev"
             }))
         })),
-        skill_root: None,
+        ..McpCallbacks::default()
     };
 
     let refused = tool_call(
@@ -1233,7 +1347,7 @@ Run test on Pocket.
     assert!(appended.contains("last_verified: 2026-12-01"));
     assert!(appended.contains("status: hardware-validated"));
     assert!(appended.contains("confidence: high"));
-    assert!(appended.contains("  - first-hand hardware capture (2026-12-01)"));
+    assert!(appended.contains("  - \"first-hand hardware capture (2026-12-01)\""));
     let update_pos = appended.find("### Update (2026-12-01)").unwrap();
     let validate_pos = appended.find("## How to validate on hardware").unwrap();
     assert!(update_pos < validate_pos);
@@ -1281,11 +1395,74 @@ Run test on Pocket.
     skill_kb::delete_learning(root, &saved_new.id).expect("delete_learning");
     assert!(skill_kb::list_learnings(root).unwrap().is_empty());
 
-    // End-to-end pocket_skill_search / pocket_skill_read / pocket_skill_learn via MCP JSON-RPC
+    // End-to-end pocket_skill_list / status / sync / search / read / learn / queue / validate / remove / submit_pr
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sync_calls_ref = Arc::clone(&sync_calls);
+    let pr_calls = Arc::new(AtomicUsize::new(0));
+    let pr_calls_ref = Arc::clone(&pr_calls);
     let callbacks = McpCallbacks {
         submit_openfpga_core: None,
+        sync_skill: Some(Box::new(move |force, check_only| {
+            sync_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "updated": !check_only,
+                "check_only": check_only,
+                "force": force,
+                "up_to_date": false,
+                "local_commit_sha": "bundled-seed",
+                "upstream_commit_sha": "abcdef1234567890",
+            }))
+        })),
+        submit_skill_pr: Some(Box::new(move |id| {
+            pr_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(json!({
+                "pr_number": 99,
+                "html_url": "https://github.com/alfatreze/analogue-pocket-dev-skill/pull/99",
+                "branch": format!("learn/{id}"),
+                "kb_id": "KB-999",
+            }))
+        })),
         skill_root: Some(root.to_path_buf()),
     };
+
+    // pocket_skill_list & pocket_skill_status
+    let list_res = tool_call(
+        10,
+        "pocket_skill_list",
+        json!({ "kind": "kb", "limit": 5 }),
+        Some(&callbacks),
+    );
+    assert_eq!(list_res["isError"], false);
+    assert!(list_res["structuredContent"]["kb_count"].as_u64().unwrap() > 5);
+    assert!(list_res["structuredContent"]["returned"].as_u64().unwrap() <= 5);
+
+    let status_res = tool_call(
+        11,
+        "pocket_skill_status",
+        json!({ "check_upstream": true }),
+        Some(&callbacks),
+    );
+    assert_eq!(status_res["isError"], false);
+    assert_eq!(
+        status_res["structuredContent"]["sync"]["commit_sha"],
+        "bundled-seed"
+    );
+    assert_eq!(
+        status_res["structuredContent"]["upstream_check"]["upstream_commit_sha"],
+        "abcdef1234567890"
+    );
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 1);
+
+    let sync_res = tool_call(
+        12,
+        "pocket_skill_sync",
+        json!({ "force": true, "check_only": false }),
+        Some(&callbacks),
+    );
+    assert_eq!(sync_res["isError"], false);
+    assert_eq!(sync_res["structuredContent"]["updated"], true);
+    assert_eq!(sync_calls.load(Ordering::SeqCst), 2);
+
     let search_res = tool_call(
         1,
         "pocket_skill_search",
@@ -1294,9 +1471,15 @@ Run test on Pocket.
     );
     assert_eq!(search_res["isError"], false);
     assert!(
-        search_res["structuredContent"]
+        search_res["structuredContent"]["hits"]
             .as_array()
             .is_some_and(|xs| xs.iter().any(|x| x["id"] == "KB-079"))
+    );
+    assert!(
+        search_res["structuredContent"]["count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
     );
 
     let read_res = tool_call(
@@ -1310,6 +1493,81 @@ Run test on Pocket.
         .as_str()
         .expect("KB-079 content");
     assert!(kb79_content.contains("id: KB-079"));
+    let kb79_meta = skill_kb::parse_frontmatter(kb79_content, "KB-079.md").expect("KB-079 meta");
+    let kb79_guard = kb79_meta
+        .title
+        .split_whitespace()
+        .next()
+        .unwrap_or("Analogue")
+        .to_string();
+
+    // Leak guard rejects public draft containing local path or private-patterns.txt match
+    fs::write(root.join(".apdt-private-patterns.txt"), "SecretCoreName\n").unwrap();
+    let leak_err = tool_call(
+        30,
+        "pocket_skill_learn",
+        json!({
+            "kind": "new_entry",
+            "title": "Public note leak check",
+            "claim": "Seen in /Users/alice/projects/SecretCoreName during bench test.",
+            "evidence": "Observed once."
+        }),
+        Some(&callbacks),
+    );
+    assert_eq!(leak_err["isError"], true);
+    assert!(
+        leak_err["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Leak guard")
+    );
+
+    // local_only draft bypasses public leak guard and stores project_note safely
+    let local_note = tool_call(
+        31,
+        "pocket_skill_learn",
+        json!({
+            "kind": "new_entry",
+            "title": "Local bench reminder",
+            "claim": "SecretCoreName SDRAM bank interleaving setup.",
+            "evidence": "Run from /Users/alice/bench.",
+            "local_only": true,
+            "project_note": "Keep in workspace only."
+        }),
+        Some(&callbacks),
+    );
+    assert_eq!(local_note["isError"], false);
+    let local_id = local_note["structuredContent"]["draft"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(local_note["structuredContent"]["draft"]["local_only"], true);
+
+    // evidence_update requires matching title_contains
+    let missing_guard = tool_call(
+        32,
+        "pocket_skill_learn",
+        json!({
+            "kind": "evidence_update",
+            "target_kb_id": "KB-079",
+            "evidence": "Missing title_contains must fail."
+        }),
+        Some(&callbacks),
+    );
+    assert_eq!(missing_guard["isError"], true);
+
+    let wrong_guard = tool_call(
+        33,
+        "pocket_skill_learn",
+        json!({
+            "kind": "evidence_update",
+            "target_kb_id": "KB-079",
+            "title_contains": "CompletelyWrongTitleXYZ",
+            "evidence": "Wrong guard must fail."
+        }),
+        Some(&callbacks),
+    );
+    assert_eq!(wrong_guard["isError"], true);
 
     let learn_new = tool_call(
         3,
@@ -1329,6 +1587,10 @@ Run test on Pocket.
         Some(&callbacks),
     );
     assert_eq!(learn_new["isError"], false);
+    let new_id = learn_new["structuredContent"]["draft"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert_eq!(
         learn_new["structuredContent"]["draft"]["created_by"],
         "mcp-agent"
@@ -1350,6 +1612,7 @@ Run test on Pocket.
         json!({
             "kind": "evidence_update",
             "target_kb_id": "KB-079",
+            "title_contains": kb79_guard,
             "status": "hardware-validated",
             "confidence": "high",
             "evidence": "Re-verified on Pocket OS 2.4.",
@@ -1363,10 +1626,313 @@ Run test on Pocket.
         .expect("updated markdown preview");
     assert!(upd_md.contains("## Claim"));
     assert!(upd_md.contains("Re-verified on Pocket OS 2.4."));
+    assert_eq!(skill_kb::list_learnings(root).unwrap().len(), 3);
+
+    // Queue list & validate (with claim immutability warning on inline evidence_update)
+    let q_list = tool_call(
+        34,
+        "pocket_skill_queue_list",
+        json!({ "filter": "all", "include_preview": true }),
+        Some(&callbacks),
+    );
+    assert_eq!(q_list["isError"], false);
+    assert_eq!(q_list["structuredContent"]["count"], 3);
+
+    let val_inline = tool_call(
+        35,
+        "pocket_skill_validate",
+        json!({
+            "kind": "evidence_update",
+            "target_kb_id": "KB-079",
+            "title_contains": kb79_guard,
+            "claim": "Attempted overwrite of immutable claim",
+            "evidence": "Confirmed on hardware."
+        }),
+        Some(&callbacks),
+    );
+    assert_eq!(val_inline["isError"], false);
+    assert_eq!(val_inline["structuredContent"]["valid"], true);
+    assert!(
+        val_inline["structuredContent"]["warnings"]
+            .as_array()
+            .is_some_and(|ws| ws
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("immutable")))
+    );
+
+    // submit_pr refuses local_only, refuses confirm=false, succeeds on valid public draft
+    let pr_local_refused = tool_call(
+        36,
+        "pocket_skill_submit_pr",
+        json!({ "id": local_id, "confirm": true }),
+        Some(&callbacks),
+    );
+    assert_eq!(pr_local_refused["isError"], true);
+
+    let pr_confirm_refused = tool_call(
+        37,
+        "pocket_skill_submit_pr",
+        json!({ "id": new_id, "confirm": false }),
+        Some(&callbacks),
+    );
+    assert_eq!(pr_confirm_refused["isError"], true);
+    assert_eq!(pr_calls.load(Ordering::SeqCst), 0);
+
+    let pr_ok = tool_call(
+        38,
+        "pocket_skill_submit_pr",
+        json!({ "id": new_id, "confirm": true }),
+        Some(&callbacks),
+    );
+    assert_eq!(pr_ok["isError"], false);
+    assert_eq!(pr_ok["structuredContent"]["pr_number"], 99);
+    assert_eq!(pr_calls.load(Ordering::SeqCst), 1);
+
+    // queue_remove requires confirm=true
+    let rm_refused = tool_call(
+        39,
+        "pocket_skill_queue_remove",
+        json!({ "id": local_id, "confirm": false }),
+        Some(&callbacks),
+    );
+    assert_eq!(rm_refused["isError"], true);
+
+    let rm_ok = tool_call(
+        40,
+        "pocket_skill_queue_remove",
+        json!({ "id": local_id, "confirm": true }),
+        Some(&callbacks),
+    );
+    assert_eq!(rm_ok["isError"], false);
+    assert_eq!(rm_ok["structuredContent"]["removed"], true);
     assert_eq!(skill_kb::list_learnings(root).unwrap().len(), 2);
 }
 
-fn send_http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String, Vec<u8>) {
+#[test]
+fn mcp_quartus_report_verify_bitstream_and_card_install_tools() {
+    let dir = ScratchDir::new("apdt-mcp-core-loop");
+    let q_dir = dir.path().join("quartus");
+    let out_files = q_dir.join("output_files");
+    fs::create_dir_all(&out_files).unwrap();
+
+    fs::write(
+        out_files.join("tau.fit.rpt"),
+        "\
+; Device ; 5CEBA4F23C8 ;\n\
+; Logic utilization (in ALMs) ; 15,800 / 18,480 ( 86 % ) ;\n\
+; Total registers ; 19420 ;\n\
+; Total block memory bits ; 1,240,000 / 1,802,240 ( 69 % ) ;\n\
+; Total RAM Blocks ; 152 / 176 ( 86 % ) ;\n\
+; Total MLAB memory bits ; 12,400 ;\n\
+; Total DSP Blocks ; 12 / 66 ( 18 % ) ;\n\
+; Total PLLs ; 2 / 4 ( 50 % ) ;\n\
+; Total pins ; 96 / 224 ( 43 % ) ;\n\
+Warning (332174): Ignored filter at tau.sdc(14): *missing_net* could not be matched with a port\n\
+Critical Warning (332012): Synopsys Design Constraints File file not found: 'extra.sdc'\n",
+    )
+    .unwrap();
+
+    fs::write(
+        out_files.join("tau.sta.rpt"),
+        "\
+; Slow 1100mV 85C Model Setup Summary ;\n\
+; Clock ; Slack ; End Point TNS ;\n\
+; clk_sys ; -0.412 ; -3.200 ;\n\
+\n\
+; Slow 1100mV 85C Model Hold Summary ;\n\
+; Clock ; Slack ; End Point TNS ;\n\
+; clk_sys ; 0.215 ; 0.000 ;\n\
+\n\
+; Slow 1100mV 85C Model Fmax Summary ;\n\
+; Fmax ; Restricted Fmax ; Clock Name ;\n\
+; 74.20 MHz ; 74.20 MHz ; clk_sys ;\n\
+\n\
+; Slow 1100mV 0C Model Setup Summary ;\n\
+; Clock ; Slack ; End Point TNS ;\n\
+; clk_sys ; 0.120 ; 0.000 ;\n\
+\n\
+; Fast 1100mV 85C Model Setup Summary ;\n\
+; Clock ; Slack ; End Point TNS ;\n\
+; clk_sys ; 0.910 ; 0.000 ;\n\
+\n\
+; Fast 1100mV 0C Model Setup Summary ;\n\
+; Clock ; Slack ; End Point TNS ;\n\
+; clk_sys ; 1.150 ; 0.000 ;\n",
+    )
+    .unwrap();
+
+    let qr = tool_call(1, "pocket_quartus_report", json!({ "dir": q_dir }), None);
+    assert_eq!(qr["isError"], false);
+    let qsc = &qr["structuredContent"];
+    assert_eq!(qsc["resources"]["pocket_device_match"], true);
+    assert_eq!(qsc["resources"]["alms_used"], 15_800);
+    assert_eq!(qsc["resources"]["m10k_used"], 152);
+    assert_eq!(qsc["resources"]["mlab_bits_used"], 12_400);
+    assert_eq!(qsc["timing"]["corners_found"], 4);
+    assert_eq!(qsc["timing"]["timing_met"], false);
+    assert!((qsc["timing"]["worst_setup_slack_ns"].as_f64().unwrap() + 0.412).abs() < 1e-6);
+    assert!(!qsc["budget_warnings"].as_array().unwrap().is_empty());
+    assert!(!qsc["sdc_warnings"].as_array().unwrap().is_empty());
+    assert!(!qsc["critical_warnings"].as_array().unwrap().is_empty());
+
+    // Build a package, install it onto a card with SHA-256 verification + cache clear, then verify bitstream
+    let raw_rbf = dir.path().join("core.rbf");
+    fs::write(&raw_rbf, [0x12u8, 0x34, 0x56, 0x78, 0x9A]).unwrap();
+    let pkg_zip = dir.path().join("dev.CoreLoop_1.0.0.zip");
+    let scaf = tool_call(
+        2,
+        "pocket_package_scaffold",
+        json!({
+            "spec": {
+                "author": "dev",
+                "shortname": "CoreLoop",
+                "platform_id": "loopplat",
+                "version": "1.0.0",
+                "date_release": "2026-12-01",
+                "rbf_path": raw_rbf
+            },
+            "dest": pkg_zip
+        }),
+        None,
+    );
+    assert_eq!(scaf["isError"], false);
+
+    let card_root = dir.path().join("PocketCard");
+    let backup_outside = dir.path().join("Backups");
+    fs::create_dir_all(card_root.join("System")).unwrap();
+    fs::write(card_root.join("System/cores_cache.bin"), b"stale-cache").unwrap();
+
+    let _card_guard = CARD_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Plan first to obtain confirmation_token
+    let plan_res = tool_call(
+        29,
+        "pocket_card_install_plan",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card_root,
+        }),
+        None,
+    );
+    assert_eq!(plan_res["isError"], false);
+    let plan_id = plan_res["structuredContent"]["id"]
+        .as_str()
+        .expect("plan.id")
+        .to_string();
+
+    // Refuse install without confirm=true
+    let inst_refused = tool_call(
+        3,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card_root,
+            "confirmation_token": plan_id,
+            "confirm": false
+        }),
+        None,
+    );
+    assert_eq!(inst_refused["isError"], true);
+
+    // Refuse install when confirmation_token is missing
+    let inst_missing_tok = tool_call(
+        30,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card_root,
+            "confirm": true
+        }),
+        None,
+    );
+    assert_eq!(inst_missing_tok["isError"], true);
+
+    // Refuse install when backup_dir is inside card_root
+    let inst_bad_backup = tool_call(
+        4,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card_root,
+            "backup_dir": card_root.join("Backups"),
+            "confirmation_token": plan_id,
+            "confirm": true
+        }),
+        None,
+    );
+    assert_eq!(inst_bad_backup["isError"], true);
+
+    // Execute install cleanly with matching confirmation_token
+    let inst_ok = tool_call(
+        5,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card_root,
+            "backup_dir": backup_outside,
+            "confirmation_token": plan_id,
+            "confirm": true
+        }),
+        None,
+    );
+    assert_eq!(inst_ok["isError"], false);
+    assert!(
+        inst_ok["structuredContent"]["verified_files"]
+            .as_u64()
+            .unwrap()
+            >= 8
+    );
+    assert!(!card_root.join("System/cores_cache.bin").exists());
+    assert!(
+        inst_ok["structuredContent"]["bitstream_sha256s"]["Cores/dev.CoreLoop/bitstream.rbf_r"]
+            .is_string()
+    );
+
+    // Verify bitstream matches expected bit-reversed SHA-256 of raw .rbf
+    let ver_ok = tool_call(
+        6,
+        "pocket_verify_bitstream",
+        json!({
+            "source_path": raw_rbf,
+            "card_root": card_root,
+            "core_id": "dev.CoreLoop"
+        }),
+        None,
+    );
+    assert_eq!(ver_ok["isError"], false);
+    assert_eq!(ver_ok["structuredContent"]["status"], "match");
+    assert_eq!(ver_ok["structuredContent"]["matches"], true);
+
+    // Overwrite target with unreversed raw .rbf -> detect unreversed_raw_on_target
+    fs::copy(
+        &raw_rbf,
+        card_root.join("Cores/dev.CoreLoop/bitstream.rbf_r"),
+    )
+    .unwrap();
+    let ver_unrev = tool_call(
+        7,
+        "pocket_verify_bitstream",
+        json!({
+            "source_path": raw_rbf,
+            "card_root": card_root,
+            "core_id": "dev.CoreLoop"
+        }),
+        None,
+    );
+    assert_eq!(
+        ver_unrev["structuredContent"]["status"],
+        "unreversed_raw_on_target"
+    );
+    assert_eq!(ver_unrev["structuredContent"]["matches"], false);
+}
+
+fn send_http_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> (u16, String, Vec<u8>) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect to McpHttpServer");
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
@@ -1376,11 +1942,25 @@ fn send_http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, S
         .expect("set write timeout");
 
     let payload = body.unwrap_or("");
-    let mut raw_req =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    let has_host = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let mut raw_req = format!("{method} {path} HTTP/1.1\r\n");
+    if !has_host {
+        raw_req.push_str(&format!("Host: 127.0.0.1:{port}\r\n"));
+    }
+    raw_req.push_str("Connection: close\r\n");
+    for (k, v) in extra_headers {
+        raw_req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let has_accept = extra_headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("accept"));
     if body.is_some() {
         raw_req.push_str("Content-Type: application/json\r\n");
-        raw_req.push_str("Accept: application/json, text/event-stream\r\n");
+        if !has_accept {
+            raw_req.push_str("Accept: application/json, text/event-stream\r\n");
+        }
         raw_req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
     }
     raw_req.push_str("\r\n");
@@ -1407,17 +1987,34 @@ fn send_http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, S
     (status, head, resp_body)
 }
 
+fn send_http(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String, Vec<u8>) {
+    send_http_with_headers(port, method, path, &[], body)
+}
+
+fn extract_header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.lines().find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case(name) {
+            Some(v.trim())
+        } else {
+            None
+        }
+    })
+}
+
 #[test]
 fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     let dir = ScratchDir::new("apdt-mcp-http");
     let callbacks = Arc::new(McpCallbacks {
         submit_openfpga_core: None,
         skill_root: Some(dir.path().to_path_buf()),
+        ..McpCallbacks::default()
     });
     let server = McpHttpServer::start(
         McpHttpConfig {
             host: "127.0.0.1".into(),
             port: 0,
+            auth_token: None,
         },
         Some(callbacks),
     )
@@ -1425,6 +2022,8 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
 
     let init_snap = server.snapshot();
     assert!(init_snap.running);
+    assert!(!init_snap.auth_required);
+    assert!(init_snap.auth_token.is_none());
     assert!(init_snap.port > 0);
     assert_eq!(init_snap.request_count, 0);
     assert_eq!(
@@ -1433,20 +2032,70 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     );
     let port = init_snap.port;
 
-    // 1. OPTIONS CORS preflight
-    let (status, head, body) = send_http(port, "OPTIONS", "/mcp", None);
+    // 1. Origin & Host security checks
+    for bad_origin in [
+        "https://evil.example",
+        "http://localhost.evil.com",
+        "null",
+        "http://user@localhost",
+    ] {
+        let (st_opt, head_opt, _) =
+            send_http_with_headers(port, "OPTIONS", "/mcp", &[("Origin", bad_origin)], None);
+        assert_eq!(st_opt, 403, "expected 403 on OPTIONS for {bad_origin}");
+        assert!(extract_header(&head_opt, "Access-Control-Allow-Origin").is_none());
+
+        let (st_post, head_post, _) = send_http_with_headers(
+            port,
+            "POST",
+            "/mcp",
+            &[("Origin", bad_origin)],
+            Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+        );
+        assert_eq!(st_post, 403, "expected 403 on POST for {bad_origin}");
+        assert!(extract_header(&head_post, "Access-Control-Allow-Origin").is_none());
+    }
+
+    let (st_host, _, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/health",
+        &[("Host", "evil.example:41737")],
+        None,
+    );
+    assert_eq!(st_host, 403);
+
+    // Localhost Origin is allowed and reflected (never `*`)
+    let (status, head, body) = send_http_with_headers(
+        port,
+        "OPTIONS",
+        "/mcp",
+        &[("Origin", "http://localhost:5173")],
+        None,
+    );
     assert_eq!(status, 204);
     assert!(body.is_empty());
-    assert!(head.contains("Access-Control-Allow-Origin: *"));
+    assert_eq!(
+        extract_header(&head, "Access-Control-Allow-Origin"),
+        Some("http://localhost:5173")
+    );
+
+    // Missing Origin (local CLI/agent SDK) is allowed without ACAO header
+    let (status, head, _) = send_http(port, "OPTIONS", "/mcp", None);
+    assert_eq!(status, 204);
+    assert!(extract_header(&head, "Access-Control-Allow-Origin").is_none());
 
     // 2. GET /health
     let (status, _, body) = send_http(port, "GET", "/health", None);
     assert_eq!(status, 200);
     let health: Value = serde_json::from_slice(&body).expect("health json");
     assert_eq!(health["status"], "ok");
-    assert_eq!(health["tools"], 21);
+    assert_eq!(health["protocolVersion"], PROTOCOL_VERSION);
+    assert_eq!(health["originPolicy"], "localhost-only");
+    assert_eq!(health["authRequired"], false);
+    assert_eq!(health["tools"], 32);
     assert_eq!(health["resources"], 5);
-    assert_eq!(health["prompts"], 3);
+    assert_eq!(health["resourceTemplates"], 2);
+    assert_eq!(health["prompts"], 5);
     assert_eq!(health["url"], init_snap.url);
 
     // 3. GET /skill/SKILL.md
@@ -1467,31 +2116,68 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     assert!(head.contains("text/markdown"));
     assert!(String::from_utf8_lossy(&body).contains("id: KB-079"));
 
-    // 6. POST /mcp initialize
+    // 6. POST /mcp initialize (2025-03-26) -> unique Mcp-Session-Id per session
     let init_req = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
-        "params": { "protocolVersion": "2024-11-05" }
+        "params": { "protocolVersion": "2025-03-26" }
     }))
     .unwrap();
-    let (status, head, body) = send_http(port, "POST", "/mcp", Some(&init_req));
+    let (status, head1, body1) = send_http(port, "POST", "/mcp", Some(&init_req));
     assert_eq!(status, 200);
-    assert!(head.contains("Mcp-Session-Id: apdt-local"));
-    let init_resp: Value = serde_json::from_slice(&body).expect("initialize json");
-    assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
+    let sid1 = extract_header(&head1, "Mcp-Session-Id")
+        .expect("Mcp-Session-Id header")
+        .to_string();
+    assert!(sid1.starts_with("apdt-") && sid1 != "apdt-local");
+    assert_eq!(
+        extract_header(&head1, "MCP-Protocol-Version"),
+        Some("2025-03-26")
+    );
+    let init_resp1: Value = serde_json::from_slice(&body1).expect("initialize json");
+    assert_eq!(init_resp1["result"]["protocolVersion"], "2025-03-26");
 
-    // 7. POST /mcp tools/list
+    let (status, head2, _) = send_http(port, "POST", "/mcp", Some(&init_req));
+    assert_eq!(status, 200);
+    let sid2 = extract_header(&head2, "Mcp-Session-Id")
+        .expect("second Mcp-Session-Id")
+        .to_string();
+    assert_ne!(sid1, sid2, "each initialize must mint a unique session id");
+
+    // DELETE /mcp terminates sid2
+    let (del_status, _, _) =
+        send_http_with_headers(port, "DELETE", "/mcp", &[("Mcp-Session-Id", &sid2)], None);
+    assert_eq!(del_status, 204);
+    let (after_del, _, _) = send_http_with_headers(
+        port,
+        "POST",
+        "/mcp",
+        &[("Mcp-Session-Id", &sid2)],
+        Some(r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#),
+    );
+    assert_eq!(after_del, 404);
+
+    // 7. POST /mcp tools/list using sid1
     let list_req = serde_json::to_string(&json!({
         "jsonrpc": "2.0",
         "id": 2,
         "method": "tools/list"
     }))
     .unwrap();
-    let (status, _, body) = send_http(port, "POST", "/mcp", Some(&list_req));
+    let (status, head_list, body) = send_http_with_headers(
+        port,
+        "POST",
+        "/mcp",
+        &[("Mcp-Session-Id", &sid1)],
+        Some(&list_req),
+    );
     assert_eq!(status, 200);
+    assert_eq!(
+        extract_header(&head_list, "Mcp-Session-Id"),
+        Some(sid1.as_str())
+    );
     let list_resp: Value = serde_json::from_slice(&body).expect("tools/list json");
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 21);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 32);
 
     // 8. POST /mcp tools/call pocket_skill_search
     let call_req = serde_json::to_string(&json!({
@@ -1509,7 +2195,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     let call_resp: Value = serde_json::from_slice(&body).expect("tools/call json");
     assert_eq!(call_resp["result"]["isError"], false);
     assert!(
-        call_resp["result"]["structuredContent"]
+        call_resp["result"]["structuredContent"]["hits"]
             .as_array()
             .is_some_and(|xs| xs.iter().any(|x| x["id"] == "KB-079"))
     );
@@ -1527,8 +2213,8 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     // 10. Verify snapshot request_count and recent_requests
     let snap = server.snapshot();
     assert!(snap.running);
-    assert_eq!(snap.request_count, 4);
-    assert_eq!(snap.recent_requests.len(), 4);
+    assert_eq!(snap.request_count, 5);
+    assert_eq!(snap.recent_requests.len(), 5);
     assert_eq!(snap.recent_requests[0].method, "notifications/initialized");
     assert_eq!(snap.recent_requests[0].detail, "notification");
     assert!(snap.recent_requests[0].ok);
@@ -1547,4 +2233,592 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
         TcpStream::connect(("127.0.0.1", port)).is_err(),
         "stopped server should not accept new connections"
     );
+}
+
+fn assert_no_disallowed_schema_constructs(val: &Value, path: &str) {
+    match val {
+        Value::Object(map) => {
+            assert!(
+                !map.contains_key("oneOf"),
+                "disallowed 'oneOf' keyword in schema at {path}"
+            );
+            assert!(
+                !map.contains_key("const"),
+                "disallowed 'const' keyword in schema at {path}"
+            );
+            if let Some(ty) = map.get("type") {
+                assert!(
+                    !ty.is_array(),
+                    "disallowed array JSON-Schema type {ty} at {path}"
+                );
+            }
+            for (k, v) in map {
+                assert_no_disallowed_schema_constructs(v, &format!("{path}.{k}"));
+            }
+        }
+        Value::Array(items) => {
+            for (i, item) in items.iter().enumerate() {
+                assert_no_disallowed_schema_constructs(item, &format!("{path}[{i}]"));
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn mcp_tool_schemas_are_flat_and_typed_for_all_sdk_clients() {
+    let tools = mcp::list_tools();
+    assert_eq!(tools.len(), 32);
+    for tool in &tools {
+        let name = tool["name"].as_str().unwrap_or("<unnamed>");
+        assert_no_disallowed_schema_constructs(&tool["inputSchema"], name);
+    }
+    let edit_tool = tools
+        .iter()
+        .find(|t| t["name"] == "pocket_package_edit_save")
+        .expect("pocket_package_edit_save present");
+    let edits_props = &edit_tool["inputSchema"]["properties"]["edits"]["properties"];
+    assert_eq!(edits_props["platform_year"]["type"], "integer");
+    assert_eq!(edits_props["clear_platform_year"]["type"], "boolean");
+
+    let card_inst = tools
+        .iter()
+        .find(|t| t["name"] == "pocket_card_install")
+        .expect("pocket_card_install present");
+    let req = card_inst["inputSchema"]["required"].as_array().unwrap();
+    assert!(req.iter().any(|v| v == "confirmation_token"));
+    assert!(req.iter().any(|v| v == "confirm"));
+}
+
+#[test]
+fn mcp_protocol_2024_omits_structured_content_and_enforces_rpc_errors() {
+    let dir = ScratchDir::new("apdt-mcp-proto-errors");
+    let callbacks = McpCallbacks {
+        skill_root: Some(dir.path().to_path_buf()),
+        ..McpCallbacks::default()
+    };
+
+    // Response frame (no method, has result/error) must be silently ignored
+    assert!(
+        mcp::handle_message_with_protocol(
+            &json!({ "jsonrpc": "2.0", "id": 1, "result": {} }),
+            Some(&callbacks),
+            Some("2025-06-18"),
+        )
+        .is_none()
+    );
+
+    // Malformed request without jsonrpc:"2.0" -> -32600
+    let bad_req = mcp::handle_message_with_protocol(
+        &json!({ "id": 2, "method": "ping" }),
+        Some(&callbacks),
+        None,
+    )
+    .expect("error frame");
+    assert_eq!(bad_req["error"]["code"], -32600);
+
+    // Unknown tool -> JSON-RPC -32602
+    let bad_tool = mcp::handle_message_with_protocol(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "pocket_nonexistent_tool", "arguments": {} }
+        }),
+        Some(&callbacks),
+        Some("2025-06-18"),
+    )
+    .expect("error frame");
+    assert_eq!(bad_tool["error"]["code"], -32602);
+
+    // Missing resource -> JSON-RPC -32002
+    let bad_res = mcp::handle_message_with_protocol(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "apdt://specs/does-not-exist" }
+        }),
+        Some(&callbacks),
+        Some("2025-06-18"),
+    )
+    .expect("error frame");
+    assert_eq!(bad_res["error"]["code"], -32002);
+
+    // 2025-06-18 includes object structuredContent; 2024-11-05 omits structuredContent
+    let call_msg = json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "pocket_skill_search",
+            "arguments": { "query": "KB-079", "limit": 3 }
+        }
+    });
+    let r2025 =
+        mcp::handle_message_with_protocol(&call_msg, Some(&callbacks), Some("2025-06-18")).unwrap();
+    assert!(r2025["result"]["structuredContent"].is_object());
+    let r2024 =
+        mcp::handle_message_with_protocol(&call_msg, Some(&callbacks), Some("2024-11-05")).unwrap();
+    assert!(r2024["result"].get("structuredContent").is_none());
+
+    // completion/complete suggests skill files & KB IDs
+    let comp = mcp::handle_message_with_protocol(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "completion/complete",
+            "params": {
+                "ref": { "type": "ref/resource", "uri": "apdt://skill/analogue-pocket-dev/{+path}" },
+                "argument": { "name": "path", "value": "references/" }
+            }
+        }),
+        Some(&callbacks),
+        Some("2025-06-18"),
+    )
+    .unwrap();
+    let vals = comp["result"]["completion"]["values"].as_array().unwrap();
+    assert!(!vals.is_empty());
+    assert!(
+        vals.iter()
+            .all(|v| v.as_str().unwrap_or_default().starts_with("references/"))
+    );
+}
+
+static CARD_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn mcp_card_filters_mounted_cards_and_bitstream_traversal_guard() {
+    let _card_guard = CARD_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let mounted = tool_call(1, "pocket_list_mounted_cards", json!({}), None);
+    assert_eq!(mounted["isError"], false);
+    assert!(mounted["structuredContent"]["cards"].is_array());
+
+    // Traversal rejection on pocket_verify_bitstream
+    let dir = ScratchDir::new("apdt-mcp-ver-trav");
+    let raw = dir.path().join("core.rbf");
+    fs::write(&raw, [0x11u8, 0x22]).unwrap();
+    let bad = tool_call(
+        2,
+        "pocket_verify_bitstream",
+        json!({
+            "source_path": raw,
+            "card_root": dir.path(),
+            "core_id": "dev.Core",
+            "bitstream_filename": "../escape.rbf_r"
+        }),
+        None,
+    );
+    assert_eq!(bad["isError"], true);
+
+    // pocket_check_card filters (core_id, only_issues) + card_role
+    let card = dir.path().join("Card");
+    let c_good = card.join("Cores/dev.Good");
+    let c_bad = card.join("Cores/dev.Broken");
+    fs::create_dir_all(&c_good).unwrap();
+    fs::create_dir_all(&c_bad).unwrap();
+    fs::create_dir_all(card.join("Platforms")).unwrap();
+    apdt_core::card_role::set_test(&card, "Card", 1).unwrap();
+    let pkg_zip = dir.path().join("dev.Good_1.0.0.zip");
+    let sc = tool_call(
+        3,
+        "pocket_package_scaffold",
+        json!({
+            "spec": {
+                "author": "dev",
+                "shortname": "Good",
+                "platform_id": "goodplat",
+                "version": "1.0.0",
+                "date_release": "2026-12-01",
+                "rbf_path": raw
+            },
+            "dest": pkg_zip
+        }),
+        None,
+    );
+    assert_eq!(sc["isError"], false);
+    let plan = tool_call(
+        4,
+        "pocket_card_install_plan",
+        json!({ "zip_path": pkg_zip, "card_root": card }),
+        None,
+    );
+    let tok = plan["structuredContent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inst = tool_call(
+        5,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card,
+            "backup_dir": dir.path().join("Baks"),
+            "confirmation_token": tok,
+            "confirm": true
+        }),
+        None,
+    );
+    assert_eq!(inst["isError"], false);
+    fs::write(
+        c_bad.join("core.json"),
+        serde_json::to_vec(&json!({
+            "core": {
+                "magic": "APF_VER_1",
+                "metadata": {
+                    "platform_ids": ["missingplat"],
+                    "shortname": "Broken",
+                    "author": "dev",
+                    "version": "0.1.0",
+                    "date_release": "2026-12-01"
+                },
+                "framework": { "target_product": "Analogue Pocket", "version_required": "1.1" },
+                "cores": [{ "name": "Broken", "id": 0, "filename": "missing.rbf_r" }]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let only_issues = tool_call(
+        6,
+        "pocket_check_card",
+        json!({ "card_root": card, "only_issues": true }),
+        None,
+    );
+    assert_eq!(only_issues["isError"], false);
+    assert_eq!(only_issues["structuredContent"]["card_role"], "Test");
+    let listed = only_issues["structuredContent"]["cores"]
+        .as_array()
+        .unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|c| c["id"] == "dev.Broken" && c["lint"]["errors"].as_u64().unwrap_or(0) > 0),
+        "expected dev.Broken with lint errors in {listed:?}"
+    );
+
+    let by_id = tool_call(
+        7,
+        "pocket_check_card",
+        json!({ "card_root": card, "core_id": "dev.Good" }),
+        None,
+    );
+    assert_eq!(by_id["structuredContent"]["core_count"], 1);
+    assert_eq!(by_id["structuredContent"]["cores"][0]["id"], "dev.Good");
+}
+
+#[test]
+fn quartus_report_enforces_recovery_removal_slack_and_latest_mtime() {
+    let dir = ScratchDir::new("apdt-quartus-rec-rem");
+    let out = dir.path().join("output_files");
+    fs::create_dir_all(&out).unwrap();
+
+    fs::write(
+        out.join("old.sta.rpt"),
+        "+-----------------------------------------------+\n\
+         ; Setup Summary                                 ;\n\
+         +---------+-------+---------------+\n\
+         ; Clock   ; Slack ; End Point TNS ;\n\
+         +---------+-------+---------------+\n\
+         ; clk_sys ; 2.000 ; 0.000 ;\n",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let newest = out.join("latest.sta.rpt");
+    fs::write(
+        &newest,
+        "+-----------------------------------------------+\n\
+         ; Setup Summary                                 ;\n\
+         +---------+-------+---------------+\n\
+         ; Clock   ; Slack ; End Point TNS ;\n\
+         +---------+-------+---------------+\n\
+         ; clk_sys ; 1.250 ; 0.000 ;\n\
+         \n\
+         ; Slow 1100mV 85C Model Recovery Summary        ;\n\
+         +---------+--------+---------------+\n\
+         ; Clock   ; Slack  ; End Point TNS ;\n\
+         +---------+--------+---------------+\n\
+         ; clk_sys ; -0.250 ; -1.000 ;\n\
+         \n\
+         ; Slow 1100mV 85C Model Removal Summary         ;\n\
+         +---------+-------+---------------+\n\
+         ; Clock   ; Slack ; End Point TNS ;\n\
+         +---------+-------+---------------+\n\
+         ; clk_sys ; 0.300 ; 0.000 ;\n",
+    )
+    .unwrap();
+
+    let summary =
+        apdt_core::quartus_report::analyze(&apdt_core::quartus_report::QuartusReportInput {
+            dir: Some(dir.path().to_string_lossy().into_owned()),
+            map_rpt: None,
+            fit_rpt: None,
+            sta_rpt: None,
+        })
+        .expect("quartus analyze");
+    assert!(
+        summary
+            .files_parsed
+            .iter()
+            .any(|p| p == newest.to_string_lossy().as_ref())
+    );
+    assert!(!summary.timing.timing_met);
+    assert!((summary.timing.worst_recovery_slack_ns.unwrap() + 0.250).abs() < 1e-6);
+    assert!((summary.timing.worst_removal_slack_ns.unwrap() - 0.300).abs() < 1e-6);
+}
+
+#[test]
+fn skill_kb_search_punctuation_trust_ranking_and_yaml_quoting() {
+    let dir = ScratchDir::new("apdt-kb-rank");
+    let root = dir.path();
+    let entries = root.join("references/knowledge-base/entries");
+    fs::create_dir_all(&entries).unwrap();
+    fs::write(root.join("SKILL.md"), "# Skill").unwrap();
+    fs::write(root.join("references/knowledge-base/INDEX.md"), "# Index").unwrap();
+
+    fs::write(
+        entries.join("KB-001-low.md"),
+        "---\nid: KB-001\ntitle: interact.json community tip\nstatus: community-reported\nconfidence: low\n---\n\ninteract.json note\n",
+    )
+    .unwrap();
+    fs::write(
+        entries.join("KB-002-hw.md"),
+        "---\nid: KB-002\ntitle: interact.json verified limit\nstatus: hardware-validated\nconfidence: high\n---\n\ninteract.json note\n",
+    )
+    .unwrap();
+
+    let hits = skill_kb::search(root, "interact.json", None, 10).expect("search");
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0].id.as_deref(), Some("KB-002"));
+
+    let draft = LearningDraft {
+        id: "draft-yaml-quote".into(),
+        kind: LearningKind::NewEntry,
+        target_kb_id: None,
+        title: "Colon: test & \"quote\"".into(),
+        status: "docs-verified".into(),
+        confidence: "medium".into(),
+        tags: vec!["sdram:clk".into()],
+        applies_to: "Pocket: 1.1+".into(),
+        claim: "Clean public architectural claim.".into(),
+        evidence: "Verified in official doc.".into(),
+        how_to_validate: String::new(),
+        sources: vec![],
+        created_at: 1,
+        created_by: "test".into(),
+        pr_url: None,
+        pr_number: None,
+        assigned_kb_id: None,
+        local_only: false,
+        project_note: None,
+        title_contains: None,
+        private_patterns: vec!["InternalCodename".into()],
+    };
+    let rendered = skill_kb::render_new_entry_markdown(&draft, "KB-999", "2026-12-01");
+    assert!(rendered.contains("title: \"Colon: test & \\\"quote\\\"\""));
+    let parsed = skill_kb::parse_frontmatter(&rendered, "KB-999.md").expect("parse quoted");
+    assert_eq!(parsed.title, "Colon: test & \"quote\"");
+
+    // Case-insensitive leak guard catches lowercase secret token prefix
+    let mut leaky = draft.clone();
+    leaky.evidence = "Found token sk-abcdefghijklmnopqrstuvwxyz1234 in log".into();
+    let v = skill_kb::validate_learning(root, &leaky, &[]).unwrap();
+    assert!(!v.valid);
+}
+
+#[test]
+fn mcp_http_hardening_sessions_headers_and_lan_bearer_auth() {
+    let dir = ScratchDir::new("apdt-mcp-http-auth");
+    let callbacks = Arc::new(McpCallbacks {
+        skill_root: Some(dir.path().to_path_buf()),
+        ..McpCallbacks::default()
+    });
+    let server = McpHttpServer::start(
+        McpHttpConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            auth_token: Some("test-secret-token-42".into()),
+        },
+        Some(callbacks),
+    )
+    .expect("start authenticated McpHttpServer");
+    let snap = server.snapshot();
+    assert!(snap.auth_required);
+    assert_eq!(snap.auth_token.as_deref(), Some("test-secret-token-42"));
+    let port = snap.port;
+
+    // 1. /health remains accessible without Bearer auth and reports authRequired: true
+    let (hst, _, hbody) = send_http(port, "GET", "/health", None);
+    assert_eq!(hst, 200);
+    let hj: Value = serde_json::from_slice(&hbody).unwrap();
+    assert_eq!(hj["authRequired"], true);
+
+    // 2. Protected routes reject unauthenticated or wrong Bearer token with 401
+    let (unauth_st, unauth_hdr, _) = send_http(
+        port,
+        "POST",
+        "/mcp",
+        Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+    );
+    assert_eq!(unauth_st, 401);
+    assert_eq!(
+        extract_header(&unauth_hdr, "WWW-Authenticate"),
+        Some("Bearer")
+    );
+
+    let (wrong_st, _, _) = send_http_with_headers(
+        port,
+        "GET",
+        "/skill/SKILL.md",
+        &[("Authorization", "Bearer wrong-token")],
+        None,
+    );
+    assert_eq!(wrong_st, 401);
+
+    // 3. Valid Bearer token works across skill + percent-encoded path + MCP lifecycle
+    let auth = ("Authorization", "Bearer test-secret-token-42");
+    let (pct_st, _, _) =
+        send_http_with_headers(port, "GET", "/skill/files/SKILL%2Emd", &[auth], None);
+    assert_eq!(pct_st, 200);
+
+    // SSE-only Accept header -> 406
+    let (sse_st, _, _) = send_http_with_headers(
+        port,
+        "POST",
+        "/mcp",
+        &[auth, ("Accept", "text/event-stream")],
+        Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+    );
+    assert_eq!(sse_st, 406);
+
+    // Empty batch -> 400
+    let (empty_batch_st, _, _) = send_http_with_headers(port, "POST", "/mcp", &[auth], Some("[]"));
+    assert_eq!(empty_batch_st, 400);
+
+    // Unknown Mcp-Session-Id -> 404
+    let (bad_sid_st, _, _) = send_http_with_headers(
+        port,
+        "POST",
+        "/mcp",
+        &[auth, ("Mcp-Session-Id", "apdt-doesnotexist")],
+        Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+    );
+    assert_eq!(bad_sid_st, 404);
+
+    // Unsupported MCP-Protocol-Version header -> 400
+    let (bad_ver_st, _, _) = send_http_with_headers(
+        port,
+        "POST",
+        "/mcp",
+        &[auth, ("MCP-Protocol-Version", "1999-01-01")],
+        Some(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+    );
+    assert_eq!(bad_ver_st, 400);
+
+    // Duplicate Content-Length header -> 400
+    let raw_dup = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-secret-token-42\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_string();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(raw_dup.as_bytes()).unwrap();
+    let mut out = Vec::new();
+    s.read_to_end(&mut out).unwrap();
+    let txt = String::from_utf8_lossy(&out);
+    assert!(
+        txt.starts_with("HTTP/1.1 400 "),
+        "unexpected dup CL reply: {txt}"
+    );
+
+    server.stop();
+}
+
+#[test]
+fn app_update_semver_assets_checksums_and_url_allowlist() {
+    use apdt_core::app_update::{
+        ReleaseAsset, StreamHasher, find_checksum_asset, is_newer, parse_github_release,
+        parse_semver, parse_sha256_for_asset, select_asset, sha256_file, validate_download_url,
+        verify_sha256,
+    };
+
+    assert!(parse_semver("v0.2.0").is_some());
+    assert!(is_newer("v0.2.0", "0.1.0"));
+    assert!(is_newer("0.1.1", "0.1.0"));
+    assert!(is_newer("0.2.0", "0.2.0-rc.1"));
+    assert!(!is_newer("0.1.0", "0.1.0"));
+    assert!(!is_newer("0.1.0-alpha.1", "0.1.0"));
+    assert!(!is_newer("0.0.9", "0.1.0"));
+
+    let release = parse_github_release(&json!({
+        "tag_name": "v0.2.0",
+        "name": "Analogue Pocket Dev Tools v0.2.0",
+        "body": "Bug fixes and auto-updater",
+        "html_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.0",
+        "published_at": "2026-12-02T00:00:00Z",
+        "draft": false,
+        "assets": [
+            { "name": "Analogue.Pocket.Dev.Tools_0.2.0_aarch64.dmg", "browser_download_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/download/v0.2.0/Analogue.Pocket.Dev.Tools_0.2.0_aarch64.dmg", "size": 1000 },
+            { "name": "Analogue.Pocket.Dev.Tools_0.2.0_x64.dmg", "browser_download_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/download/v0.2.0/Analogue.Pocket.Dev.Tools_0.2.0_x64.dmg", "size": 1000 },
+            { "name": "Analogue.Pocket.Dev.Tools_0.2.0_x64-setup.exe", "browser_download_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/download/v0.2.0/Analogue.Pocket.Dev.Tools_0.2.0_x64-setup.exe", "size": 1000 },
+            { "name": "Analogue.Pocket.Dev.Tools_0.2.0_amd64.AppImage", "browser_download_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/download/v0.2.0/Analogue.Pocket.Dev.Tools_0.2.0_amd64.AppImage", "size": 1000 },
+            { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/download/v0.2.0/SHA256SUMS.txt", "size": 512 }
+        ]
+    }))
+    .expect("parse release");
+    assert_eq!(release.version, "0.2.0");
+    assert_eq!(
+        select_asset(&release.assets, "macos", "aarch64").map(|a| a.name.as_str()),
+        Some("Analogue.Pocket.Dev.Tools_0.2.0_aarch64.dmg")
+    );
+    assert_eq!(
+        select_asset(&release.assets, "macos", "x86_64").map(|a| a.name.as_str()),
+        Some("Analogue.Pocket.Dev.Tools_0.2.0_x64.dmg")
+    );
+    assert_eq!(
+        select_asset(&release.assets, "windows", "x86_64").map(|a| a.name.as_str()),
+        Some("Analogue.Pocket.Dev.Tools_0.2.0_x64-setup.exe")
+    );
+    assert_eq!(
+        select_asset(&release.assets, "linux", "x86_64").map(|a| a.name.as_str()),
+        Some("Analogue.Pocket.Dev.Tools_0.2.0_amd64.AppImage")
+    );
+    assert!(find_checksum_asset(&release.assets).is_some());
+
+    // SHA256SUMS.txt uses space-separated original filename while GitHub normalizes spaces to dots
+    let sample_hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let sums = format!(
+        "{sample_hash}  Analogue Pocket Dev Tools_0.2.0_aarch64.dmg\n\
+         ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff *other.zip\n"
+    );
+    let parsed_hash = parse_sha256_for_asset(&sums, "Analogue.Pocket.Dev.Tools_0.2.0_aarch64.dmg")
+        .expect("normalized match");
+    assert_eq!(parsed_hash, sample_hash);
+    assert!(verify_sha256(
+        &parsed_hash.to_ascii_uppercase(),
+        sample_hash
+    ));
+    assert!(!verify_sha256(
+        "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        sample_hash
+    ));
+
+    assert!(
+        validate_download_url(
+            &ReleaseAsset {
+                name: "a".into(),
+                download_url: "https://objects.githubusercontent.com/some/path".into(),
+                size: 1,
+            }
+            .download_url
+        )
+        .is_ok()
+    );
+    assert!(validate_download_url("http://github.com/not-https").is_err());
+    assert!(validate_download_url("https://evil.example/payload.dmg").is_err());
+
+    let dir = ScratchDir::new("apdt-hasher");
+    let f = dir.path().join("blob.bin");
+    fs::write(&f, b"hello-apdt-update").unwrap();
+    let mut h = StreamHasher::new();
+    h.update(b"hello-");
+    h.update(b"apdt-update");
+    assert_eq!(h.finalize_hex(), sha256_file(&f).unwrap());
 }

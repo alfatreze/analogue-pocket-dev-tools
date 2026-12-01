@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 
-const USER_AGENT: &str = "analogue-pocket-dev-tools/0.1";
+const USER_AGENT: &str = concat!("analogue-pocket-dev-tools/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Serialize)]
 pub struct GitHubAuthStatus {

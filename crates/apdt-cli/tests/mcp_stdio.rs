@@ -115,17 +115,94 @@ fn apdt_mcp_stdio_roundtrip_serves_json_rpc_frames_and_exits_cleanly() {
     let tools = frames[1]["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 32);
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"] == "pocket_list_mounted_cards"),
+        "expected pocket_list_mounted_cards in stdio tool list"
+    );
 
+    // Negotiated 2024-11-05 omits structuredContent (2025-03-26+ feature), keeping text payload intact
     assert_eq!(frames[2]["id"], 3);
     assert_eq!(frames[2]["result"]["isError"], false);
-    assert_eq!(
-        frames[2]["result"]["structuredContent"]["repository"],
-        "dev/openfpga-stdio"
+    assert!(frames[2]["result"].get("structuredContent").is_none());
+    let payload: Value = serde_json::from_str(
+        frames[2]["result"]["content"][0]["text"]
+            .as_str()
+            .expect("tool text json"),
+    )
+    .expect("parse text payload");
+    assert_eq!(payload["repository"], "dev/openfpga-stdio");
+    assert_eq!(payload["issue_title"], "[New Core]: StdioCore");
+}
+
+#[test]
+fn apdt_mcp_stdio_supports_2025_06_18_and_jsonrpc_batches() {
+    let dir = ScratchDir::new("apdt-cli-mcp-2025");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_apdt"))
+        .arg("mcp")
+        .env("APDT_CONFIG_DIR", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn apdt mcp");
+
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        let lines = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-06-18", "clientInfo": { "name": "test", "version": "1.0" } }
+            }),
+            json!([
+                { "jsonrpc": "2.0", "id": 2, "method": "ping" },
+                { "jsonrpc": "2.0", "method": "notifications/initialized" },
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "pocket_openfpga_validate_submission",
+                        "arguments": { "repository": "dev/batch-core", "title": "BatchCore" }
+                    }
+                }
+            ]),
+        ];
+        for msg in lines {
+            writeln!(stdin, "{}", serde_json::to_string(&msg).unwrap()).unwrap();
+        }
+        stdin.flush().unwrap();
+    }
+
+    let out = child.wait_with_output().expect("wait apdt mcp");
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let frames: Vec<Value> = stdout
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid JSON-RPC frame"))
+        .collect();
+    assert_eq!(frames.len(), 2, "unexpected stdio frames: {frames:?}");
+    assert_eq!(frames[0]["result"]["protocolVersion"], "2025-06-18");
+    assert!(frames[0]["result"]["capabilities"]["completions"].is_object());
+    assert!(frames[0]["result"]["instructions"].is_string());
+
+    let batch = frames[1].as_array().expect("batch array response");
+    assert_eq!(batch.len(), 2);
+    assert_eq!(batch[0]["id"], 2);
+    assert_eq!(batch[0]["result"], json!({}));
+    assert_eq!(batch[1]["id"], 3);
     assert_eq!(
-        frames[2]["result"]["structuredContent"]["issue_title"],
-        "[New Core]: StdioCore"
+        batch[1]["result"]["structuredContent"]["repository"],
+        "dev/batch-core"
     );
 }
 

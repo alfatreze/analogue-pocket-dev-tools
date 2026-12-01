@@ -28,7 +28,8 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 - **Builds:** Manage build series, track versions, carry forward assets, and install builds directly to a Pocket SD card with backups.
 - **Check:** Validate packages and installed cores on an SD card before booting on hardware, and diagnose common "not in menu" issues.
 - **Diagnostics:** Scan `/System/Logs` and `/Memories/Screenshots`, decode `TAUD1` QR / `TPG` test reports, inspect `interact_persist.json`, export offline diagnostic `.zip` bundles, and mark cards as Real or Test (`.omega-role`).
-- **MCP & Skill:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) plus the bundled `analogue-pocket-dev` skill and knowledge base (`http://127.0.0.1:41737/skill/SKILL.md`), with GitHub auto-updates, `/learn` PR capture, one-click AI client config, and optional background tray mode.
+- **MCP & Skill:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) plus the bundled `analogue-pocket-dev` skill and knowledge base (`http://127.0.0.1:41737/skill/SKILL.md`), with GitHub auto-updates, `/learn` PR capture, one-click AI client config, LAN Bearer auth, and optional background tray mode.
+- **Built-in Auto-Updates:** Automatically checks GitHub Releases for new desktop versions (also accessible anytime from the sidebar footer or tray menu **Check for Updates…**), verifies `SHA256SUMS.txt` and bundle signatures, and updates & relaunches in-place.
 
 ## Connect AI Agents (MCP & Skill)
 
@@ -36,7 +37,7 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 
 While **Analogue Pocket Dev Tools** is open (or running in the menu bar), it exposes the MCP server and skill docs automatically:
 
-- **MCP HTTP Endpoint:** `http://127.0.0.1:41737/mcp`
+- **MCP HTTP Endpoint:** `http://127.0.0.1:41737/mcp` (localhost-only Origin checks; automatic Bearer token auth when exposed on LAN)
 - **Skill Markdown (`SKILL.md`):** `http://127.0.0.1:41737/skill/SKILL.md`
 
 One-click setup buttons for supported local clients and skill folders are available inside the **MCP & Skill** tab.
@@ -54,14 +55,14 @@ One-click setup buttons for supported local clients and skill folders are availa
 }
 ```
 
-Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan]`.
+Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan] [--token SECRET]`.
 
-The MCP server exposes **21 tools** (bitstream reversal, package scaffold/open/edit/save, linting, `.bin` image conversion, card inspection & installation planning, screenshot telemetry decoding, knowledge-base search/read/learnings, and openFPGA validation/submission), **5 resources**, and **3 prompts**.
+The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **32 tools** (Quartus `.map`/`.fit`/`.sta` timing & resource checks, bitstream reversal and installed SHA-256 verification, mounted SD card discovery and confirmed card installs, package scaffold/open/edit/save/lint, `.bin` image conversion, screenshot telemetry decoding, skill sync/search/validation/`/learn` PR queue workflow, and openFPGA submission), **5 resources**, **2 resource templates**, and **5 prompts**.
 
 ## CLI Quick Reference
 
 ```bash
-apdt mcp [--http] [--port N] [--lan]
+apdt mcp [--http] [--port N] [--lan] [--token SECRET]
 apdt auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]
 apdt scaffold <dest-dir|zip> --author A --shortname S --platform P [--rbf file] [--json]
 apdt reverse-rbf <src.rbf> <dest.rbf_r> [--json]

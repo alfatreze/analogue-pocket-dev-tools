@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { open as pick } from '@tauri-apps/plugin-dialog';
   import { BrandMark, Button, Icon } from '@ui';
   import PackageEditorView from './lib/PackageEditorView.svelte';
@@ -23,14 +24,19 @@
     syncConfirmRealCard,
   } from './lib/devStore';
   import {
+    appUpdateCheck,
+    appUpdateInstall,
+    appUpdateSetAutoCheck,
+    appUpdateStatus,
     getPrefs,
     mcpServerStatus,
     mountedCards,
+    openExternalUrl,
     rememberRecentCard,
     setRunInBackground,
   } from './lib/tau-api';
   import { setThemePreference, themePreference, type ThemePreference } from './lib/themeStore';
-  import type { MountedCard } from './lib/types';
+  import type { AppUpdateProgress, AppUpdateStatus, MountedCard } from './lib/types';
 
   type Page = 'package-editor' | 'converter' | 'builds' | 'check' | 'diagnostics' | 'mcp';
   let page: Page = 'package-editor';
@@ -42,6 +48,13 @@
   let mcpRunning = false;
   let runInBackground = true;
   let roleError = '';
+  let updateStatus: AppUpdateStatus | null = null;
+  let updateProgress: AppUpdateProgress | null = null;
+  let showUpdatePanel = false;
+  let updateBusy = false;
+  let updateError = '';
+  let updateNote = '';
+  const unlisteners: UnlistenFn[] = [];
 
   const NAV: { id: Page; label: string; icon: string }[] = [
     { id: 'package-editor', label: 'Package Editor', icon: 'sliders-horizontal' },
@@ -53,17 +66,35 @@
   ];
 
   onMount(async () => {
+    try {
+      unlisteners.push(
+        await listen<AppUpdateStatus>('app-update-available', (ev) => {
+          updateStatus = ev.payload;
+        }),
+        await listen<AppUpdateProgress>('app-update-progress', (ev) => {
+          updateProgress = ev.payload;
+        }),
+        await listen('app-update-check-requested', () => {
+          showUpdatePanel = true;
+          void checkAppUpdates();
+        }),
+      );
+    } catch {
+      /* ignore event bridge errors outside Tauri runtime */
+    }
     await syncConfirmRealCard();
     try {
-      const [m, p, mcp] = await Promise.all([
+      const [m, p, mcp, upd] = await Promise.all([
         mountedCards(),
         getPrefs(),
         mcpServerStatus().catch(() => null),
+        appUpdateStatus().catch(() => null),
       ]);
       mounted = m;
       recent = p.recent_cards ?? [];
       runInBackground = p.run_in_background ?? true;
       mcpRunning = Boolean(mcp?.running);
+      if (upd) updateStatus = upd;
       if (mounted.length > 0) {
         await openCard(mounted[0].path);
       } else if (recent.length > 0) {
@@ -73,6 +104,51 @@
       /* ignore initial card scan errors */
     }
   });
+
+  onDestroy(() => {
+    for (const unlisten of unlisteners) unlisten();
+  });
+
+  async function checkAppUpdates() {
+    updateBusy = true;
+    updateError = '';
+    updateNote = '';
+    try {
+      const res = await appUpdateCheck();
+      updateStatus = res;
+      updateNote = res.update_available && res.latest_version
+        ? `Update v${res.latest_version} is ready.`
+        : `Up to date (v${res.current_version}).`;
+    } catch (e) {
+      updateError = errorMessage(e);
+    } finally {
+      updateBusy = false;
+    }
+  }
+
+  async function installAppUpdate() {
+    updateBusy = true;
+    updateError = '';
+    updateNote = '';
+    try {
+      const res = await appUpdateInstall();
+      updateNote = res.message;
+    } catch (e) {
+      updateError = errorMessage(e);
+    } finally {
+      updateBusy = false;
+      updateProgress = null;
+    }
+  }
+
+  async function toggleAppAutoUpdate(enabled: boolean) {
+    updateError = '';
+    try {
+      updateStatus = await appUpdateSetAutoCheck(enabled);
+    } catch (e) {
+      updateError = errorMessage(e);
+    }
+  }
 
   async function openCard(nextPath: string) {
     if (!nextPath.trim()) return;
@@ -223,6 +299,14 @@
     </nav>
 
     <div class="sb-foot">
+      <Button variant="ghost" size="sm" on:click={() => (showUpdatePanel = !showUpdatePanel)}>
+        {#if updateStatus?.update_available}
+          <span class="upd-dot" aria-hidden="true"></span>
+          Update v{updateStatus.latest_version}
+        {:else}
+          v{updateStatus?.current_version ?? '0.2.0'} · Updates
+        {/if}
+      </Button>
       <Button variant="ghost" size="sm" on:click={() => toggleBackground(!runInBackground)}>
         Background: {runInBackground ? 'On' : 'Off'}
       </Button>
@@ -230,6 +314,73 @@
         Theme: {$themePreference}
       </Button>
     </div>
+
+    {#if showUpdatePanel}
+      <div class="switcher-backdrop" role="presentation" on:click={() => (showUpdatePanel = false)}></div>
+      <div class="update-panel" role="dialog" aria-label="App updates">
+        <div class="upd-head">
+          <strong>App Updates</strong>
+          <small>Installed v{updateStatus?.current_version ?? '0.2.0'}</small>
+        </div>
+
+        {#if updateStatus?.update_available && updateStatus.latest_version}
+          <p class="upd-summary">
+            Version <strong>v{updateStatus.latest_version}</strong> is available
+            {#if updateStatus.asset_name}
+              (<code>{updateStatus.asset_name}</code>)
+            {/if}
+            with SHA-256 verification.
+          </p>
+        {:else}
+          <p class="upd-summary">Checking GitHub Releases for newer desktop builds.</p>
+        {/if}
+
+        {#if updateStatus?.release_notes && updateStatus.update_available}
+          <pre class="upd-notes">{updateStatus.release_notes.slice(0, 420)}</pre>
+        {/if}
+
+        {#if updateProgress}
+          <div class="upd-prog">
+            <small>{updateProgress.message} ({updateProgress.percent}%)</small>
+            <div class="upd-bar" aria-hidden="true">
+              <span style={`width: ${updateProgress.percent}%`}></span>
+            </div>
+          </div>
+        {/if}
+
+        {#if updateError || updateStatus?.error}
+          <p class="role-err" role="alert">{updateError || updateStatus?.error}</p>
+        {/if}
+        {#if updateNote}
+          <p class="upd-note" role="status">{updateNote}</p>
+        {/if}
+
+        <label class="role-chk">
+          <input
+            type="checkbox"
+            checked={updateStatus?.auto_check ?? true}
+            on:change={(e) => toggleAppAutoUpdate((e.currentTarget as HTMLInputElement).checked)}
+          />
+          <span>Auto-check on launch</span>
+        </label>
+
+        <div class="upd-actions">
+          {#if updateStatus?.update_available}
+            <Button variant="primary" size="xs" disabled={updateBusy} on:click={installAppUpdate}>
+              {updateStatus.can_install_in_place ? 'Update & Restart' : 'Download Installer'}
+            </Button>
+          {/if}
+          <Button variant="ghost" size="xs" disabled={updateBusy} on:click={checkAppUpdates}>
+            {updateBusy ? 'Checking…' : 'Check Now'}
+          </Button>
+          {#if updateStatus?.release_url}
+            <Button variant="ghost" size="xs" on:click={() => updateStatus?.release_url && openExternalUrl(updateStatus.release_url)}>
+              Release Notes
+            </Button>
+          {/if}
+        </div>
+      </div>
+    {/if}
   </aside>
 
   <div class="content">
@@ -265,4 +416,14 @@
   .role-pills{display:flex;gap:6px}
   .role-chk{display:flex;gap:6px;align-items:flex-start;font-size:11.5px;color:var(--text-secondary);line-height:1.35;cursor:pointer}
   .role-err{margin:0;font-size:11.5px;color:var(--danger-text)}
+  .upd-dot{display:inline-block;width:7px;height:7px;border-radius:999px;background:var(--accent-solid);margin-right:6px;vertical-align:middle}
+  .update-panel{position:fixed;left:12px;bottom:56px;width:min(336px,calc(100vw - 24px));z-index:40;background:var(--bg-card);border:1px solid var(--border);border-radius:10px;box-shadow:0 10px 28px var(--shadow);padding:14px;display:grid;gap:10px}
+  .upd-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px}
+  .upd-head small,.upd-summary,.upd-prog small{color:var(--text-secondary);font-size:12px;margin:0;line-height:1.4}
+  .upd-notes{margin:0;max-height:110px;overflow:auto;padding:8px;border-radius:6px;background:var(--bg-subtle);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary)}
+  .upd-prog{display:grid;gap:5px}
+  .upd-bar{height:5px;border-radius:999px;background:var(--bg-subtle);overflow:hidden}
+  .upd-bar span{display:block;height:100%;background:var(--accent-solid);transition:width .18s ease}
+  .upd-note{margin:0;font-size:11.5px;color:var(--accent)}
+  .upd-actions{display:flex;gap:6px;flex-wrap:wrap}
 </style>

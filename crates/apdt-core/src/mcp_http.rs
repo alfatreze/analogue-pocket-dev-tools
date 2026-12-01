@@ -6,14 +6,16 @@
 
 use crate::{ErrorCode, TauError, mcp, skill_kb};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, VecDeque, hash_map::RandomState},
+    hash::BuildHasher,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -21,6 +23,13 @@ use std::{
 
 pub const DEFAULT_PORT: u16 = 41737;
 const MAX_BODY_BYTES: usize = 16 << 20;
+const MAX_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_HEADER_BYTES: usize = 32 * 1024;
+const MAX_TRAILER_LINES: usize = 16;
+const MAX_CONCURRENT_CONNS: usize = 64;
+const MAX_SESSIONS: usize = 1024;
+const SESSION_TTL_SECS: u64 = 86_400;
 const MAX_RECENT_LOGS: usize = 40;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +38,7 @@ const MAX_RECENT_LOGS: usize = 40;
 pub struct McpHttpConfig {
     pub host: String,
     pub port: u16,
+    pub auth_token: Option<String>,
 }
 
 impl Default for McpHttpConfig {
@@ -36,6 +46,7 @@ impl Default for McpHttpConfig {
         Self {
             host: "127.0.0.1".to_string(),
             port: DEFAULT_PORT,
+            auth_token: None,
         }
     }
 }
@@ -57,17 +68,30 @@ pub struct McpServerSnapshot {
     pub host: String,
     pub port: u16,
     pub url: String,
+    pub auth_required: bool,
+    pub auth_token: Option<String>,
     pub started_at: u64,
     pub request_count: u64,
     pub recent_requests: Vec<McpRequestLog>,
 }
 
+#[derive(Clone)]
+struct SessionInfo {
+    protocol_version: String,
+    last_seen: u64,
+}
+
 struct SharedState {
     host: String,
     port: u16,
+    auth_token: Option<String>,
     started_at: u64,
     skill_root: PathBuf,
     request_count: AtomicU64,
+    active_connections: AtomicUsize,
+    entropy_seq: AtomicU64,
+    sessions: Mutex<HashMap<String, SessionInfo>>,
+    terminated_sessions: Mutex<HashMap<String, u64>>,
     recent: Mutex<VecDeque<McpRequestLog>>,
 }
 
@@ -129,13 +153,30 @@ impl McpHttpServer {
             .unwrap_or_else(skill_kb::default_skill_root);
         let _ = skill_kb::ensure_seeded(&skill_root);
 
+        let explicit_token = config
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let auth_token = if is_loopback_bind(&host) {
+            explicit_token
+        } else {
+            Some(explicit_token.unwrap_or_else(|| random_hex_token(32, 0)))
+        };
+
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(SharedState {
             host,
             port: bound_port,
+            auth_token,
             started_at: unix_now(),
             skill_root,
             request_count: AtomicU64::new(0),
+            active_connections: AtomicUsize::new(0),
+            entropy_seq: AtomicU64::new(1),
+            sessions: Mutex::new(HashMap::new()),
+            terminated_sessions: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::with_capacity(MAX_RECENT_LOGS)),
         });
 
@@ -144,10 +185,30 @@ impl McpHttpServer {
         let handle = thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _addr)) => {
+                    Ok((mut stream, _addr)) => {
+                        let prev = state_bg.active_connections.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_CONCURRENT_CONNS {
+                            state_bg.active_connections.fetch_sub(1, Ordering::AcqRel);
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            let _ = write_json(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                &json!({ "error": "Too many concurrent MCP HTTP connections." }),
+                                None,
+                                &[],
+                            );
+                            continue;
+                        }
                         let st = Arc::clone(&state_bg);
                         let cb = callbacks.clone();
                         thread::spawn(move || {
+                            struct ConnGuard(Arc<SharedState>);
+                            impl Drop for ConnGuard {
+                                fn drop(&mut self) {
+                                    self.0.active_connections.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = ConnGuard(Arc::clone(&st));
                             let _ = handle_connection(stream, &st, cb.as_deref());
                         });
                     }
@@ -180,6 +241,8 @@ impl McpHttpServer {
             host: self.state.host.clone(),
             port: self.state.port,
             url: endpoint_url(&self.state.host, self.state.port),
+            auth_required: self.state.auth_token.is_some(),
+            auth_token: self.state.auth_token.clone(),
             started_at: self.state.started_at,
             request_count: self.state.request_count.load(Ordering::Relaxed),
             recent_requests,
@@ -211,61 +274,158 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            break;
-        }
-        let hex_len = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(hex_len, 16)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
-        if size == 0 {
-            // Consume optional trailer / trailing CRLF.
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer);
-            break;
-        }
-        if out.len().saturating_add(size) > MAX_BODY_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request body too large",
-            ));
-        }
-        let mut chunk = vec![0u8; size];
-        reader.read_exact(&mut chunk)?;
-        out.extend_from_slice(&chunk);
-        let mut crlf = [0u8; 2];
-        reader.read_exact(&mut crlf)?;
-    }
-    Ok(out)
+struct HttpParseErr {
+    status: &'static str,
+    msg: String,
 }
 
-fn parse_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line)?;
-    if n == 0 {
-        return Ok(None);
+impl HttpParseErr {
+    fn bad(msg: impl Into<String>) -> Self {
+        Self {
+            status: "400 Bad Request",
+            msg: msg.into(),
+        }
     }
+
+    fn too_large(msg: impl Into<String>) -> Self {
+        Self {
+            status: "431 Request Header Fields Too Large",
+            msg: msg.into(),
+        }
+    }
+}
+
+fn read_line_limited<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, HttpParseErr> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = reader
+            .fill_buf()
+            .map_err(|e| HttpParseErr::bad(e.to_string()))?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(HttpParseErr::bad("unexpected EOF reading HTTP line"));
+        }
+        if let Some(pos) = chunk.iter().position(|b| *b == b'\n') {
+            let take = pos + 1;
+            if buf.len() + take > max_bytes {
+                return Err(HttpParseErr::too_large("HTTP header line too large"));
+            }
+            buf.extend_from_slice(&chunk[..take]);
+            reader.consume(take);
+            break;
+        }
+        let n = chunk.len();
+        if buf.len() + n > max_bytes {
+            return Err(HttpParseErr::too_large("HTTP header line too large"));
+        }
+        buf.extend_from_slice(chunk);
+        reader.consume(n);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| HttpParseErr::bad("invalid UTF-8 in HTTP headers"))
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HttpParseErr> {
+    let mut out = Vec::new();
+    loop {
+        let Some(line) = read_line_limited(reader, MAX_LINE_BYTES)? else {
+            return Err(HttpParseErr::bad("unexpected EOF reading chunk size"));
+        };
+        let hex_len = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex_len, 16)
+            .map_err(|_| HttpParseErr::bad("invalid chunk size"))?;
+        if size == 0 {
+            for _ in 0..MAX_TRAILER_LINES {
+                match read_line_limited(reader, MAX_LINE_BYTES)? {
+                    Some(t) if t == "\r\n" || t == "\n" => return Ok(out),
+                    Some(_) => continue,
+                    None => return Ok(out),
+                }
+            }
+            return Err(HttpParseErr::too_large("too many chunked trailer headers"));
+        }
+        if out.len().saturating_add(size) > MAX_BODY_BYTES {
+            return Err(HttpParseErr::bad("request body too large"));
+        }
+        let mut chunk = vec![0u8; size];
+        reader
+            .read_exact(&mut chunk)
+            .map_err(|_| HttpParseErr::bad("unexpected EOF in chunked body"))?;
+        out.extend_from_slice(&chunk);
+        let mut crlf = [0u8; 2];
+        reader
+            .read_exact(&mut crlf)
+            .map_err(|_| HttpParseErr::bad("missing chunk terminator"))?;
+        if &crlf != b"\r\n" {
+            return Err(HttpParseErr::bad("malformed chunk CRLF terminator"));
+        }
+    }
+}
+
+fn parse_request(stream: &TcpStream) -> Result<Option<HttpRequest>, HttpParseErr> {
+    let mut reader = BufReader::new(stream);
+    let Some(request_line) = read_line_limited(&mut reader, MAX_LINE_BYTES)? else {
+        return Ok(None);
+    };
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let raw_target = parts.next().unwrap_or("/");
+    if method.is_empty() || !raw_target.starts_with('/') {
+        return Err(HttpParseErr::bad("malformed HTTP request line"));
+    }
     let path = raw_target.split('?').next().unwrap_or("/").to_string();
 
     let mut headers = HashMap::new();
-    let mut line = String::new();
+    let mut total_header_bytes = request_line.len();
+    let mut header_count = 0usize;
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 || line == "\r\n" || line == "\n" {
+        let Some(line) = read_line_limited(&mut reader, MAX_LINE_BYTES)? else {
+            return Err(HttpParseErr::bad("unexpected EOF before header terminator"));
+        };
+        if line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        header_count += 1;
+        total_header_bytes += line.len();
+        if header_count > MAX_HEADERS || total_header_bytes > MAX_HEADER_BYTES {
+            return Err(HttpParseErr::too_large("HTTP headers exceed size limit"));
         }
+        let Some((k, v)) = line.split_once(':') else {
+            return Err(HttpParseErr::bad("malformed HTTP header line"));
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if headers.contains_key(&key)
+            && matches!(
+                key.as_str(),
+                "host"
+                    | "origin"
+                    | "content-length"
+                    | "transfer-encoding"
+                    | "authorization"
+                    | "mcp-session-id"
+                    | "mcp-protocol-version"
+            )
+        {
+            return Err(HttpParseErr::bad(format!(
+                "duplicate '{key}' header not allowed"
+            )));
+        }
+        headers.insert(key, val);
+    }
+
+    let has_te = headers.contains_key("transfer-encoding");
+    let has_cl = headers.contains_key("content-length");
+    if has_te && has_cl {
+        return Err(HttpParseErr::bad(
+            "Transfer-Encoding and Content-Length cannot both be present",
+        ));
     }
 
     let is_chunked = headers
@@ -276,15 +436,14 @@ fn parse_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
     } else if let Some(len_str) = headers.get("content-length") {
         let len: usize = len_str
             .parse()
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad content-length"))?;
+            .map_err(|_| HttpParseErr::bad("bad content-length"))?;
         if len > MAX_BODY_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "request body too large",
-            ));
+            return Err(HttpParseErr::bad("request body too large"));
         }
         let mut buf = vec![0u8; len];
-        reader.read_exact(&mut buf)?;
+        reader
+            .read_exact(&mut buf)
+            .map_err(|_| HttpParseErr::bad("unexpected EOF reading request body"))?;
         buf
     } else {
         Vec::new()
@@ -298,22 +457,183 @@ fn parse_request(stream: &TcpStream) -> io::Result<Option<HttpRequest>> {
     }))
 }
 
+fn parse_host_and_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '?', '#', '@'])
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if let Some(after_bracket) = trimmed.strip_prefix('[') {
+        let close = after_bracket.find(']')?;
+        let host = &trimmed[..close + 2];
+        let rest = &after_bracket[close + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.contains(':') {
+            // Unbracketed IPv6 without explicit port (e.g. `::1`).
+            return Some((trimmed, None));
+        }
+        if host.is_empty() || port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, Some(port)));
+    }
+    Some((trimmed, None))
+}
+
+fn is_loopback_host_name(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(lower.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1")
+}
+
+/// Validates an HTTP `Origin` header per the MCP Streamable HTTP specification:
+/// only `http://` or `https://` localhost / loopback / Tauri webview origins are accepted.
+pub fn is_allowed_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let Some((host, _port)) = parse_host_and_port(rest) else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost"
+    )
+}
+
+/// Validates an HTTP `Host` header against loopback names to defend against DNS rebinding.
+pub fn is_allowed_host(host_header: &str) -> bool {
+    let Some((host, _port)) = parse_host_and_port(host_header) else {
+        return false;
+    };
+    is_loopback_host_name(host)
+}
+
+fn is_loopback_bind(host: &str) -> bool {
+    is_loopback_host_name(host.trim())
+}
+
+fn random_hex_token(num_bytes: usize, seed_hint: u64) -> String {
+    let mut raw = vec![0u8; num_bytes.max(8)];
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom")
+        && f.read_exact(&mut raw).is_ok()
+    {
+        return raw.iter().map(|b| format!("{b:02x}")).collect();
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    let mut filled = 0usize;
+    let mut round = 0u64;
+    while filled < raw.len() {
+        let s1 = RandomState::new().hash_one(round.wrapping_add(seed_hint));
+        let s2 = RandomState::new().hash_one(nanos);
+        let mut h = Sha256::new();
+        h.update(s1.to_le_bytes());
+        h.update(s2.to_le_bytes());
+        h.update(std::process::id().to_le_bytes());
+        h.update(nanos.to_le_bytes());
+        h.update(seed_hint.to_le_bytes());
+        h.update(round.to_le_bytes());
+        let digest = h.finalize();
+        let take = (raw.len() - filled).min(digest.len());
+        raw[filled..filled + take].copy_from_slice(&digest[..take]);
+        filled += take;
+        round += 1;
+    }
+    raw.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_valid_session_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| (0x21..=0x7E).contains(&b))
+}
+
+fn mint_session_id(state: &SharedState) -> String {
+    let seq = state.entropy_seq.fetch_add(1, Ordering::Relaxed);
+    format!("apdt-{}", random_hex_token(16, seq ^ state.started_at))
+}
+
+fn prune_sessions(map: &mut HashMap<String, SessionInfo>, now: u64) {
+    map.retain(|_, info| now.saturating_sub(info.last_seen) <= SESSION_TTL_SECS);
+    while map.len() >= MAX_SESSIONS {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, info)| info.last_seen)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+fn prune_terminated(map: &mut HashMap<String, u64>, now: u64) {
+    map.retain(|_, ts| now.saturating_sub(*ts) <= SESSION_TTL_SECS);
+    while map.len() >= MAX_SESSIONS {
+        if let Some(oldest) = map.iter().min_by_key(|(_, ts)| *ts).map(|(k, _)| k.clone()) {
+            map.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
 fn write_response(
     stream: &mut TcpStream,
     status: &str,
     content_type: Option<&str>,
     body: &[u8],
+    cors_origin: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {status}\r\n\
          Content-Length: {}\r\n\
-         Connection: close\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
-         Access-Control-Allow-Headers: Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version\r\n",
+         Connection: close\r\n",
         body.len()
     );
+    if let Some(origin) = cors_origin {
+        head.push_str(&format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Vary: Origin\r\n\
+             Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Content-Type, Accept, Authorization, Mcp-Session-Id, MCP-Protocol-Version\r\n\
+             Access-Control-Expose-Headers: Mcp-Session-Id, MCP-Protocol-Version\r\n"
+        ));
+    }
     if let Some(ct) = content_type {
         head.push_str(&format!("Content-Type: {ct}\r\n"));
     }
@@ -332,6 +652,7 @@ fn write_json(
     stream: &mut TcpStream,
     status: &str,
     value: &Value,
+    cors_origin: Option<&str>,
     extra_headers: &[(&str, &str)],
 ) -> io::Result<()> {
     let bytes =
@@ -341,6 +662,7 @@ fn write_json(
         status,
         Some("application/json; charset=utf-8"),
         &bytes,
+        cors_origin,
         extra_headers,
     )
 }
@@ -397,20 +719,78 @@ fn log_rpc_result(state: &SharedState, req: &Value, resp: Option<&Value>) {
 }
 
 fn discovery_payload(state: &SharedState) -> Value {
+    let origin_policy = if is_loopback_bind(&state.host) {
+        "localhost-only"
+    } else {
+        "localhost-only+bearer-token"
+    };
     json!({
         "name": mcp::SERVER_NAME,
         "version": mcp::SERVER_VERSION,
         "protocolVersion": mcp::PROTOCOL_VERSION,
+        "supportedProtocolVersions": mcp::SUPPORTED_PROTOCOL_VERSIONS,
         "transport": "streamable-http",
         "endpoint": "/mcp",
         "url": endpoint_url(&state.host, state.port),
         "skillEndpoint": "/skill/SKILL.md",
         "skillIndex": "/skill/index",
+        "originPolicy": origin_policy,
+        "authRequired": state.auth_token.is_some(),
         "tools": mcp::list_tools().len(),
         "resources": mcp::list_resources().len(),
+        "resourceTemplates": mcp::list_resource_templates().len(),
         "prompts": mcp::list_prompts().len(),
         "status": "ok"
     })
+}
+
+fn extract_negotiated_protocol(resp: &Value) -> Option<&str> {
+    if let Some(items) = resp.as_array() {
+        items
+            .iter()
+            .find_map(|v| v.pointer("/result/protocolVersion").and_then(Value::as_str))
+    } else {
+        resp.pointer("/result/protocolVersion")
+            .and_then(Value::as_str)
+    }
+}
+
+fn check_accept_json(accept: Option<&str>) -> bool {
+    let Some(raw) = accept.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let ranges: Vec<String> = raw
+        .split(',')
+        .map(|part| {
+            part.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    if ranges.is_empty() {
+        return true;
+    }
+    let has_sse = ranges.iter().any(|r| r == "text/event-stream");
+    let allows_json = ranges
+        .iter()
+        .any(|r| r == "application/json" || r == "application/*" || r == "*/*");
+    !has_sse || allows_json
+}
+
+fn check_bearer_auth(expected: Option<&str>, headers: &HashMap<String, String>) -> bool {
+    let Some(exp) = expected else {
+        return true;
+    };
+    let Some(auth) = headers.get("authorization") else {
+        return false;
+    };
+    let Some((scheme, tok)) = auth.trim().split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("bearer") && ct_eq(tok.trim().as_bytes(), exp.as_bytes())
 }
 
 fn handle_connection(
@@ -425,23 +805,65 @@ fn handle_connection(
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
         Err(e) => {
-            return write_json(
-                &mut stream,
-                "400 Bad Request",
-                &json!({ "error": e.to_string() }),
-                &[],
-            );
+            return write_json(&mut stream, e.status, &json!({ "error": e.msg }), None, &[]);
         }
     };
 
+    // Defend against DNS rebinding when bound to loopback.
+    if is_loopback_bind(&state.host)
+        && let Some(host_hdr) = req.headers.get("host")
+        && !is_allowed_host(host_hdr)
+    {
+        return write_json(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "error": "Host header not allowed; only loopback hosts are permitted." }),
+            None,
+            &[],
+        );
+    }
+
+    // Per MCP Streamable HTTP spec, reject any non-localhost Origin (including preflight OPTIONS)
+    // and never send Access-Control-Allow-Origin: *.
+    let cors_origin = match req.headers.get("origin") {
+        Some(orig) => {
+            if !is_allowed_origin(orig) {
+                return write_json(
+                    &mut stream,
+                    "403 Forbidden",
+                    &json!({ "error": "Origin not allowed; only localhost origins are permitted." }),
+                    None,
+                    &[],
+                );
+            }
+            Some(orig.trim())
+        }
+        None => None,
+    };
+
     if req.method == "OPTIONS" {
-        return write_response(&mut stream, "204 No Content", None, &[], &[]);
+        return write_response(&mut stream, "204 No Content", None, &[], cors_origin, &[]);
+    }
+
+    let is_health = req.method == "GET" && req.path == "/health";
+    if !is_health && !check_bearer_auth(state.auth_token.as_deref(), &req.headers) {
+        return write_json(
+            &mut stream,
+            "401 Unauthorized",
+            &json!({ "error": "Bearer token required for remote/LAN MCP access." }),
+            cors_origin,
+            &[("WWW-Authenticate", "Bearer")],
+        );
     }
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health" | "/.well-known/mcp.json" | "/") => {
-            write_json(&mut stream, "200 OK", &discovery_payload(state), &[])
-        }
+        ("GET", "/health" | "/.well-known/mcp.json" | "/") => write_json(
+            &mut stream,
+            "200 OK",
+            &discovery_payload(state),
+            cors_origin,
+            &[],
+        ),
         ("GET", "/skill" | "/skill/SKILL.md") => {
             match skill_kb::read_file(&state.skill_root, "SKILL.md") {
                 Ok((_p, md)) => write_response(
@@ -449,12 +871,14 @@ fn handle_connection(
                     "200 OK",
                     Some("text/markdown; charset=utf-8"),
                     md.as_bytes(),
+                    cors_origin,
                     &[],
                 ),
                 Err(e) => write_json(
                     &mut stream,
                     "404 Not Found",
                     &json!({ "error": e.to_string() }),
+                    cors_origin,
                     &[],
                 ),
             }
@@ -468,6 +892,7 @@ fn handle_connection(
                     &mut stream,
                     "200 OK",
                     &json!({ "overview": ov, "learnings": learnings }),
+                    cors_origin,
                     &[],
                 )
             }
@@ -475,23 +900,26 @@ fn handle_connection(
                 &mut stream,
                 "500 Internal Server Error",
                 &json!({ "error": e.to_string() }),
+                cors_origin,
                 &[],
             ),
         },
         ("GET", p) if p.starts_with("/skill/files/") => {
-            let rel = p.trim_start_matches("/skill/files/");
-            match skill_kb::read_file(&state.skill_root, rel) {
+            let rel = mcp::pct_decode(p.trim_start_matches("/skill/files/"));
+            match skill_kb::read_file(&state.skill_root, &rel) {
                 Ok((_canon, content)) => write_response(
                     &mut stream,
                     "200 OK",
                     Some("text/markdown; charset=utf-8"),
                     content.as_bytes(),
+                    cors_origin,
                     &[],
                 ),
                 Err(e) => write_json(
                     &mut stream,
                     "404 Not Found",
                     &json!({ "error": e.to_string() }),
+                    cors_origin,
                     &[],
                 ),
             }
@@ -507,14 +935,118 @@ fn handle_connection(
                     "405 Method Not Allowed",
                     Some("text/plain; charset=utf-8"),
                     b"SSE stream not offered; send JSON-RPC requests via POST /mcp",
+                    cors_origin,
                     &[("Allow", "POST, DELETE, OPTIONS")],
                 )
             } else {
-                write_json(&mut stream, "200 OK", &discovery_payload(state), &[])
+                write_json(
+                    &mut stream,
+                    "200 OK",
+                    &discovery_payload(state),
+                    cors_origin,
+                    &[],
+                )
             }
         }
-        ("DELETE", "/mcp") => write_response(&mut stream, "204 No Content", None, &[], &[]),
+        ("DELETE", "/mcp") => {
+            let Some(sid) = req
+                .headers
+                .get("mcp-session-id")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            else {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Mcp-Session-Id header is required for DELETE /mcp." }),
+                    cors_origin,
+                    &[],
+                );
+            };
+            if !is_valid_session_id(sid) {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Invalid Mcp-Session-Id header." }),
+                    cors_origin,
+                    &[],
+                );
+            }
+            let now = unix_now();
+            let removed = state
+                .sessions
+                .lock()
+                .ok()
+                .and_then(|mut active| {
+                    prune_sessions(&mut active, now);
+                    active.remove(sid)
+                })
+                .is_some();
+            if !removed {
+                return write_json(
+                    &mut stream,
+                    "404 Not Found",
+                    &json!({ "error": "MCP session not found or already terminated." }),
+                    cors_origin,
+                    &[],
+                );
+            }
+            if let Ok(mut closed) = state.terminated_sessions.lock() {
+                prune_terminated(&mut closed, now);
+                closed.insert(sid.to_string(), now);
+            }
+            write_response(&mut stream, "204 No Content", None, &[], cors_origin, &[])
+        }
         ("POST", "/mcp" | "/") => {
+            if !check_accept_json(req.headers.get("accept").map(String::as_str)) {
+                return write_json(
+                    &mut stream,
+                    "406 Not Acceptable",
+                    &json!({ "error": "Client Accept header must allow application/json." }),
+                    cors_origin,
+                    &[],
+                );
+            }
+
+            if let Some(proto_hdr) = req
+                .headers
+                .get("mcp-protocol-version")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                && !mcp::SUPPORTED_PROTOCOL_VERSIONS.contains(&proto_hdr)
+            {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({
+                        "error": format!(
+                            "Unsupported MCP-Protocol-Version '{proto_hdr}' (supported: {}).",
+                            mcp::SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+                        )
+                    }),
+                    cors_origin,
+                    &[],
+                );
+            }
+
+            let req_session = req
+                .headers
+                .get("mcp-session-id")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if let Some(ref sid) = req_session
+                && !is_valid_session_id(sid)
+            {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({ "error": "Invalid Mcp-Session-Id header." }),
+                    cors_origin,
+                    &[],
+                );
+            }
+
             let payload: Value = match serde_json::from_slice(&req.body) {
                 Ok(v) => v,
                 Err(e) => {
@@ -536,39 +1068,146 @@ fn handle_connection(
                             "id": Value::Null,
                             "error": { "code": -32700, "message": format!("Parse error: {e}") }
                         }),
+                        cors_origin,
                         &[],
                     );
                 }
             };
 
-            let session = [("Mcp-Session-Id", "apdt-local")];
-            if let Some(items) = payload.as_array() {
+            if let Some(items) = payload.as_array()
+                && items.is_empty()
+            {
+                return write_json(
+                    &mut stream,
+                    "400 Bad Request",
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": { "code": -32600, "message": "Invalid Request: empty JSON-RPC batch." }
+                    }),
+                    cors_origin,
+                    &[],
+                );
+            }
+
+            let now = unix_now();
+            let mut active_proto: Option<String> = None;
+            if let Some(ref sid) = req_session {
+                let is_terminated =
+                    state
+                        .terminated_sessions
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut closed| {
+                            prune_terminated(&mut closed, now);
+                            closed.contains_key(sid)
+                        });
+                if is_terminated {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "MCP session has been terminated; re-initialize." }),
+                        cors_origin,
+                        &[],
+                    );
+                }
+                let found_proto = state.sessions.lock().ok().and_then(|mut active| {
+                    prune_sessions(&mut active, now);
+                    if let Some(info) = active.get_mut(sid) {
+                        info.last_seen = now;
+                        Some(info.protocol_version.clone())
+                    } else {
+                        None
+                    }
+                });
+                let Some(proto) = found_proto else {
+                    return write_json(
+                        &mut stream,
+                        "404 Not Found",
+                        &json!({ "error": "Unknown or expired MCP session; re-initialize." }),
+                        cors_origin,
+                        &[],
+                    );
+                };
+                active_proto = Some(proto);
+            }
+
+            let session_proto_hint = active_proto.as_deref().or_else(|| {
+                req.headers
+                    .get("mcp-protocol-version")
+                    .map(|s| s.trim())
+                    .filter(|v| mcp::SUPPORTED_PROTOCOL_VERSIONS.contains(v))
+            });
+
+            let mut minted_session: Option<String> = None;
+            let mut negotiated_proto = session_proto_hint
+                .unwrap_or(mcp::PROTOCOL_VERSION)
+                .to_string();
+
+            let out_value: Option<Value> = if let Some(items) = payload.as_array() {
                 let mut responses = Vec::new();
                 for item in items {
-                    let resp = mcp::handle_message(item, callbacks);
+                    let resp =
+                        mcp::handle_message_with_protocol(item, callbacks, session_proto_hint);
                     log_rpc_result(state, item, resp.as_ref());
                     if let Some(r) = resp {
                         responses.push(r);
                     }
                 }
                 if responses.is_empty() {
-                    write_response(&mut stream, "202 Accepted", None, &[], &session)
+                    None
                 } else {
-                    write_json(&mut stream, "200 OK", &Value::Array(responses), &session)
+                    Some(Value::Array(responses))
                 }
             } else {
-                let resp = mcp::handle_message(&payload, callbacks);
+                let resp =
+                    mcp::handle_message_with_protocol(&payload, callbacks, session_proto_hint);
                 log_rpc_result(state, &payload, resp.as_ref());
-                match resp {
-                    Some(r) => write_json(&mut stream, "200 OK", &r, &session),
-                    None => write_response(&mut stream, "202 Accepted", None, &[], &session),
+                resp
+            };
+
+            if let Some(ref v) = out_value
+                && let Some(p) = extract_negotiated_protocol(v)
+            {
+                let sid = mint_session_id(state);
+                if let Ok(mut active) = state.sessions.lock() {
+                    prune_sessions(&mut active, now);
+                    active.insert(
+                        sid.clone(),
+                        SessionInfo {
+                            protocol_version: p.to_string(),
+                            last_seen: now,
+                        },
+                    );
                 }
+                minted_session = Some(sid);
+                negotiated_proto = p.to_string();
+            }
+
+            let session_header = minted_session.or(req_session);
+            let mut headers_vec: Vec<(&str, &str)> =
+                vec![("MCP-Protocol-Version", negotiated_proto.as_str())];
+            if let Some(ref sid) = session_header {
+                headers_vec.push(("Mcp-Session-Id", sid.as_str()));
+            }
+
+            match out_value {
+                Some(v) => write_json(&mut stream, "200 OK", &v, cors_origin, &headers_vec),
+                None => write_response(
+                    &mut stream,
+                    "202 Accepted",
+                    None,
+                    &[],
+                    cors_origin,
+                    &headers_vec,
+                ),
             }
         }
         _ => write_json(
             &mut stream,
             "404 Not Found",
             &json!({ "error": format!("No route for {} {}", req.method, req.path) }),
+            cors_origin,
             &[],
         ),
     }

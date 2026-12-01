@@ -80,6 +80,7 @@
   let editId = '';
   let kind: LearningKind = 'new_entry';
   let targetKbId = '';
+  let titleContains = '';
   let title = '';
   let entryStatus = 'community-reported';
   let confidence = 'low';
@@ -89,6 +90,7 @@
   let evidence = '';
   let howToValidate = '';
   let sourcesText = '';
+  let localOnly = false;
   let preview: LearningPreview | null = null;
   let learnBusy = false;
   let learnError = '';
@@ -289,6 +291,7 @@
     editId = '';
     kind = 'evidence_update';
     targetKbId = kbId;
+    titleContains = kbTitle.split(/\s+/).slice(0, 3).join(' ');
     title = kbTitle;
     entryStatus = 'hardware-validated';
     confidence = 'high';
@@ -296,6 +299,7 @@
     evidence = '';
     howToValidate = '';
     sourcesText = '';
+    localOnly = false;
     preview = null;
     tab = 'learn';
   }
@@ -305,6 +309,7 @@
       id: editId,
       kind,
       target_kb_id: kind === 'evidence_update' ? targetKbId.trim() || null : null,
+      title_contains: kind === 'evidence_update' ? titleContains.trim() || null : null,
       title: title.trim(),
       status: entryStatus,
       confidence,
@@ -325,6 +330,7 @@
       pr_url: null,
       pr_number: null,
       assigned_kb_id: null,
+      local_only: localOnly,
     };
   }
 
@@ -332,6 +338,7 @@
     editId = d.id;
     kind = d.kind;
     targetKbId = d.target_kb_id ?? '';
+    titleContains = d.title_contains ?? '';
     title = d.title;
     entryStatus = d.status || 'community-reported';
     confidence = d.confidence || 'low';
@@ -341,6 +348,7 @@
     evidence = d.evidence;
     howToValidate = d.how_to_validate;
     sourcesText = d.sources.join('\n');
+    localOnly = Boolean(d.local_only);
     preview = null;
     learnNote = '';
     learnError = '';
@@ -350,6 +358,7 @@
     editId = '';
     kind = 'new_entry';
     targetKbId = '';
+    titleContains = '';
     title = '';
     entryStatus = 'community-reported';
     confidence = 'low';
@@ -359,6 +368,7 @@
     evidence = '';
     howToValidate = '';
     sourcesText = '';
+    localOnly = false;
     preview = null;
   }
 
@@ -468,8 +478,15 @@
 
   $: selectedDocMeta = skillData?.overview.docs.find((d) => d.path === selectedDocPath) ?? null;
   $: liveEndpoint = status?.url || `http://127.0.0.1:${portInput}/mcp`;
+  $: httpServerConfig =
+    status?.auth_required && status.auth_token
+      ? {
+          url: liveEndpoint,
+          headers: { Authorization: `Bearer ${status.auth_token}` },
+        }
+      : { url: liveEndpoint };
   $: httpSnippet = JSON.stringify(
-    { mcpServers: { 'analogue-pocket-dev-tools': { url: liveEndpoint } } },
+    { mcpServers: { 'analogue-pocket-dev-tools': httpServerConfig } },
     null,
     2,
   );
@@ -517,6 +534,9 @@
             <code class="ms-url">{liveEndpoint}</code>
             <Button variant="ghost" size="xs" on:click={() => copyText('url', liveEndpoint)}>
               {copiedWhich === 'url' ? 'Copied URL' : 'Copy URL'}
+            </Button>
+            <Button variant="ghost" size="xs" on:click={() => copyText('http-top', httpSnippet)}>
+              {copiedWhich === 'http-top' ? 'Copied Config' : 'Copy Client Config'}
             </Button>
           </div>
           <div class="ms-btns">
@@ -567,9 +587,25 @@
           </label>
         </div>
 
+        {#if status?.running && status.auth_required && status.auth_token}
+          <div class="ms-row ms-subbar">
+            <div class="ms-status-ident">
+              <Badge tone="info">LAN Bearer Auth</Badge>
+              <code class="ms-url">{status.auth_token}</code>
+            </div>
+            <Button variant="ghost" size="xs" on:click={() => copyText('token', status?.auth_token ?? '')}>
+              {copiedWhich === 'token' ? 'Copied Token' : 'Copy Token'}
+            </Button>
+          </div>
+        {/if}
+
         {#if status?.discovery_file}
           <p class="ms-hint">
-            Discovery beacon: <code>{status.discovery_file}</code> · HTTP Skill URL: <code>{liveEndpoint.replace(/\/mcp$/, '/skill/SKILL.md')}</code>
+            Discovery beacon: <code>{status.discovery_file}</code> · HTTP Skill URL: <code>{liveEndpoint.replace(/\/mcp$/, '/skill/SKILL.md')}</code> · Origin check: localhost-only{status?.auth_required ? ' · LAN Bearer auth active' : ''} · Health: <code>/health</code>
+          </p>
+        {:else}
+          <p class="ms-hint">
+            Origin check: localhost-only{status?.auth_required ? ' · LAN Bearer auth active' : ''} · Health: <code>{liveEndpoint.replace(/\/mcp$/, '/health')}</code>
           </p>
         {/if}
       </div>
@@ -603,9 +639,11 @@
                       ? 'Connected (stdio)'
                       : 'Not configured'}
                 </Badge>
-                <Button variant="ghost" size="xs" on:click={() => configureClient(c.id, 'http')}>
-                  Connect (HTTP)
-                </Button>
+                {#if c.supports_http !== false}
+                  <Button variant="ghost" size="xs" on:click={() => configureClient(c.id, 'http')}>
+                    Connect (HTTP)
+                  </Button>
+                {/if}
                 <Button variant="ghost" size="xs" on:click={() => configureClient(c.id, 'stdio')}>
                   Connect (stdio)
                 </Button>
@@ -848,6 +886,10 @@
               <span>Target KB ID</span>
               <input autocorrect="off" autocapitalize="none" spellcheck={false} bind:value={targetKbId} placeholder="e.g. KB-260" />
             </label>
+            <label class="ms-field">
+              <span>Title Contains Guard</span>
+              <input bind:value={titleContains} placeholder="Distinctive phrase from target KB title" />
+            </label>
           {:else}
             <label class="ms-field">
               <span>Entry Title</span>
@@ -903,6 +945,11 @@
           </label>
         </div>
 
+        <label class="ms-chk">
+          <input type="checkbox" bind:checked={localOnly} />
+          <span>Local only (project-private note — never submitted as a PR)</span>
+        </label>
+
         <div class="ms-btns">
           <Button variant="ghost" size="sm" on:click={previewLearn}>Preview Markdown</Button>
           <Button variant="primary" size="sm" disabled={learnBusy} on:click={saveLearn}>
@@ -944,6 +991,7 @@
                   <div class="ms-btns">
                     <strong>{item.title || item.target_kb_id || item.id}</strong>
                     <Badge tone={statusTone(item.status)}>{item.status}</Badge>
+                    {#if item.local_only}<Badge tone="warn">Local Only</Badge>{/if}
                     {#if item.created_by === 'mcp-agent'}<Badge tone="info">Agent</Badge>{/if}
                     {#if item.pr_url}
                       <button class="ms-link" on:click={() => item.pr_url && openExternalUrl(item.pr_url)}>
@@ -956,7 +1004,7 @@
                 <div class="ms-btns">
                   <Button variant="ghost" size="xs" on:click={() => loadDraftIntoForm(item)}>Edit</Button>
                   <Button variant="ghost" size="xs" on:click={() => deleteLearn(item.id)}>Delete</Button>
-                  {#if !item.pr_url}
+                  {#if !item.pr_url && !item.local_only}
                     <Button
                       variant="primary"
                       size="xs"

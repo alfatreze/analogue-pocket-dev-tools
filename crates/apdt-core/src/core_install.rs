@@ -4,11 +4,42 @@
 use crate::{ErrorCode, TauError, core_pack, core_package::Limits, core_preview, update};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, Read},
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard, TryLockError},
 };
 use zip::ZipArchive;
+
+static CARD_WRITE: Mutex<()> = Mutex::new(());
+
+pub fn try_lock_card_write() -> Result<MutexGuard<'static, ()>, TauError> {
+    match CARD_WRITE.try_lock() {
+        Ok(g) => Ok(g),
+        Err(TryLockError::Poisoned(p)) => Ok(p.into_inner()),
+        Err(TryLockError::WouldBlock) => Err(TauError::e(
+            ErrorCode::Io,
+            "another change to a card is already running; wait for it to finish",
+        )),
+    }
+}
+
+pub fn validate_core_id(core_id: &str) -> Result<(), TauError> {
+    let trimmed = core_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '\\', ':', '\0'])
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("Invalid core_id '{core_id}'."),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -30,6 +61,12 @@ pub struct InstallReport {
     pub files_written: u64,
     pub bytes_written: u64,
     pub backup_dir: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub verified_files: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub cleared_caches: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub bitstream_sha256s: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,13 +86,15 @@ pub struct RemoveReport {
     pub backup_dir: String,
 }
 
-fn confirm_token(tag: &str, card: &Path, core_id: &str) -> String {
+fn confirm_token(tag: &str, card: &Path, core_id: &str, extra: &str) -> String {
     let mut h = Sha256::new();
     h.update(tag.as_bytes());
     h.update([0]);
     h.update(card.to_string_lossy().as_bytes());
     h.update([0]);
     h.update(core_id.as_bytes());
+    h.update([0]);
+    h.update(extra.as_bytes());
     format!("{:x}", h.finalize())[..16].to_string()
 }
 
@@ -68,9 +107,10 @@ pub fn plan_install(zip_path: &Path, card: &Path) -> Result<InstallPlan, TauErro
     }
     let vetted = core_pack::vet_any(zip_path, Limits::default())?;
     let _preview = core_preview::preview(zip_path, &vetted)?;
+    let zip_sha256 = crate::sync::sha256_file(zip_path)?;
     let already_installed = card.join("Cores").join(&vetted.core_id).is_dir();
     Ok(InstallPlan {
-        id: confirm_token("install", card, &vetted.core_id),
+        id: confirm_token("install", card, &vetted.core_id, &zip_sha256),
         core_id: vetted.core_id,
         version: vetted.version,
         already_installed,
@@ -112,6 +152,8 @@ pub fn execute_install(
         ZipArchive::new(file).map_err(|e| TauError::e(ErrorCode::InstallRefused, e.to_string()))?;
     let mut files_written = 0u64;
     let mut bytes_written = 0u64;
+    let mut verified_files = 0u64;
+    let mut bitstream_sha256s = BTreeMap::new();
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -131,12 +173,36 @@ pub fn execute_install(
         let mut buf = Vec::new();
         entry.read_to_end(&mut buf)?;
         bytes_written += buf.len() as u64;
+        let expected_sha = {
+            let mut h = Sha256::new();
+            h.update(&buf);
+            format!("{:x}", h.finalize())
+        };
         fs::write(&dest, buf)?;
+        let actual_sha = crate::sync::sha256_file(&dest)?;
+        if actual_sha != expected_sha {
+            return Err(TauError::e(
+                ErrorCode::Io,
+                format!(
+                    "SHA-256 verification failed after writing '{}' (expected {expected_sha}, got {actual_sha}).",
+                    rel.display()
+                ),
+            ));
+        }
+        verified_files += 1;
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.to_ascii_lowercase().ends_with(".rbf_r") {
+            bitstream_sha256s.insert(rel_str, actual_sha);
+        }
         files_written += 1;
     }
 
+    let mut cleared_caches = Vec::new();
     for rel in update::CATALOG_CACHES {
-        let _ = fs::remove_file(card.join(rel));
+        let cache_path = card.join(rel);
+        if cache_path.exists() && fs::remove_file(&cache_path).is_ok() {
+            cleared_caches.push(rel.to_string());
+        }
     }
 
     Ok(InstallReport {
@@ -145,10 +211,14 @@ pub fn execute_install(
         files_written,
         bytes_written,
         backup_dir: backup_dir.to_string_lossy().into_owned(),
+        verified_files,
+        cleared_caches,
+        bitstream_sha256s,
     })
 }
 
 pub fn plan_remove_core(card: &Path, core_id: &str) -> Result<RemovePlan, TauError> {
+    validate_core_id(core_id)?;
     let dir = card.join("Cores").join(core_id);
     if !dir.is_dir() {
         return Err(TauError::e(
@@ -158,7 +228,7 @@ pub fn plan_remove_core(card: &Path, core_id: &str) -> Result<RemovePlan, TauErr
     }
     let (files_to_remove, bytes_to_remove) = dir_stats(&dir)?;
     Ok(RemovePlan {
-        id: confirm_token("remove", card, core_id),
+        id: confirm_token("remove", card, core_id, ""),
         core_id: core_id.to_string(),
         files_to_remove,
         bytes_to_remove,
@@ -172,6 +242,7 @@ pub fn execute_remove_core(
     confirmation: &str,
     stamp: &str,
 ) -> Result<RemoveReport, TauError> {
+    validate_core_id(core_id)?;
     let plan = plan_remove_core(card, core_id)?;
     if plan.id != confirmation {
         return Err(TauError::e(

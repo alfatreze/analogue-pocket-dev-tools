@@ -50,6 +50,7 @@ pub struct ExtraFile {
 /// The platform's own record (`Platforms/<id>.json`): how the Pocket names and groups the system.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct PlatformEdit {
     pub id: String,
     pub name: String,
@@ -59,8 +60,9 @@ pub struct PlatformEdit {
 }
 
 /// A picture to turn into a Pocket bitmap, and how to fit it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct ImageEdit {
     pub path: String,
     pub fit: crate::icon::Fit,
@@ -98,6 +100,7 @@ pub struct BuildSpec {
     pub description: Option<String>,
     /// A PNG or JPEG of any size for the author icon, fitted by `edits.icon_fit`.
     pub icon_png: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
     pub extra: Vec<ExtraFile>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub edits: TemplateEdits,

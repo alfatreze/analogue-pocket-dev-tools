@@ -168,16 +168,58 @@ fn collect_all_files(
     match source {
         TemplateSource::Zip { path } => {
             let p = Path::new(path);
+            let limits = Limits::default();
+            let meta = fs::metadata(p)?;
+            if meta.len() > limits.max_zip_bytes {
+                return Err(err_bad(format!(
+                    "Zip exceeds {} MiB limit ({} bytes).",
+                    limits.max_zip_bytes >> 20,
+                    meta.len()
+                )));
+            }
             let core_id = core_pack::zip_core_id(p)?;
             let mut archive =
                 zip::ZipArchive::new(fs::File::open(p)?).map_err(|e| err_bad(e.to_string()))?;
+            if archive.len() > limits.max_entries {
+                return Err(err_bad(format!(
+                    "Zip contains too many entries ({} > {}).",
+                    archive.len(),
+                    limits.max_entries
+                )));
+            }
+            let mut total_uncompressed: u64 = 0;
             for i in 0..archive.len() {
                 let mut e = archive.by_index(i).map_err(|e| err_bad(e.to_string()))?;
                 if !e.is_file() {
                     continue;
                 }
+                let compressed = e.compressed_size();
+                let claimed = e.size();
+                if claimed > limits.max_total_bytes
+                    || total_uncompressed.saturating_add(claimed) > limits.max_total_bytes
+                {
+                    return Err(err_bad(format!(
+                        "Zip uncompressed payload exceeds {} MiB limit.",
+                        limits.max_total_bytes >> 20
+                    )));
+                }
+                if compressed > 0 && claimed / compressed > limits.max_ratio {
+                    return Err(err_bad(format!(
+                        "Zip entry '{}' exceeds maximum compression ratio ({}:1).",
+                        e.name(),
+                        limits.max_ratio
+                    )));
+                }
+                let cap = limits.max_total_bytes - total_uncompressed;
                 let mut buf = Vec::new();
-                e.read_to_end(&mut buf)?;
+                e.by_ref().take(cap + 1).read_to_end(&mut buf)?;
+                if (buf.len() as u64) > cap {
+                    return Err(err_bad(format!(
+                        "Zip uncompressed payload exceeds {} MiB limit.",
+                        limits.max_total_bytes >> 20
+                    )));
+                }
+                total_uncompressed += buf.len() as u64;
                 map.insert(e.name().to_string(), buf);
             }
             Ok((core_id, map))
@@ -991,7 +1033,8 @@ pub struct PackagePatch {
     pub platform_name: Option<String>,
     pub platform_category: Option<String>,
     pub platform_manufacturer: Option<String>,
-    pub platform_year: Option<Option<u32>>,
+    pub platform_year: Option<u32>,
+    pub clear_platform_year: bool,
     pub info_txt: Option<String>,
     pub new_icon_path: Option<String>,
     pub new_icon_fit: Option<icon::Fit>,
@@ -1068,8 +1111,10 @@ pub fn apply_patch(doc: &mut PackageDocument, patch: &PackagePatch) {
     if let Some(v) = &patch.platform_manufacturer {
         doc.platform.manufacturer = v.clone();
     }
-    if let Some(v) = patch.platform_year {
-        doc.platform.year = v;
+    if patch.clear_platform_year {
+        doc.platform.year = None;
+    } else if let Some(v) = patch.platform_year {
+        doc.platform.year = Some(v);
     }
     if let Some(v) = &patch.info_txt {
         doc.info_txt = v.clone();

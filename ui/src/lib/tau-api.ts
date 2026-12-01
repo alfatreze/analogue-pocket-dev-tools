@@ -1,5 +1,7 @@
 import { invoke } from './backend';
 import type {
+  AppUpdateInstallResult,
+  AppUpdateStatus,
   BatchItemResult,
   BinInspectResult,
   BuildList,
@@ -263,3 +265,9 @@ export const skillLearningPreview = (draft: LearningDraft) =>
   invoke<LearningPreview>('skill_learning_preview', { draft });
 export const skillLearningSubmitPr = (id: string) =>
   invoke<SkillPrResult>('skill_learning_submit_pr', { id });
+
+export const appUpdateStatus = () => invoke<AppUpdateStatus>('app_update_status');
+export const appUpdateCheck = () => invoke<AppUpdateStatus>('app_update_check');
+export const appUpdateSetAutoCheck = (enabled: boolean) =>
+  invoke<AppUpdateStatus>('app_update_set_auto_check', { enabled });
+export const appUpdateInstall = () => invoke<AppUpdateInstallResult>('app_update_install');
