@@ -6,7 +6,7 @@
 
 use crate::{
     ErrorCode, TauError,
-    builder::{PlatformEdit, TemplateSource},
+    builder::{self, PlatformEdit, TemplateSource},
     core_files,
     core_lint::{self, LintReport},
     core_pack,
@@ -567,6 +567,383 @@ pub fn save_package_zip(
         core_id: new_core_id,
         bytes: zip_bytes.len() as u64,
         sha256,
+        lint,
+    })
+}
+
+/// Partial update patch for `PackageDocument` (ideal for MCP / automation edits
+/// where callers only change selected fields without re-sending everything).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct PackagePatch {
+    pub author: Option<String>,
+    pub shortname: Option<String>,
+    pub description: Option<String>,
+    pub url: Option<String>,
+    pub version: Option<String>,
+    pub date_release: Option<String>,
+    pub platform_ids: Option<Vec<String>>,
+    pub target_product: Option<String>,
+    pub version_required: Option<String>,
+    pub sleep_supported: Option<bool>,
+    pub dock_supported: Option<bool>,
+    pub dock_analog_output: Option<bool>,
+    pub link_port: Option<bool>,
+    pub cartridge_adapter: Option<i64>,
+    pub cores: Option<Vec<CoreBitstreamEntry>>,
+    pub platform_id: Option<String>,
+    pub platform_name: Option<String>,
+    pub platform_category: Option<String>,
+    pub platform_manufacturer: Option<String>,
+    pub platform_year: Option<Option<u32>>,
+    pub info_txt: Option<String>,
+    pub new_icon_path: Option<String>,
+    pub new_icon_fit: Option<icon::Fit>,
+    pub new_banner_path: Option<String>,
+    pub new_banner_fit: Option<icon::Fit>,
+    pub data_json: Option<String>,
+    pub interact_json: Option<String>,
+    pub video_json: Option<String>,
+    pub audio_json: Option<String>,
+    pub input_json: Option<String>,
+}
+
+/// Applies non-`None` fields from `patch` onto `doc`.
+pub fn apply_patch(doc: &mut PackageDocument, patch: &PackagePatch) {
+    if let Some(v) = &patch.author {
+        doc.author = v.clone();
+    }
+    if let Some(v) = &patch.shortname {
+        doc.shortname = v.clone();
+    }
+    if let Some(v) = &patch.description {
+        doc.description = v.clone();
+    }
+    if let Some(v) = &patch.url {
+        doc.url = v.clone();
+    }
+    if let Some(v) = &patch.version {
+        doc.version = v.clone();
+    }
+    if let Some(v) = &patch.date_release {
+        doc.date_release = v.clone();
+    }
+    if let Some(v) = &patch.platform_ids {
+        doc.platform_ids = v.clone();
+    }
+    if let Some(v) = &patch.target_product {
+        doc.framework.target_product = v.clone();
+    }
+    if let Some(v) = &patch.version_required {
+        doc.framework.version_required = v.clone();
+    }
+    if let Some(v) = patch.sleep_supported {
+        doc.framework.sleep_supported = v;
+    }
+    if let Some(v) = patch.dock_supported {
+        doc.framework.dock_supported = v;
+    }
+    if let Some(v) = patch.dock_analog_output {
+        doc.framework.dock_analog_output = v;
+    }
+    if let Some(v) = patch.link_port {
+        doc.framework.link_port = v;
+    }
+    if let Some(v) = patch.cartridge_adapter {
+        doc.framework.cartridge_adapter = v;
+    }
+    if let Some(v) = &patch.cores {
+        doc.cores = v.clone();
+    }
+    if let Some(v) = &patch.platform_id {
+        doc.platform.id = v.clone();
+    }
+    if let Some(v) = &patch.platform_name {
+        doc.platform.name = v.clone();
+    }
+    if let Some(v) = &patch.platform_category {
+        doc.platform.category = v.clone();
+    }
+    if let Some(v) = &patch.platform_manufacturer {
+        doc.platform.manufacturer = v.clone();
+    }
+    if let Some(v) = patch.platform_year {
+        doc.platform.year = v;
+    }
+    if let Some(v) = &patch.info_txt {
+        doc.info_txt = v.clone();
+    }
+    if let Some(v) = &patch.new_icon_path {
+        doc.new_icon_path = Some(v.clone());
+    }
+    if let Some(v) = patch.new_icon_fit {
+        doc.new_icon_fit = v;
+    }
+    if let Some(v) = &patch.new_banner_path {
+        doc.new_banner_path = Some(v.clone());
+    }
+    if let Some(v) = patch.new_banner_fit {
+        doc.new_banner_fit = v;
+    }
+    if let Some(v) = &patch.data_json {
+        doc.data_json = Some(v.clone());
+    }
+    if let Some(v) = &patch.interact_json {
+        doc.interact_json = Some(v.clone());
+    }
+    if let Some(v) = &patch.video_json {
+        doc.video_json = Some(v.clone());
+    }
+    if let Some(v) = &patch.audio_json {
+        doc.audio_json = Some(v.clone());
+    }
+    if let Some(v) = &patch.input_json {
+        doc.input_json = Some(v.clone());
+    }
+}
+
+/// Specification for scaffolding a new Analogue Pocket openFPGA core package from scratch.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct ScaffoldSpec {
+    pub author: String,
+    pub shortname: String,
+    pub version: String,
+    pub date_release: String,
+    pub description: String,
+    pub url: String,
+    pub platform_id: String,
+    pub platform_name: String,
+    pub platform_category: String,
+    pub platform_manufacturer: String,
+    pub platform_year: Option<u32>,
+    /// Optional raw Quartus `.rbf` file to bit-reverse and include as `bitstream.rbf_r`.
+    pub rbf_path: Option<String>,
+    /// Optional PNG/JPEG source to encode as `Cores/<id>/icon.bin` (36×36).
+    pub icon_path: Option<String>,
+    /// Optional PNG/JPEG source to encode as `Platforms/_images/<platform_id>.bin` (521×165).
+    pub banner_path: Option<String>,
+    pub dock_supported: bool,
+    pub link_port: bool,
+    pub sleep_supported: bool,
+}
+
+/// Scaffolds a clean, lint-ready openFPGA package folder or `.zip` archive from scratch
+/// (replacing ad-hoc Python scaffolding scripts).
+pub fn scaffold_package(
+    spec: &ScaffoldSpec,
+    dest_dir_or_zip: &Path,
+) -> Result<PackageSaveResult, TauError> {
+    let author = spec.author.trim();
+    let shortname = spec.shortname.trim();
+    let pid = spec.platform_id.trim();
+    if author.is_empty() || shortname.is_empty() || pid.is_empty() {
+        return Err(err_bad(
+            "author, shortname, and platform_id are required to scaffold a package.",
+        ));
+    }
+    let version = if spec.version.trim().is_empty() {
+        "0.1.0"
+    } else {
+        spec.version.trim()
+    };
+    let date_release = if spec.date_release.trim().is_empty() {
+        "2026-01-01"
+    } else {
+        spec.date_release.trim()
+    };
+    let core_id = format!("{author}.{shortname}");
+    let prefix = format!("Cores/{core_id}/");
+
+    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let core_doc = json!({
+        "core": {
+            "magic": "APF_VER_1",
+            "metadata": {
+                "platform_ids": [pid],
+                "shortname": shortname,
+                "author": author,
+                "url": spec.url.trim(),
+                "version": version,
+                "date_release": date_release,
+                "description": spec.description.trim(),
+            },
+            "framework": {
+                "target_product": "Analogue Pocket",
+                "version_required": "1.1",
+                "sleep_supported": spec.sleep_supported,
+                "dock": { "supported": spec.dock_supported, "analog_output": false },
+                "hardware": { "link_port": spec.link_port, "cartridge_adapter": -1 },
+            },
+            "cores": [
+                { "name": "default", "id": 0, "filename": "bitstream.rbf_r" }
+            ]
+        }
+    });
+    files.insert(
+        format!("{prefix}core.json"),
+        serde_json::to_vec_pretty(&core_doc)
+            .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?,
+    );
+    files.insert(
+        format!("{prefix}data.json"),
+        serde_json::to_vec_pretty(&json!({ "data": { "magic": "APF_VER_1", "data_slots": [] } }))
+            .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?,
+    );
+    files.insert(
+        format!("{prefix}interact.json"),
+        serde_json::to_vec_pretty(
+            &json!({ "interact": { "magic": "APF_VER_1", "variables": [], "messages": [] } }),
+        )
+        .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?,
+    );
+    files.insert(
+        format!("{prefix}video.json"),
+        serde_json::to_vec_pretty(&json!({ "video": { "magic": "APF_VER_1", "scaler_modes": [{ "width": 160, "height": 144, "aspect_w": 10, "aspect_h": 9, "rotation": 0, "mirror": 0 }] } }))
+            .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?,
+    );
+    files.insert(
+        format!("{prefix}audio.json"),
+        serde_json::to_vec_pretty(&json!({ "audio": { "magic": "APF_VER_1" } }))
+            .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?,
+    );
+    files.insert(
+        format!("{prefix}input.json"),
+        serde_json::to_vec_pretty(&json!({ "input": { "magic": "APF_VER_1", "controllers": [{ "type": "default", "mappings": [] }] } }))
+            .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?,
+    );
+    files.insert(
+        format!("{prefix}variants.json"),
+        serde_json::to_vec_pretty(
+            &json!({ "variants": { "magic": "APF_VER_1", "variant_list": [] } }),
+        )
+        .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?,
+    );
+    files.insert(
+        format!("{prefix}info.txt"),
+        format!("{shortname} v{version} by {author}\n").into_bytes(),
+    );
+
+    let bitstream = match spec
+        .rbf_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(rbf) => {
+            let raw = builder::read_raw_bitstream(Path::new(rbf), &[])?;
+            builder::reverse_bits(&raw)
+        }
+        None => b"APDT_SCAFFOLD_PLACEHOLDER".to_vec(),
+    };
+    files.insert(format!("{prefix}bitstream.rbf_r"), bitstream);
+
+    let pname = if spec.platform_name.trim().is_empty() {
+        pid.to_string()
+    } else {
+        spec.platform_name.trim().to_string()
+    };
+    let pcat = if spec.platform_category.trim().is_empty() {
+        "Console".to_string()
+    } else {
+        spec.platform_category.trim().to_string()
+    };
+    let mut pobj = Map::new();
+    pobj.insert("category".into(), json!(pcat));
+    pobj.insert("name".into(), json!(pname));
+    if !spec.platform_manufacturer.trim().is_empty() {
+        pobj.insert(
+            "manufacturer".into(),
+            json!(spec.platform_manufacturer.trim()),
+        );
+    }
+    if let Some(year) = spec.platform_year {
+        pobj.insert("year".into(), json!(year));
+    }
+    files.insert(
+        format!("Platforms/{pid}.json"),
+        serde_json::to_vec_pretty(&json!({ "platform": pobj }))
+            .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?,
+    );
+
+    if let Some(icon_src) = spec
+        .icon_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = fs::read(icon_src)?;
+        let bin = icon::encode_icon_from_image(&raw, icon::Fit::Contain)?;
+        files.insert(format!("{prefix}icon.bin"), bin);
+    }
+    if let Some(banner_src) = spec
+        .banner_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw = fs::read(banner_src)?;
+        let bin = icon::encode_platform_image(&raw, icon::Fit::Contain)?;
+        files.insert(format!("Platforms/_images/{pid}.bin"), bin);
+    }
+
+    let is_zip = dest_dir_or_zip
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if is_zip {
+        if let Some(parent) = dest_dir_or_zip.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = dest_dir_or_zip.with_extension("zip.part");
+        {
+            let file = fs::File::create(&tmp)?;
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (rel, bytes) in &files {
+                zw.start_file(rel, opts)
+                    .map_err(|e| err_bad(format!("zip error: {e}")))?;
+                zw.write_all(bytes)?;
+            }
+            zw.finish()
+                .map_err(|e| err_bad(format!("zip finish: {e}")))?;
+        }
+        fs::rename(&tmp, dest_dir_or_zip)?;
+        let zip_bytes = fs::read(dest_dir_or_zip)?;
+        let mut h = Sha256::new();
+        h.update(&zip_bytes);
+        let lint = core_lint::lint_zip(dest_dir_or_zip)?;
+        return Ok(PackageSaveResult {
+            zip: dest_dir_or_zip.to_string_lossy().into_owned(),
+            core_id,
+            bytes: zip_bytes.len() as u64,
+            sha256: format!("{:x}", h.finalize()),
+            lint,
+        });
+    }
+
+    fs::create_dir_all(dest_dir_or_zip)?;
+    let mut total_bytes = 0u64;
+    let mut hasher = Sha256::new();
+    for (rel, bytes) in &files {
+        let p = dest_dir_or_zip.join(rel);
+        if let Some(parent) = p.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&p, bytes)?;
+        total_bytes += bytes.len() as u64;
+        hasher.update(bytes);
+    }
+    let lint_tmp = std::env::temp_dir().join("apdt-lint-tmp");
+    fs::create_dir_all(&lint_tmp)?;
+    let lint = core_lint::lint_folder(dest_dir_or_zip, &lint_tmp)?;
+    Ok(PackageSaveResult {
+        zip: dest_dir_or_zip.to_string_lossy().into_owned(),
+        core_id,
+        bytes: total_bytes,
+        sha256: format!("{:x}", hasher.finalize()),
         lint,
     })
 }

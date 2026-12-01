@@ -1,15 +1,20 @@
 //! Cross-platform CLI for Analogue Pocket Dev Tools (`apdt`).
 
 use apdt_core::{
-    ErrorCode, card_role, core_lint, diag, diagnostics, icon::Fit, image_convert, openfpga_submit,
-    screenshots, taud,
+    ErrorCode, TauError, builder, card_role, core_lint, diag, diagnostics, github_oauth,
+    icon::Fit,
+    image_convert,
+    mcp::{self, McpCallbacks},
+    openfpga_submit, package_editor, screenshots, taud,
 };
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::{
-    env,
+    env, fs, io,
     path::Path,
-    process::ExitCode,
-    time::{SystemTime, UNIX_EPOCH},
+    process::{Command, ExitCode},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 fn flag(args: &[String], name: &str) -> bool {
@@ -36,7 +41,21 @@ fn positionals(args: &[String]) -> Vec<&str> {
         }
         if matches!(
             a.as_str(),
-            "--slot" | "--fit" | "--limit" | "--asset-filter" | "--content-path" | "--title"
+            "--slot"
+                | "--fit"
+                | "--limit"
+                | "--asset-filter"
+                | "--content-path"
+                | "--title"
+                | "--client-id"
+                | "--author"
+                | "--shortname"
+                | "--platform"
+                | "--version"
+                | "--description"
+                | "--rbf"
+                | "--icon"
+                | "--banner"
         ) {
             skip_next = true;
             continue;
@@ -300,11 +319,387 @@ fn run_validate_submit(args: &[String], json: bool) -> Result<(), String> {
     })
 }
 
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .new_agent()
+}
+
+fn github_post_json(url: &str, token: Option<&str>, payload: Value) -> Result<Value, String> {
+    let raw = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+    let mut req = http_agent()
+        .post(url)
+        .header("User-Agent", "analogue-pocket-dev-tools/0.1")
+        .header("Accept", "application/json")
+        .header("Content-Type", "application/json");
+    if let Some(tok) = token.filter(|s| !s.is_empty()) {
+        req = req
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .header("Authorization", &format!("Bearer {tok}"));
+    }
+    let mut resp = req
+        .send(&raw)
+        .map_err(|e| format!("GitHub request failed: {e}"))?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    serde_json::from_str(&body).map_err(|e| e.to_string())
+}
+
+fn github_get_user(token: &str) -> Result<(String, String, String), String> {
+    let mut resp = http_agent()
+        .get("https://api.github.com/user")
+        .header("User-Agent", "analogue-pocket-dev-tools/0.1")
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("Authorization", &format!("Bearer {token}"))
+        .call()
+        .map_err(|e| format!("GitHub user lookup failed: {e}"))?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    let login = v
+        .get("login")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("GitHub user lookup missing login")?
+        .to_string();
+    let name = v
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or(&login)
+        .to_string();
+    let avatar = v
+        .get("avatar_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Ok((login, name, avatar))
+}
+
+fn tau_err(code: ErrorCode, msg: impl Into<String>) -> TauError {
+    TauError {
+        code,
+        message: msg.into(),
+    }
+}
+
+fn submit_openfpga_core_from_host(
+    draft: &openfpga_submit::SubmissionDraft,
+) -> Result<Value, TauError> {
+    let (title, body) = openfpga_submit::format_new_core_issue(draft)?;
+    let cfg_dir = github_oauth::default_config_dir();
+    if let Some(saved) = github_oauth::read_stored_auth(&cfg_dir) {
+        let v = github_post_json(
+            &format!(
+                "https://api.github.com/repos/{}/issues",
+                openfpga_submit::LIBRARY_REPO
+            ),
+            Some(&saved.token),
+            json!({ "title": title, "body": body }),
+        )
+        .map_err(|e| tau_err(ErrorCode::Io, e))?;
+        let html_url = v["html_url"].as_str().unwrap_or_default().to_string();
+        if html_url.is_empty() {
+            return Err(tau_err(
+                ErrorCode::Io,
+                "GitHub did not return an issue URL; verify OAuth token has public_repo scope.",
+            ));
+        }
+        return Ok(json!({
+            "issue_number": v["number"].as_u64().unwrap_or(0),
+            "html_url": html_url,
+            "title": title,
+            "submitted_as": saved.login,
+        }));
+    }
+
+    let ok = Command::new("gh")
+        .args(["auth", "status"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if ok {
+        let out = Command::new("gh")
+            .args([
+                "issue",
+                "create",
+                "--repo",
+                openfpga_submit::LIBRARY_REPO,
+                "--title",
+                &title,
+                "--body",
+                &body,
+            ])
+            .output()
+            .map_err(|e| tau_err(ErrorCode::Io, format!("gh failed: {e}")))?;
+        if !out.status.success() {
+            let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(tau_err(
+                ErrorCode::Io,
+                format!("gh issue create failed: {msg}"),
+            ));
+        }
+        let html_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let issue_number = html_url
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        return Ok(json!({
+            "issue_number": issue_number,
+            "html_url": html_url,
+            "title": title,
+            "submitted_as": "gh_cli",
+        }));
+    }
+
+    Err(tau_err(
+        ErrorCode::InstallRefused,
+        "No linked GitHub account found. Run `apdt auth login` or connect GitHub inside the desktop app first.",
+    ))
+}
+
+fn open_browser(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = Command::new("open").arg(url).status();
+    #[cfg(target_os = "windows")]
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).status();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = Command::new("xdg-open").arg(url).status();
+}
+
+fn run_auth(args: &[String], json: bool) -> Result<(), String> {
+    let sub = positionals(args).first().copied().unwrap_or("status");
+    let cfg_dir = github_oauth::default_config_dir();
+    match sub {
+        "status" => {
+            #[derive(Serialize)]
+            struct AuthStatusOut {
+                connected: bool,
+                login: String,
+                method: String,
+                oauth_configured: bool,
+                oauth_client_id_hint: String,
+                oauth_source: github_oauth::OAuthClientIdSource,
+                config_dir: String,
+            }
+            let auth = github_oauth::read_stored_auth(&cfg_dir);
+            let env_val = env::var(github_oauth::ENV_OAUTH_CLIENT_ID).ok();
+            let saved_cfg = github_oauth::read_oauth_config(&cfg_dir);
+            let resolved = github_oauth::resolve_client_id(
+                None,
+                env_val.as_deref(),
+                saved_cfg.as_ref().map(|c| c.client_id.as_str()),
+                option_env!("APDT_GITHUB_OAUTH_CLIENT_ID"),
+            );
+            let out = AuthStatusOut {
+                connected: auth.is_some(),
+                login: auth.as_ref().map_or_else(String::new, |a| a.login.clone()),
+                method: auth
+                    .as_ref()
+                    .map_or_else(|| "none".into(), |a| a.method.clone()),
+                oauth_configured: resolved.is_some(),
+                oauth_client_id_hint: resolved
+                    .as_ref()
+                    .map_or_else(String::new, |r| github_oauth::mask_client_id(&r.client_id)),
+                oauth_source: resolved
+                    .map_or(github_oauth::OAuthClientIdSource::None, |r| r.source),
+                config_dir: cfg_dir.display().to_string(),
+            };
+            emit(json, &out, || {
+                if out.connected {
+                    format!(
+                        "Linked as @{} ({}) · OAuth Client ID: {}",
+                        out.login,
+                        out.method,
+                        if out.oauth_configured {
+                            &out.oauth_client_id_hint
+                        } else {
+                            "not set"
+                        }
+                    )
+                } else {
+                    format!(
+                        "Not signed in · OAuth Client ID: {} ({})",
+                        if out.oauth_configured {
+                            &out.oauth_client_id_hint
+                        } else {
+                            "not set"
+                        },
+                        out.config_dir
+                    )
+                }
+            })
+        }
+        "login" => {
+            let explicit = value(args, "--client-id");
+            if let Some(cid) = explicit
+                && flag(args, "--save-client-id")
+            {
+                let clean = github_oauth::validate_client_id(cid).map_err(|e| e.to_string())?;
+                github_oauth::write_oauth_config(
+                    &cfg_dir,
+                    Some(&github_oauth::OAuthConfig { client_id: clean }),
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            let env_val = env::var(github_oauth::ENV_OAUTH_CLIENT_ID).ok();
+            let saved_cfg = github_oauth::read_oauth_config(&cfg_dir);
+            let resolved = github_oauth::resolve_client_id(
+                explicit,
+                env_val.as_deref(),
+                saved_cfg.as_ref().map(|c| c.client_id.as_str()),
+                option_env!("APDT_GITHUB_OAUTH_CLIENT_ID"),
+            )
+            .ok_or(
+                "No GitHub OAuth Client ID configured. Pass `--client-id <id> --save-client-id` or set APDT_GITHUB_OAUTH_CLIENT_ID.",
+            )?;
+            let clean_cid =
+                github_oauth::validate_client_id(&resolved.client_id).map_err(|e| e.to_string())?;
+            let code_val = github_post_json(
+                github_oauth::DEVICE_CODE_URL,
+                None,
+                json!({ "client_id": clean_cid, "scope": github_oauth::DEFAULT_SCOPE }),
+            )?;
+            let start =
+                github_oauth::parse_device_code_response(&code_val).map_err(|e| e.to_string())?;
+            eprintln!(
+                "Open {} and enter code: {}",
+                start.verification_uri, start.user_code
+            );
+            open_browser(&start.verification_uri);
+
+            let mut wait_secs = start.interval.max(3);
+            let mut remaining = i64::try_from(start.expires_in).unwrap_or(900);
+            while remaining > 0 {
+                thread::sleep(Duration::from_secs(wait_secs));
+                remaining -= i64::try_from(wait_secs).unwrap_or(5);
+                let poll_val = github_post_json(
+                    github_oauth::ACCESS_TOKEN_URL,
+                    None,
+                    json!({
+                        "client_id": clean_cid,
+                        "device_code": start.device_code,
+                        "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                    }),
+                )?;
+                match github_oauth::parse_device_poll_response(&poll_val, wait_secs) {
+                    github_oauth::DevicePollOutcome::Pending { interval } => {
+                        wait_secs = interval;
+                    }
+                    github_oauth::DevicePollOutcome::SlowDown { interval } => {
+                        wait_secs = interval;
+                    }
+                    github_oauth::DevicePollOutcome::Error { code, message } => {
+                        return Err(format!("OAuth error ({code}): {message}"));
+                    }
+                    github_oauth::DevicePollOutcome::Authorized { access_token, .. } => {
+                        let (login, name, avatar_url) = github_get_user(&access_token)?;
+                        let auth = github_oauth::StoredGitHubAuth {
+                            token: access_token,
+                            method: "device_oauth".into(),
+                            login: login.clone(),
+                            name,
+                            avatar_url,
+                        };
+                        github_oauth::write_stored_auth(&cfg_dir, &auth)
+                            .map_err(|e| e.to_string())?;
+                        return emit(json, &auth, || format!("Signed in to GitHub as @{login}"));
+                    }
+                }
+            }
+            Err("GitHub Device Flow timed out before authorization completed.".into())
+        }
+        "logout" => {
+            github_oauth::clear_stored_auth(&cfg_dir).map_err(|e| e.to_string())?;
+            emit(json, &json!({ "connected": false }), || "Signed out".into())
+        }
+        other => Err(format!(
+            "unknown auth subcommand '{other}' (expected status, login, logout)"
+        )),
+    }
+}
+
+fn run_mcp() -> Result<(), String> {
+    let callbacks = McpCallbacks {
+        submit_openfpga_core: Some(Box::new(submit_openfpga_core_from_host)),
+    };
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    mcp::serve_stdio(stdin.lock(), stdout.lock(), Some(&callbacks)).map_err(|e| e.to_string())
+}
+
+fn run_reverse_rbf(args: &[String], json: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let src = pos
+        .first()
+        .copied()
+        .ok_or("usage: apdt reverse-rbf <src.rbf> <dest.rbf_r>")?;
+    let dest = pos.get(1).copied().ok_or("missing <dest.rbf_r> path")?;
+    let raw = builder::read_raw_bitstream(Path::new(src), &[]).map_err(|e| e.to_string())?;
+    let rev = builder::reverse_bits(&raw);
+    if let Some(parent) = Path::new(dest).parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(dest, &rev).map_err(|e| e.to_string())?;
+    let out = json!({
+        "src": src,
+        "dest": dest,
+        "bytes": rev.len(),
+        "raw_sha256": builder::sha256(&raw),
+        "converted_sha256": builder::sha256(&rev),
+    });
+    emit(json, &out, || format!("wrote {dest} ({} bytes)", rev.len()))
+}
+
+fn run_scaffold(args: &[String], json: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let dest = pos
+        .first()
+        .copied()
+        .ok_or("usage: apdt scaffold <dest-dir-or-zip> --author <A> --shortname <S> --platform <ID> [--rbf <file>]")?;
+    let spec = package_editor::ScaffoldSpec {
+        author: value(args, "--author")
+            .ok_or("missing --author")?
+            .to_string(),
+        shortname: value(args, "--shortname")
+            .ok_or("missing --shortname")?
+            .to_string(),
+        platform_id: value(args, "--platform")
+            .ok_or("missing --platform")?
+            .to_string(),
+        version: value(args, "--version").unwrap_or("0.1.0").to_string(),
+        description: value(args, "--description").unwrap_or("").to_string(),
+        rbf_path: value(args, "--rbf").map(str::to_string),
+        icon_path: value(args, "--icon").map(str::to_string),
+        banner_path: value(args, "--banner").map(str::to_string),
+        ..package_editor::ScaffoldSpec::default()
+    };
+    let res =
+        package_editor::scaffold_package(&spec, Path::new(dest)).map_err(|e| e.to_string())?;
+    emit(json, &res, || {
+        format!(
+            "scaffolded {} -> {} ({} errors, {} warnings)",
+            res.core_id, res.zip, res.lint.errors, res.lint.warnings
+        )
+    })
+}
+
 fn help() {
     println!(
-        "apdt — Analogue Pocket Dev Tools CLI\n\
+        "apdt — Analogue Pocket Dev Tools CLI & MCP Server\n\
          \n\
          Commands:\n\
+           mcp                                   Start Model Context Protocol stdio server\n\
+           auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]\n\
+           scaffold <dest-dir|zip> --author A --shortname S --platform P [--rbf file] [--json]\n\
+           reverse-rbf <src.rbf> <dest.rbf_r> [--json]\n\
            convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch] [--json]\n\
            decode-bin <src.bin> <dest.png> [--json]\n\
            lint <package.zip|core-dir> [--json]\n\
@@ -328,6 +723,10 @@ fn dispatch() -> Result<(), String> {
     let rest = &raw[1..];
     let json = flag(rest, "--json");
     match cmd {
+        "mcp" => run_mcp(),
+        "auth" => run_auth(rest, json),
+        "scaffold" => run_scaffold(rest, json),
+        "reverse-rbf" => run_reverse_rbf(rest, json),
         "convert-image" => run_convert_image(rest, json),
         "decode-bin" => run_decode_bin(rest, json),
         "lint" => run_lint(rest, json),

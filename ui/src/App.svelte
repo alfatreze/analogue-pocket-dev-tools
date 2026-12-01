@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { open as pick } from '@tauri-apps/plugin-dialog';
-  import { Button, Icon } from '@ui';
+  import { Button, Icon, Modal } from '@ui';
   import PackageEditorView from './lib/PackageEditorView.svelte';
   import ImageConverterView from './lib/ImageConverterView.svelte';
   import BuilderView from './lib/BuilderView.svelte';
@@ -24,6 +24,29 @@
   let recent: string[] = [];
   let navOpen = false;
   let showSwitcher = false;
+  let showMcpModal = false;
+  let mcpCopied = false;
+
+  const MCP_CONFIG_SNIPPET = JSON.stringify(
+    {
+      mcpServers: {
+        'analogue-pocket-dev-tools': {
+          command: 'apdt',
+          args: ['mcp'],
+        },
+      },
+    },
+    null,
+    2,
+  );
+
+  async function copyMcpSnippet() {
+    await navigator.clipboard?.writeText(MCP_CONFIG_SNIPPET).catch(() => {});
+    mcpCopied = true;
+    setTimeout(() => {
+      mcpCopied = false;
+    }, 2000);
+  }
 
   const NAV: { id: Page; label: string; icon: string }[] = [
     { id: 'package-editor', label: 'Package Editor', icon: 'sliders-horizontal' },
@@ -144,6 +167,9 @@
     </nav>
 
     <div class="sb-foot">
+      <Button variant="ghost" on:click={() => (showMcpModal = true)}>
+        MCP Server
+      </Button>
       <Button variant="ghost" on:click={nextTheme}>
         Theme: {$themePreference}
       </Button>
@@ -171,8 +197,39 @@
 
 <AppToasts />
 
+{#if showMcpModal}
+  <Modal title="Built-in MCP Server (apdt mcp)" size="md" onClose={() => (showMcpModal = false)}>
+    <div class="mcp-modal-body">
+      <p>
+        Use the built-in stdio <strong>Model Context Protocol</strong> server to scaffold cores, reverse Quartus <code>.rbf</code> bitstreams, edit packages, convert <code>.bin</code> artwork, run pre-flight lint, inspect SD cards, and submit to openFPGA Library without custom Python scripts.
+      </p>
+      <pre class="mcp-code">{MCP_CONFIG_SNIPPET}</pre>
+      <div class="mcp-tools">
+        <strong>18 Tools · 3 Spec Resources · 2 Workflow Prompts</strong>
+        <ul>
+          <li><code>pocket_package_scaffold</code> / <code>pocket_package_open</code> / <code>pocket_package_edit_save</code></li>
+          <li><code>pocket_reverse_bitstream</code> / <code>pocket_plan_build</code> / <code>pocket_build_core</code> / <code>pocket_lint_package</code></li>
+          <li><code>pocket_convert_image</code> / <code>pocket_decode_bin</code> / <code>pocket_check_card</code> / <code>pocket_card_install_plan</code></li>
+          <li><code>pocket_openfpga_validate_submission</code> / <code>pocket_openfpga_submit</code> (uses your linked OAuth account)</li>
+        </ul>
+      </div>
+    </div>
+    <svelte:fragment slot="footer">
+      <Button variant="primary" size="sm" on:click={copyMcpSnippet}>
+        {mcpCopied ? 'Copied JSON' : 'Copy Client Config'}
+      </Button>
+      <Button variant="ghost" size="sm" on:click={() => (showMcpModal = false)}>Close</Button>
+    </svelte:fragment>
+  </Modal>
+{/if}
+
 <style>
   nav button{display:flex;align-items:center;gap:8px}
   .nav-ic{display:inline-flex;align-items:center;opacity:.85}
-  .sb-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--border);display:grid}
+  .sb-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--border);display:grid;gap:6px}
+  .mcp-modal-body{display:grid;gap:12px;font-size:13px;line-height:1.5}
+  .mcp-modal-body p{margin:0;color:var(--text-secondary)}
+  .mcp-code{margin:0;padding:12px;border-radius:9px;background:var(--bg-input);border:1px solid var(--border);font-size:12px;overflow:auto}
+  .mcp-tools{display:grid;gap:6px}
+  .mcp-tools ul{margin:0;padding-left:18px;display:grid;gap:4px;font-size:12px;color:var(--text-muted)}
 </style>

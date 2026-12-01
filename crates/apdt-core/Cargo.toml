@@ -19,6 +19,7 @@ zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2
 zune-jpeg = "0.5"
 
 [features]
+default = ["serde"]
 serde = ["serde/derive"]
 
 [target.'cfg(not(target_os = "wasi"))'.dependencies]

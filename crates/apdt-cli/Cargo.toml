@@ -13,6 +13,7 @@ path = "src/main.rs"
 apdt-core = { path = "../apdt-core", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+ureq = "3"
 
 [lints]
 workspace = true

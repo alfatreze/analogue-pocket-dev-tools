@@ -4,23 +4,17 @@
 use super::config_dir;
 use apdt_core::{
     ErrorCode, TauError,
+    github_oauth::{
+        self, ACCESS_TOKEN_URL, DEFAULT_SCOPE, DEVICE_CODE_URL, DevicePollOutcome,
+        ENV_OAUTH_CLIENT_ID, OAuthClientIdSource, OAuthConfig, StoredGitHubAuth,
+    },
     openfpga_submit::{self, LIBRARY_REPO, SubmissionDraft},
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf, process::Command, time::Duration};
+use std::{env, path::PathBuf, process::Command, time::Duration};
 
-const AUTH_FILE: &str = "github_auth.json";
 const USER_AGENT: &str = "analogue-pocket-dev-tools/0.1";
-
-#[derive(Clone, Serialize, Deserialize, Default)]
-struct StoredAuth {
-    token: String,
-    method: String,
-    login: String,
-    name: String,
-    avatar_url: String,
-}
 
 #[derive(Serialize)]
 pub struct GitHubAuthStatus {
@@ -30,6 +24,9 @@ pub struct GitHubAuthStatus {
     pub name: String,
     pub avatar_url: String,
     pub gh_cli_available: bool,
+    pub oauth_configured: bool,
+    pub oauth_source: OAuthClientIdSource,
+    pub oauth_client_id_hint: String,
 }
 
 #[derive(Serialize)]
@@ -39,6 +36,14 @@ pub struct DeviceFlowStart {
     pub device_code: String,
     pub expires_in: u64,
     pub interval: u64,
+    pub client_id_used: String,
+}
+
+#[derive(Serialize)]
+pub struct DevicePollResponse {
+    pub status: String,
+    pub interval: u64,
+    pub auth: Option<GitHubAuthStatus>,
 }
 
 #[derive(Serialize)]
@@ -67,30 +72,23 @@ fn err(code: ErrorCode, msg: impl Into<String>) -> TauError {
     }
 }
 
-fn auth_path(app: &tauri::AppHandle) -> Result<PathBuf, TauError> {
-    Ok(config_dir(app)?.join(AUTH_FILE))
+fn auth_dir(app: &tauri::AppHandle) -> PathBuf {
+    config_dir(app).unwrap_or_else(|_| github_oauth::default_config_dir())
 }
 
-fn read_stored_auth(app: &tauri::AppHandle) -> Option<StoredAuth> {
-    let p = auth_path(app).ok()?;
-    let bytes = fs::read(p).ok()?;
-    serde_json::from_slice::<StoredAuth>(&bytes).ok()
-}
-
-fn write_stored_auth(app: &tauri::AppHandle, auth: &StoredAuth) -> Result<(), TauError> {
-    let p = auth_path(app)?;
-    if let Some(dir) = p.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let data =
-        serde_json::to_vec_pretty(auth).map_err(|e| err(ErrorCode::Json, e.to_string()))?;
-    fs::write(&p, data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+fn resolve_oauth_client_id(
+    app: &tauri::AppHandle,
+    explicit: Option<&str>,
+) -> Option<github_oauth::ResolvedClientId> {
+    let env_val = env::var(ENV_OAUTH_CLIENT_ID).ok();
+    let dir = auth_dir(app);
+    let saved = github_oauth::read_oauth_config(&dir);
+    github_oauth::resolve_client_id(
+        explicit,
+        env_val.as_deref(),
+        saved.as_ref().map(|c| c.client_id.as_str()),
+        option_env!("APDT_GITHUB_OAUTH_CLIENT_ID"),
+    )
 }
 
 fn http_agent() -> ureq::Agent {
@@ -111,7 +109,9 @@ fn github_get_json(url: &str, token: Option<&str>) -> Result<Value, TauError> {
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    let mut resp = req.call().map_err(|e| err(ErrorCode::Io, format!("GitHub request failed: {e}")))?;
+    let mut resp = req
+        .call()
+        .map_err(|e| err(ErrorCode::Io, format!("GitHub request failed: {e}")))?;
     let body = resp
         .body_mut()
         .read_to_string()
@@ -153,7 +153,12 @@ fn fetch_user(token: &str) -> Result<(String, String, String), TauError> {
         .get("login")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| err(ErrorCode::Io, "GitHub did not accept that token (missing login)."))?
+        .ok_or_else(|| {
+            err(
+                ErrorCode::Io,
+                "GitHub did not accept that token (missing login).",
+            )
+        })?
         .to_string();
     let name = v
         .get("name")
@@ -177,7 +182,12 @@ fn detect_gh_cli_user() -> (bool, Option<(String, String, String)>) {
         return (false, None);
     }
     let user_out = Command::new("gh")
-        .args(["api", "user", "--jq", "[.login, (.name // .login), (.avatar_url // \"\")] | @tsv"])
+        .args([
+            "api",
+            "user",
+            "--jq",
+            "[.login, (.name // .login), (.avatar_url // \"\")] | @tsv",
+        ])
         .output();
     if let Ok(o) = user_out
         && o.status.success()
@@ -195,9 +205,14 @@ fn detect_gh_cli_user() -> (bool, Option<(String, String, String)>) {
 
 #[tauri::command(async)]
 pub fn github_auth_status(app: tauri::AppHandle) -> GitHubAuthStatus {
-    if let Some(saved) = read_stored_auth(&app)
-        && !saved.token.is_empty()
-    {
+    let dir = auth_dir(&app);
+    let resolved = resolve_oauth_client_id(&app, None);
+    let (oauth_configured, oauth_source, oauth_client_id_hint) = match &resolved {
+        Some(r) => (true, r.source, github_oauth::mask_client_id(&r.client_id)),
+        None => (false, OAuthClientIdSource::None, String::new()),
+    };
+
+    if let Some(saved) = github_oauth::read_stored_auth(&dir) {
         let (gh_avail, _) = detect_gh_cli_user();
         return GitHubAuthStatus {
             connected: true,
@@ -206,6 +221,9 @@ pub fn github_auth_status(app: tauri::AppHandle) -> GitHubAuthStatus {
             name: saved.name,
             avatar_url: saved.avatar_url,
             gh_cli_available: gh_avail,
+            oauth_configured,
+            oauth_source,
+            oauth_client_id_hint,
         };
     }
     let (gh_avail, gh_user) = detect_gh_cli_user();
@@ -217,6 +235,9 @@ pub fn github_auth_status(app: tauri::AppHandle) -> GitHubAuthStatus {
             name,
             avatar_url,
             gh_cli_available: true,
+            oauth_configured,
+            oauth_source,
+            oauth_client_id_hint,
         };
     }
     GitHubAuthStatus {
@@ -226,11 +247,39 @@ pub fn github_auth_status(app: tauri::AppHandle) -> GitHubAuthStatus {
         name: String::new(),
         avatar_url: String::new(),
         gh_cli_available: gh_avail,
+        oauth_configured,
+        oauth_source,
+        oauth_client_id_hint,
     }
 }
 
 #[tauri::command(async)]
-pub fn github_connect_pat(app: tauri::AppHandle, token: String) -> Result<GitHubAuthStatus, TauError> {
+pub fn github_save_oauth_client_id(
+    app: tauri::AppHandle,
+    client_id: Option<String>,
+) -> Result<GitHubAuthStatus, TauError> {
+    let dir = auth_dir(&app);
+    let cleaned = client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match cleaned {
+        Some(cid) => {
+            let valid = github_oauth::validate_client_id(cid)?;
+            github_oauth::write_oauth_config(&dir, Some(&OAuthConfig { client_id: valid }))?;
+        }
+        None => {
+            github_oauth::write_oauth_config(&dir, None)?;
+        }
+    }
+    Ok(github_auth_status(app))
+}
+
+#[tauri::command(async)]
+pub fn github_connect_pat(
+    app: tauri::AppHandle,
+    token: String,
+) -> Result<GitHubAuthStatus, TauError> {
     let trimmed = token.trim();
     if trimmed.is_empty() {
         return Err(err(
@@ -239,101 +288,111 @@ pub fn github_connect_pat(app: tauri::AppHandle, token: String) -> Result<GitHub
         ));
     }
     let (login, name, avatar_url) = fetch_user(trimmed)?;
-    let stored = StoredAuth {
+    let stored = StoredGitHubAuth {
         token: trimmed.to_string(),
         method: "pat".into(),
         login,
         name,
         avatar_url,
     };
-    write_stored_auth(&app, &stored)?;
+    github_oauth::write_stored_auth(&auth_dir(&app), &stored)?;
     Ok(github_auth_status(app))
 }
 
 #[tauri::command(async)]
 pub fn github_disconnect(app: tauri::AppHandle) -> Result<GitHubAuthStatus, TauError> {
-    if let Ok(p) = auth_path(&app)
-        && p.exists()
-    {
-        fs::remove_file(p)?;
-    }
+    github_oauth::clear_stored_auth(&auth_dir(&app))?;
     Ok(github_auth_status(app))
 }
 
 #[tauri::command(async)]
-pub fn github_device_start(client_id: String) -> Result<DeviceFlowStart, TauError> {
-    let cid = client_id.trim();
-    if cid.is_empty() {
-        return Err(err(
+pub fn github_device_start(
+    app: tauri::AppHandle,
+    client_id: Option<String>,
+) -> Result<DeviceFlowStart, TauError> {
+    let resolved = resolve_oauth_client_id(&app, client_id.as_deref()).ok_or_else(|| {
+        err(
             ErrorCode::InvalidPathReference,
-            "Provide a GitHub OAuth App Client ID to start Device Flow sign-in.",
-        ));
-    }
+            "No GitHub OAuth App Client ID configured yet. Enter a GitHub OAuth Client ID (Device Flow enabled) to sign in.",
+        )
+    })?;
+    let cid = github_oauth::validate_client_id(&resolved.client_id)?;
     let v = post_json_bytes(
-        "https://github.com/login/device/code",
+        DEVICE_CODE_URL,
         "application/json",
         None,
-        json!({ "client_id": cid, "scope": "public_repo" }),
+        json!({ "client_id": cid, "scope": DEFAULT_SCOPE }),
     )?;
-
-    if let Some(msg) = v.get("error_description").and_then(Value::as_str) {
-        return Err(err(ErrorCode::Io, msg));
-    }
+    let start = github_oauth::parse_device_code_response(&v)?;
     Ok(DeviceFlowStart {
-        user_code: v["user_code"].as_str().unwrap_or_default().to_string(),
-        verification_uri: v["verification_uri"]
-            .as_str()
-            .unwrap_or("https://github.com/login/device")
-            .to_string(),
-        device_code: v["device_code"].as_str().unwrap_or_default().to_string(),
-        expires_in: v["expires_in"].as_u64().unwrap_or(900),
-        interval: v["interval"].as_u64().unwrap_or(5),
+        user_code: start.user_code,
+        verification_uri: start.verification_uri,
+        device_code: start.device_code,
+        expires_in: start.expires_in,
+        interval: start.interval,
+        client_id_used: cid,
     })
 }
 
 #[tauri::command(async)]
 pub fn github_device_poll(
     app: tauri::AppHandle,
-    client_id: String,
+    client_id: Option<String>,
     device_code: String,
-) -> Result<Option<GitHubAuthStatus>, TauError> {
+    current_interval: Option<u64>,
+) -> Result<DevicePollResponse, TauError> {
+    let resolved = resolve_oauth_client_id(&app, client_id.as_deref()).ok_or_else(|| {
+        err(
+            ErrorCode::InvalidPathReference,
+            "No GitHub OAuth App Client ID configured for polling.",
+        )
+    })?;
     let v = post_json_bytes(
-        "https://github.com/login/oauth/access_token",
+        ACCESS_TOKEN_URL,
         "application/json",
         None,
         json!({
-            "client_id": client_id.trim(),
+            "client_id": resolved.client_id,
             "device_code": device_code.trim(),
             "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
         }),
     )?;
 
-    if let Some(err_code) = v.get("error").and_then(Value::as_str) {
-        if err_code == "authorization_pending" || err_code == "slow_down" {
-            return Ok(None);
+    let interval_now = current_interval.unwrap_or(5);
+    match github_oauth::parse_device_poll_response(&v, interval_now) {
+        DevicePollOutcome::Pending { interval } => Ok(DevicePollResponse {
+            status: "pending".into(),
+            interval,
+            auth: None,
+        }),
+        DevicePollOutcome::SlowDown { interval } => Ok(DevicePollResponse {
+            status: "slow_down".into(),
+            interval,
+            auth: None,
+        }),
+        DevicePollOutcome::Error { code, message } => Err(err(
+            ErrorCode::Io,
+            format!("GitHub OAuth ({code}): {message}"),
+        )),
+        DevicePollOutcome::Authorized { access_token, .. } => {
+            let (login, name, avatar_url) = fetch_user(&access_token)?;
+            github_oauth::write_stored_auth(
+                &auth_dir(&app),
+                &StoredGitHubAuth {
+                    token: access_token,
+                    method: "device_oauth".into(),
+                    login,
+                    name,
+                    avatar_url,
+                },
+            )?;
+            Ok(DevicePollResponse {
+                status: "authorized".into(),
+                interval: interval_now,
+                auth: Some(github_auth_status(app)),
+            })
         }
-        let msg = v
-            .get("error_description")
-            .and_then(Value::as_str)
-            .unwrap_or(err_code);
-        return Err(err(ErrorCode::Io, msg));
     }
-    let token = v["access_token"].as_str().unwrap_or_default();
-    if token.is_empty() {
-        return Ok(None);
-    }
-    let (login, name, avatar_url) = fetch_user(token)?;
-    write_stored_auth(
-        &app,
-        &StoredAuth {
-            token: token.to_string(),
-            method: "device_oauth".into(),
-            login,
-            name,
-            avatar_url,
-        },
-    )?;
-    Ok(Some(github_auth_status(app)))
 }
 
 #[tauri::command(async)]
@@ -349,8 +408,11 @@ pub fn github_verify_submission_repo(
             "Enter a valid GitHub repository (owner/repo or URL).",
         )
     })?;
-    let token = read_stored_auth(&app).map(|a| a.token);
-    let repo_json = github_get_json(&format!("https://api.github.com/repos/{repo}"), token.as_deref())?;
+    let token = github_oauth::read_stored_auth(&auth_dir(&app)).map(|a| a.token);
+    let repo_json = github_get_json(
+        &format!("https://api.github.com/repos/{repo}"),
+        token.as_deref(),
+    )?;
     let is_private = repo_json
         .get("private")
         .and_then(Value::as_bool)
@@ -363,7 +425,10 @@ pub fn github_verify_submission_repo(
 
     let mut notes = Vec::new();
     if is_private {
-        notes.push("Repository is private — openFPGA Library automation can only fetch public repositories.".into());
+        notes.push(
+            "Repository is private — openFPGA Library automation can only fetch public repositories."
+                .into(),
+        );
     }
 
     let mut latest_release_tag = None;
@@ -372,7 +437,10 @@ pub fn github_verify_submission_repo(
         &format!("https://api.github.com/repos/{repo}/releases/latest"),
         token.as_deref(),
     ) {
-        latest_release_tag = rel.get("tag_name").and_then(Value::as_str).map(str::to_string);
+        latest_release_tag = rel
+            .get("tag_name")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let assets: Vec<String> = rel
             .get("assets")
             .and_then(Value::as_array)
@@ -383,7 +451,11 @@ pub fn github_verify_submission_repo(
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(f) = asset_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(f) = asset_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             matched_assets = assets.into_iter().filter(|n| n.contains(f)).collect();
             if matched_assets.is_empty() {
                 notes.push(format!("No release asset matched filter '{f}'."));
@@ -394,9 +466,16 @@ pub fn github_verify_submission_repo(
     }
 
     let mut content_path_found = None;
-    if let Some(cp) = content_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(cp) = content_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         let found = github_get_json(
-            &format!("https://api.github.com/repos/{repo}/contents/{}", cp.trim_start_matches('/')),
+            &format!(
+                "https://api.github.com/repos/{repo}/contents/{}",
+                cp.trim_start_matches('/')
+            ),
             token.as_deref(),
         )
         .is_ok();
@@ -405,7 +484,10 @@ pub fn github_verify_submission_repo(
             notes.push(format!("File path '{cp}' was not found in {repo}."));
         }
     } else if latest_release_tag.is_none() {
-        notes.push("No published GitHub Release found yet (specify Path if distributing directly from git).".into());
+        notes.push(
+            "No published GitHub Release found yet (specify Path if distributing directly from git)."
+                .into(),
+        );
     }
 
     Ok(RepoVerifyResult {
@@ -426,9 +508,7 @@ pub fn github_submit_openfpga_core(
 ) -> Result<SubmissionResult, TauError> {
     let (title, body) = openfpga_submit::format_new_core_issue(&draft)?;
 
-    if let Some(saved) = read_stored_auth(&app)
-        && !saved.token.is_empty()
-    {
+    if let Some(saved) = github_oauth::read_stored_auth(&auth_dir(&app)) {
         let v = post_json_bytes(
             &format!("https://api.github.com/repos/{LIBRARY_REPO}/issues"),
             "application/vnd.github+json",
@@ -452,9 +532,7 @@ pub fn github_submit_openfpga_core(
     }
 
     let (gh_avail, gh_user) = detect_gh_cli_user();
-    if gh_avail
-        && let Some((login, _, _)) = gh_user
-    {
+    if gh_avail && let Some((login, _, _)) = gh_user {
         let out = Command::new("gh")
             .args([
                 "issue",
@@ -488,7 +566,7 @@ pub fn github_submit_openfpga_core(
 
     Err(err(
         ErrorCode::InstallRefused,
-        "No GitHub account linked yet. Sign in with gh CLI, connect a Personal Access Token / Device Flow, or use the pre-filled browser button.",
+        "No GitHub account linked yet. Sign in with GitHub OAuth, gh CLI, a Personal Access Token, or use the pre-filled browser button.",
     ))
 }
 
@@ -504,7 +582,9 @@ pub fn open_external_url(url: String) -> Result<(), TauError> {
     #[cfg(target_os = "macos")]
     let status = Command::new("open").arg(trimmed).status();
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd").args(["/C", "start", "", trimmed]).status();
+    let status = Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .status();
     #[cfg(all(unix, not(target_os = "macos")))]
     let status = Command::new("xdg-open").arg(trimmed).status();
 

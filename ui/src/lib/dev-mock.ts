@@ -6,6 +6,8 @@ const MOCK_PREVIEW_PNG =
 let buildsDir: string | null = '/tmp/pocket-builds';
 let cardRoleState: 'real' | 'test' = 'test';
 let confirmReal = true;
+let mockOauthClientId = 'Ov23liAPDT_MOCK_CID';
+let mockPollCount = 0;
 let mockGhAuth = {
   connected: true,
   method: 'gh_cli',
@@ -13,6 +15,9 @@ let mockGhAuth = {
   name: 'Pocket Developer',
   avatar_url: '',
   gh_cli_available: true,
+  oauth_configured: true,
+  oauth_source: 'saved',
+  oauth_client_id_hint: 'Ov23…_CID',
 };
 
 export function installDevMock(): void {
@@ -237,24 +242,66 @@ export function installDevMock(): void {
         }
         case 'github_auth_status':
           return { ...mockGhAuth };
+        case 'github_save_oauth_client_id': {
+          const cid = typeof args.clientId === 'string' ? args.clientId.trim() : '';
+          mockOauthClientId = cid;
+          mockGhAuth = {
+            ...mockGhAuth,
+            oauth_configured: cid.length > 0,
+            oauth_source: cid.length > 0 ? 'saved' : 'none',
+            oauth_client_id_hint: cid.length > 8 ? `${cid.slice(0, 4)}…${cid.slice(-4)}` : cid,
+          };
+          return { ...mockGhAuth };
+        }
+        case 'github_device_start': {
+          const explicit = typeof args.clientId === 'string' ? args.clientId.trim() : '';
+          const used = explicit || mockOauthClientId;
+          if (!used) {
+            throw new Error('No GitHub OAuth App Client ID configured yet.');
+          }
+          mockPollCount = 0;
+          return {
+            user_code: 'APDT-7429',
+            verification_uri: 'https://github.com/login/device',
+            device_code: 'devcode_apdt_mock',
+            expires_in: 900,
+            interval: 1,
+            client_id_used: used,
+          };
+        }
+        case 'github_device_poll': {
+          mockPollCount += 1;
+          if (mockPollCount < 2) {
+            return { status: 'pending', interval: 1, auth: null };
+          }
+          mockGhAuth = {
+            ...mockGhAuth,
+            connected: true,
+            method: 'device_oauth',
+            login: 'oauth-dev',
+            name: 'OAuth Developer',
+            avatar_url: '',
+          };
+          return { status: 'authorized', interval: 1, auth: { ...mockGhAuth } };
+        }
         case 'github_connect_pat':
           mockGhAuth = {
+            ...mockGhAuth,
             connected: true,
             method: 'pat',
             login: 'pat-user',
             name: 'PAT User',
             avatar_url: '',
-            gh_cli_available: mockGhAuth.gh_cli_available,
           };
           return { ...mockGhAuth };
         case 'github_disconnect':
           mockGhAuth = {
+            ...mockGhAuth,
             connected: false,
             method: 'none',
             login: '',
             name: '',
             avatar_url: '',
-            gh_cli_available: mockGhAuth.gh_cli_available,
           };
           return { ...mockGhAuth };
         case 'github_verify_submission_repo':

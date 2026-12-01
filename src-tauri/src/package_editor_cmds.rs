@@ -25,13 +25,19 @@ pub fn pkg_editor_save_zip(
 }
 
 #[tauri::command(async)]
-pub fn pkg_editor_preview_icon(source_path: String, fit: Fit) -> Result<ImageConvertPreview, TauError> {
+pub fn pkg_editor_preview_icon(
+    source_path: String,
+    fit: Fit,
+) -> Result<ImageConvertPreview, TauError> {
     let bytes = std::fs::read(&source_path)?;
     image_convert::preview_conversion(&bytes, ImageSlot::Icon, fit)
 }
 
 #[tauri::command(async)]
-pub fn pkg_editor_preview_banner(source_path: String, fit: Fit) -> Result<ImageConvertPreview, TauError> {
+pub fn pkg_editor_preview_banner(
+    source_path: String,
+    fit: Fit,
+) -> Result<ImageConvertPreview, TauError> {
     let bytes = std::fs::read(&source_path)?;
     image_convert::preview_conversion(&bytes, ImageSlot::PlatformBanner, fit)
 }

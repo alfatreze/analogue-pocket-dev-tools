@@ -617,6 +617,8 @@ export type FormattedSubmission = {
   browser_url: string;
 };
 
+export type OAuthClientIdSource = 'explicit' | 'env' | 'saved' | 'builtin' | 'none';
+
 export type GitHubAuthStatus = {
   connected: boolean;
   method: 'gh_cli' | 'pat' | 'device_oauth' | 'none';
@@ -624,6 +626,9 @@ export type GitHubAuthStatus = {
   name: string;
   avatar_url: string;
   gh_cli_available: boolean;
+  oauth_configured: boolean;
+  oauth_source: OAuthClientIdSource;
+  oauth_client_id_hint: string;
 };
 
 export type DeviceFlowStart = {
@@ -632,6 +637,13 @@ export type DeviceFlowStart = {
   device_code: string;
   expires_in: number;
   interval: number;
+  client_id_used: string;
+};
+
+export type DevicePollResponse = {
+  status: 'pending' | 'slow_down' | 'authorized';
+  interval: number;
+  auth: GitHubAuthStatus | null;
 };
 
 export type RepoVerifyResult = {

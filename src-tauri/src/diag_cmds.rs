@@ -14,9 +14,7 @@ pub fn read_persisted_settings(
 }
 
 #[tauri::command(async)]
-pub fn read_check_summary(
-    path: String,
-) -> Result<Option<apdt_core::diag::CheckSummary>, TauError> {
+pub fn read_check_summary(path: String) -> Result<Option<apdt_core::diag::CheckSummary>, TauError> {
     match apdt_core::diag::read_check_summary(path) {
         Ok(summary) => Ok(Some(summary)),
         Err(error) if error.code() == ErrorCode::NotACheckSummary => Ok(None),
@@ -82,7 +80,10 @@ pub fn diag_zip(card: String, dest_dir: String) -> Result<String, TauError> {
 
 #[tauri::command(async)]
 pub fn read_core_icon(card: String, core_id: String) -> Result<Option<String>, TauError> {
-    let path = Path::new(&card).join("Cores").join(&core_id).join("icon.bin");
+    let path = Path::new(&card)
+        .join("Cores")
+        .join(&core_id)
+        .join("icon.bin");
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),

@@ -37,6 +37,8 @@ jobs:
       - name: Build Tauri bundles
         shell: bash
         working-directory: src-tauri
+        env:
+          APDT_GITHUB_OAUTH_CLIENT_ID: ${{ vars.APDT_GITHUB_OAUTH_CLIENT_ID }}
         run: |
           npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles "${{ matrix.bundles }}" --config '{"build":{"beforeBuildCommand":""}}'
       - uses: actions/upload-artifact@v4

@@ -19,11 +19,7 @@ pub fn card_role(card: String) -> String {
 }
 
 #[tauri::command(async)]
-pub fn set_card_role(
-    app: tauri::AppHandle,
-    card: String,
-    test: bool,
-) -> Result<String, TauError> {
+pub fn set_card_role(app: tauri::AppHandle, card: String, test: bool) -> Result<String, TauError> {
     {
         let _write = crate::begin_card_write(&app, &card)?;
         if test {

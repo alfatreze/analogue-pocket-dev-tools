@@ -112,6 +112,38 @@ const ok = (msg) => {
   assert.ok((await submitStatus.innerText()).includes('#4242'), 'Expected submitted issue #4242');
   ok('Submit directly to openFPGA Library reports created issue #4242');
 
+  // First-class GitHub OAuth Device Flow: Switch via OAuth -> code + countdown -> poll to @oauth-dev -> Disconnect
+  await ghCard.getByRole('button', { name: 'Switch via OAuth' }).click();
+  const deviceBox = ghCard.locator('.pe-device-box');
+  await deviceBox.waitFor({ state: 'visible' });
+  assert.equal(await deviceBox.locator('.pe-device-code').innerText(), 'APDT-7429');
+  assert.equal(await deviceBox.getByRole('button', { name: 'Copy Code' }).count(), 1);
+  assert.equal(await deviceBox.getByRole('button', { name: 'Open GitHub' }).count(), 1);
+  assert.match(await deviceBox.innerText(), /Expires in \d{2}:\d{2}/);
+  ok('Switch via OAuth displays verification code APDT-7429, Copy Code, Open GitHub, and countdown timer');
+
+  await p.waitForFunction(
+    () => (document.querySelector('.pe-gh-card')?.textContent ?? '').includes('@oauth-dev'),
+    { timeout: 10000 },
+  );
+  assert.match(await ghCard.innerText(), /GitHub OAuth Device Flow/);
+  await deviceBox.waitFor({ state: 'hidden' });
+  ok('OAuth Device Flow polls cleanly to @oauth-dev via GitHub OAuth Device Flow');
+
+  await ghCard.getByRole('button', { name: 'Disconnect' }).click();
+  await ghCard.getByRole('button', { name: 'Sign in with GitHub (OAuth)' }).waitFor({ state: 'visible' });
+  ok('Disconnect clears linked account and reveals Sign in with GitHub (OAuth) CTA');
+
+  // Sidebar MCP Server modal
+  await p.locator('#sidebar').getByRole('button', { name: 'MCP Server', exact: true }).click();
+  const mcpDialog = p.getByRole('dialog', { name: 'Built-in MCP Server (apdt mcp)' });
+  await mcpDialog.waitFor({ state: 'visible' });
+  const mcpJson = JSON.parse(await mcpDialog.locator('.mcp-code').innerText());
+  assert.deepEqual(mcpJson.mcpServers['analogue-pocket-dev-tools'], { command: 'apdt', args: ['mcp'] });
+  await mcpDialog.locator('footer').getByRole('button', { name: 'Close' }).click();
+  await mcpDialog.waitFor({ state: 'hidden' });
+  ok('Sidebar MCP Server button opens MCP config modal with apdt mcp JSON and closes cleanly');
+
   // Navigate to Image Converter and test both mode tabs
   const nav = p.getByRole('navigation', { name: 'Main' });
   await nav.getByRole('button', { name: 'Image Converter', exact: true }).click();

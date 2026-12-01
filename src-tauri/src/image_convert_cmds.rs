@@ -26,12 +26,7 @@ pub fn pocket_image_convert(
     slot: ImageSlot,
     fit: Fit,
 ) -> Result<ImageConvertPreview, TauError> {
-    image_convert::convert_to_pocket_bin(
-        Path::new(&source_path),
-        Path::new(&dest_path),
-        slot,
-        fit,
-    )
+    image_convert::convert_to_pocket_bin(Path::new(&source_path), Path::new(&dest_path), slot, fit)
 }
 
 #[derive(Serialize)]

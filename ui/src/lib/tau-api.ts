@@ -15,6 +15,7 @@ import type {
   CheckResult,
   CheckSummary,
   DeviceFlowStart,
+  DevicePollResponse,
   DiagView,
   DisabledCore,
   Fit,
@@ -194,12 +195,18 @@ export const openfpgaPrefilledUrl = (draft: SubmissionDraft) =>
   invoke<FormattedSubmission>('openfpga_prefilled_url', { draft });
 
 export const githubAuthStatus = () => invoke<GitHubAuthStatus>('github_auth_status');
+export const githubSaveOauthClientId = (clientId: string | null) =>
+  invoke<GitHubAuthStatus>('github_save_oauth_client_id', { clientId });
 export const githubConnectPat = (token: string) => invoke<GitHubAuthStatus>('github_connect_pat', { token });
 export const githubDisconnect = () => invoke<GitHubAuthStatus>('github_disconnect');
-export const githubDeviceStart = (clientId: string) =>
-  invoke<DeviceFlowStart>('github_device_start', { clientId });
-export const githubDevicePoll = (clientId: string, deviceCode: string) =>
-  invoke<GitHubAuthStatus | null>('github_device_poll', { clientId, deviceCode });
+export const githubDeviceStart = (clientId?: string | null) =>
+  invoke<DeviceFlowStart>('github_device_start', { clientId: clientId ?? null });
+export const githubDevicePoll = (deviceCode: string, currentInterval?: number, clientId?: string | null) =>
+  invoke<DevicePollResponse>('github_device_poll', {
+    clientId: clientId ?? null,
+    deviceCode,
+    currentInterval: currentInterval ?? null,
+  });
 export const githubVerifySubmissionRepo = (
   repository: string,
   assetFilter: string | null,

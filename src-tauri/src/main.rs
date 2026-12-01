@@ -205,6 +205,7 @@ fn main() {
             package_editor_cmds::pkg_editor_preview_banner,
             package_editor_cmds::openfpga_prefilled_url,
             github_cmds::github_auth_status,
+            github_cmds::github_save_oauth_client_id,
             github_cmds::github_connect_pat,
             github_cmds::github_disconnect,
             github_cmds::github_device_start,

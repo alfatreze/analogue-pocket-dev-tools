@@ -13,6 +13,7 @@
     githubDevicePoll,
     githubDeviceStart,
     githubDisconnect,
+    githubSaveOauthClientId,
     githubSubmitOpenfpgaCore,
     githubVerifySubmissionRepo,
     openExternalUrl,
@@ -71,11 +72,19 @@
     name: '',
     avatar_url: '',
     gh_cli_available: false,
+    oauth_configured: false,
+    oauth_source: 'none',
+    oauth_client_id_hint: '',
   };
   let patInput = '';
   let clientIdInput = '';
+  let showOauthSetup = false;
   let deviceFlow: DeviceFlowStart | null = null;
-  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | null = null;
+  let countdownTimer: ReturnType<typeof setInterval> | null = null;
+  let flowRemainingSecs = 0;
+  let currentIntervalSecs = 5;
+  let codeCopied = false;
   let authBusy = false;
   let authError = '';
 
@@ -102,8 +111,15 @@
     }
   });
 
+  function clearDeviceTimers() {
+    if (pollTimer) clearTimeout(pollTimer);
+    if (countdownTimer) clearInterval(countdownTimer);
+    pollTimer = null;
+    countdownTimer = null;
+  }
+
   onDestroy(() => {
-    if (pollTimer) clearInterval(pollTimer);
+    clearDeviceTimers();
   });
 
   async function pickSource(folder: boolean) {
@@ -270,37 +286,95 @@
     }
   }
 
-  async function startDeviceFlow() {
-    if (!clientIdInput.trim()) return;
+  function cancelDeviceFlow() {
+    clearDeviceTimers();
+    deviceFlow = null;
+    flowRemainingSecs = 0;
+  }
+
+  function scheduleNextPoll(waitSecs: number) {
+    if (!deviceFlow) return;
+    if (pollTimer) clearTimeout(pollTimer);
+    pollTimer = setTimeout(async () => {
+      if (!deviceFlow) return;
+      try {
+        const res = await githubDevicePoll(
+          deviceFlow.device_code,
+          currentIntervalSecs,
+          deviceFlow.client_id_used || clientIdInput.trim() || null,
+        );
+        if (res.status === 'authorized' && res.auth) {
+          ghAuth = res.auth;
+          cancelDeviceFlow();
+          return;
+        }
+        currentIntervalSecs = Math.max(1, res.interval || currentIntervalSecs);
+        scheduleNextPoll(currentIntervalSecs);
+      } catch (e) {
+        authError = errorMessage(e);
+        cancelDeviceFlow();
+      }
+    }, Math.max(500, waitSecs * 1000));
+  }
+
+  async function beginOauthFlow(explicitClientId?: string | null) {
+    if (!explicitClientId && !clientIdInput.trim() && !ghAuth.oauth_configured) {
+      showOauthSetup = true;
+      return;
+    }
     authBusy = true;
     authError = '';
     try {
-      deviceFlow = await githubDeviceStart(clientIdInput.trim());
-      await openExternalUrl(deviceFlow.verification_uri).catch(() => {});
-      if (pollTimer) clearInterval(pollTimer);
-      const waitMs = Math.max(3000, (deviceFlow.interval || 5) * 1000);
-      pollTimer = setInterval(async () => {
-        if (!deviceFlow) return;
-        try {
-          const next = await githubDevicePoll(clientIdInput.trim(), deviceFlow.device_code);
-          if (next) {
-            ghAuth = next;
-            deviceFlow = null;
-            if (pollTimer) clearInterval(pollTimer);
-            pollTimer = null;
-          }
-        } catch (e) {
-          authError = errorMessage(e);
-          deviceFlow = null;
-          if (pollTimer) clearInterval(pollTimer);
-          pollTimer = null;
+      const started = await githubDeviceStart(explicitClientId ?? (clientIdInput.trim() || null));
+      deviceFlow = started;
+      showOauthSetup = false;
+      currentIntervalSecs = Math.max(1, started.interval || 5);
+      flowRemainingSecs = started.expires_in || 900;
+      await openExternalUrl(started.verification_uri).catch(() => {});
+      clearDeviceTimers();
+      countdownTimer = setInterval(() => {
+        if (flowRemainingSecs > 0) {
+          flowRemainingSecs -= 1;
+        } else {
+          authError = 'Device code expired before GitHub authorization completed.';
+          cancelDeviceFlow();
         }
-      }, waitMs);
+      }, 1000);
+      scheduleNextPoll(currentIntervalSecs);
     } catch (e) {
       authError = errorMessage(e);
     } finally {
       authBusy = false;
     }
+  }
+
+  async function saveClientIdAndStart() {
+    if (!clientIdInput.trim()) return;
+    authBusy = true;
+    authError = '';
+    try {
+      ghAuth = await githubSaveOauthClientId(clientIdInput.trim());
+      await beginOauthFlow(clientIdInput.trim());
+    } catch (e) {
+      authError = errorMessage(e);
+    } finally {
+      authBusy = false;
+    }
+  }
+
+  async function copyUserCode() {
+    if (!deviceFlow) return;
+    await navigator.clipboard?.writeText(deviceFlow.user_code).catch(() => {});
+    codeCopied = true;
+    setTimeout(() => {
+      codeCopied = false;
+    }, 2000);
+  }
+
+  function formatCountdown(secs: number): string {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
   }
 
   async function verifyRepo() {
@@ -548,22 +622,83 @@
           <div class="pe-panel">
             <section class="pe-gh-card" aria-label="GitHub Account Link">
               <div class="pe-gh-head">
-                <div>
-                  <strong>Your GitHub Account</strong>
-                  {#if ghAuth.connected}
-                    <small>
-                      Linked as <strong>@{ghAuth.login}</strong> ({ghAuth.method === 'gh_cli' ? 'GitHub CLI' : ghAuth.method === 'pat' ? 'Personal Access Token' : 'OAuth Device Flow'})
-                    </small>
-                  {:else}
-                    <small>Connect your GitHub account to submit directly to `openfpga-library/analogue-pocket`.</small>
+                <div class="pe-gh-ident">
+                  {#if ghAuth.connected && ghAuth.avatar_url}
+                    <img class="pe-gh-avatar" src={ghAuth.avatar_url} alt="@{ghAuth.login}" />
+                  {/if}
+                  <div>
+                    <strong>Your GitHub Account</strong>
+                    {#if ghAuth.connected}
+                      <small>
+                        Linked as <strong>@{ghAuth.login}</strong> · {ghAuth.method === 'gh_cli' ? 'GitHub CLI' : ghAuth.method === 'pat' ? 'Personal Access Token' : 'GitHub OAuth Device Flow'}
+                      </small>
+                    {:else}
+                      <small>Sign in with your own GitHub account via OAuth Device Flow to submit directly to openFPGA Library.</small>
+                    {/if}
+                  </div>
+                </div>
+                <div class="pe-gh-head-acts">
+                  <Button
+                    variant={ghAuth.connected ? 'ghost' : 'primary'}
+                    size="sm"
+                    disabled={authBusy}
+                    on:click={() => beginOauthFlow(null)}
+                  >
+                    {ghAuth.connected ? 'Switch via OAuth' : 'Sign in with GitHub (OAuth)'}
+                  </Button>
+                  {#if ghAuth.connected && ghAuth.method !== 'gh_cli'}
+                    <Button variant="ghost" size="sm" disabled={authBusy} on:click={disconnectGh}>Disconnect</Button>
                   {/if}
                 </div>
-                {#if ghAuth.connected && ghAuth.method !== 'gh_cli'}
-                  <Button variant="ghost" size="xs" disabled={authBusy} on:click={disconnectGh}>Disconnect</Button>
-                {/if}
               </div>
 
-              {#if !ghAuth.connected || ghAuth.method === 'gh_cli'}
+              {#if ghAuth.oauth_configured && !deviceFlow}
+                <small class="pe-gh-hint">
+                  OAuth App ID ready: <code>{ghAuth.oauth_client_id_hint}</code> ({ghAuth.oauth_source})
+                </small>
+              {/if}
+
+              {#if showOauthSetup && !deviceFlow}
+                <div class="pe-oauth-setup">
+                  <p>
+                    One-time setup: create a public GitHub OAuth App with <strong>Enable Device Flow</strong> checked (no client secret needed), then save its Client ID here.
+                  </p>
+                  <div class="pe-gh-row">
+                    <input
+                      bind:value={clientIdInput}
+                      placeholder="GitHub OAuth App Client ID (e.g. Ov23li…)"
+                    />
+                    <Button variant="primary" size="sm" disabled={authBusy || !clientIdInput.trim()} on:click={saveClientIdAndStart}>
+                      Save &amp; Sign In
+                    </Button>
+                    <Button variant="ghost" size="sm" on:click={() => openExternalUrl('https://github.com/settings/applications/new')}>
+                      Register OAuth App…
+                    </Button>
+                  </div>
+                </div>
+              {/if}
+
+              {#if deviceFlow}
+                <div class="pe-device-box" role="status">
+                  <div class="pe-device-top">
+                    <span class="pe-device-label">Enter this verification code on GitHub</span>
+                    <small>Expires in {formatCountdown(flowRemainingSecs)}</small>
+                  </div>
+                  <div class="pe-device-code-row">
+                    <code class="pe-device-code">{deviceFlow.user_code}</code>
+                    <Button variant="ghost" size="sm" on:click={copyUserCode}>
+                      {codeCopied ? 'Copied' : 'Copy Code'}
+                    </Button>
+                    <Button variant="primary" size="sm" on:click={() => deviceFlow && openExternalUrl(deviceFlow.verification_uri)}>
+                      Open GitHub
+                    </Button>
+                    <Button variant="ghost" size="sm" on:click={cancelDeviceFlow}>Cancel</Button>
+                  </div>
+                </div>
+              {/if}
+
+              <details class="pe-gh-adv">
+                <summary>Advanced: Personal Access Token or Custom OAuth Client ID</summary>
                 <div class="pe-gh-methods">
                   <div class="pe-gh-row">
                     <input
@@ -578,20 +713,15 @@
                   <div class="pe-gh-row">
                     <input
                       bind:value={clientIdInput}
-                      placeholder="GitHub OAuth App Client ID (optional Device Flow)"
+                      placeholder="Override GitHub OAuth App Client ID…"
                     />
-                    <Button variant="ghost" size="sm" disabled={authBusy || !clientIdInput.trim()} on:click={startDeviceFlow}>
-                      Start Device Sign-In
+                    <Button variant="ghost" size="sm" disabled={authBusy || !clientIdInput.trim()} on:click={saveClientIdAndStart}>
+                      Save Client ID &amp; Sign In
                     </Button>
                   </div>
                 </div>
-              {/if}
+              </details>
 
-              {#if deviceFlow}
-                <p class="pe-ok" role="status">
-                  Enter code <code>{deviceFlow.user_code}</code> at <a href={deviceFlow.verification_uri} target="_blank" rel="noreferrer">{deviceFlow.verification_uri}</a> (polling…)
-                </p>
-              {/if}
               {#if authError}<p class="pe-err" role="alert">{authError}</p>{/if}
             </section>
 
@@ -792,10 +922,19 @@
   .pe-banner-box img{max-width:100%;height:auto;image-rendering:pixelated}
   .pe-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
   .pe-gh-card{border:1px solid var(--border-strong);border-radius:10px;padding:12px;display:grid;gap:10px;background:var(--bg-subtle)}
-  .pe-gh-head{display:flex;justify-content:space-between;align-items:center;gap:10px}
+  .pe-gh-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}
+  .pe-gh-ident{display:flex;align-items:center;gap:10px}
+  .pe-gh-avatar{width:32px;height:32px;border-radius:50%;border:1px solid var(--border)}
+  .pe-gh-head-acts{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .pe-gh-head strong{display:block;font-size:13.5px}
-  .pe-gh-head small{font-size:12px;color:var(--text-muted)}
-  .pe-gh-methods{display:grid;gap:8px}
+  .pe-gh-head small,.pe-gh-hint{font-size:12px;color:var(--text-muted)}
+  .pe-oauth-setup,.pe-device-box{border:1px solid var(--border);border-radius:9px;padding:10px 12px;background:var(--bg-surface);display:grid;gap:8px}
+  .pe-oauth-setup p{margin:0;font-size:12.5px;color:var(--text-secondary)}
+  .pe-device-top{display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--text-muted)}
+  .pe-device-code-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .pe-device-code{font-size:18px;font-weight:700;letter-spacing:.12em;padding:6px 12px;border-radius:8px;background:var(--bg-input);border:1px solid var(--border-strong)}
+  .pe-gh-adv summary{cursor:pointer;font-size:12px;color:var(--text-muted)}
+  .pe-gh-methods{display:grid;gap:8px;padding-top:8px}
   .pe-gh-row{display:flex;gap:8px;align-items:center}
   .pe-gh-row input{flex:1}
   .pe-sub-actions{display:flex;gap:8px;flex-wrap:wrap}
