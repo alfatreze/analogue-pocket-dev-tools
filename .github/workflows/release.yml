@@ -45,6 +45,14 @@ jobs:
           APDT_GITHUB_OAUTH_CLIENT_ID: ${{ vars.APDT_GITHUB_OAUTH_CLIENT_ID }}
         run: |
           npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }} --bundles "${{ matrix.bundles }}" --config '{"build":{"beforeBuildCommand":""}}'
+      - name: Verify macOS app signature and DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="src-tauri/target/${{ matrix.target }}/release/bundle"
+          codesign --verify --deep --strict --verbose=2 "$bundle/macos/Analogue Pocket Dev Tools.app"
+          hdiutil verify "$bundle"/dmg/*.dmg
       - name: Package CLI and stage release assets (Unix)
         if: runner.os != 'Windows'
         shell: bash

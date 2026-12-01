@@ -10,6 +10,17 @@ Pre-built installers and standalone CLI binaries are available on [GitHub Releas
 - **CLI & MCP (`apdt`):** `apdt-macos-arm64.tar.gz`, `apdt-macos-x64.tar.gz`, `apdt-windows-x64.zip`, `apdt-linux-x64.tar.gz` — extract `apdt` (or `apdt.exe`) onto your `PATH`
 - **Build from source:** `cargo build --release --package apdt-cli` (outputs `target/release/apdt`)
 
+### macOS First Launch
+
+The macOS build uses an ad-hoc signature and has no Apple notarization (the Windows and Linux installers are unsigned):
+
+- After dragging **Analogue Pocket Dev Tools.app** to **Applications** and opening it once, go to **System Settings → Privacy & Security** and click **Open Anyway**.
+- If macOS reports that the app *"is damaged and can't be opened"*, clear the download quarantine flag once and open normally:
+
+```bash
+xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
+```
+
 ## What's Included
 
 - **Package Editor:** Open any core `.zip`, unpacked folder, or SD card core. Edit metadata, hardware capabilities (`Dock`, `Analog Out`, `Link Port`, `Sleep`, cartridge adapter), artwork, ecosystem metadata (`updaters.json`, `instance-packager.json`), raw `.rbf` -> `.rbf_r` replacement bitstreams, and config JSON files alongside a live **openFPGA Library** card preview, then save `.zip`, export to Builds, or submit to `openfpga-library/analogue-pocket` from the **Export** tab.
