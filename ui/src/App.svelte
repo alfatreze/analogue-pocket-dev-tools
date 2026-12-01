@@ -213,10 +213,10 @@
           <span class="nav-ic"><Icon name={item.icon} size={16} /></span>
           <span>{item.label}</span>
           {#if item.id === 'package-editor' && $packageEditorDirty}
-            <span class="nav-dirty-dot" title="Unsaved package edits" aria-label="Unsaved edits"></span>
+            <span class="nav-dirty-dot" title="Unsaved package edits" aria-hidden="true"></span>
           {/if}
           {#if item.id === 'mcp' && mcpRunning}
-            <span class="nav-live-dot" title="Exposed MCP HTTP server running" aria-label="Running"></span>
+            <span class="nav-live-dot" title="Exposed MCP HTTP server running" aria-hidden="true"></span>
           {/if}
         </button>
       {/each}
