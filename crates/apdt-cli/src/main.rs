@@ -5,6 +5,7 @@ use apdt_core::{
     icon::Fit,
     image_convert,
     mcp::{self, McpCallbacks},
+    mcp_http::{self, McpHttpConfig, McpHttpServer},
     openfpga_submit, package_editor, screenshots, taud,
 };
 use serde::Serialize;
@@ -56,6 +57,8 @@ fn positionals(args: &[String]) -> Vec<&str> {
                 | "--rbf"
                 | "--icon"
                 | "--banner"
+                | "--port"
+                | "--host"
         ) {
             skip_next = true;
             continue;
@@ -626,10 +629,37 @@ fn run_auth(args: &[String], json: bool) -> Result<(), String> {
     }
 }
 
-fn run_mcp() -> Result<(), String> {
+fn run_mcp(args: &[String]) -> Result<(), String> {
     let callbacks = McpCallbacks {
         submit_openfpga_core: Some(Box::new(submit_openfpga_core_from_host)),
+        skill_root: None,
     };
+    if flag(args, "--http") {
+        let host = if flag(args, "--lan") {
+            "0.0.0.0".to_string()
+        } else {
+            value(args, "--host").unwrap_or("127.0.0.1").to_string()
+        };
+        let port = match value(args, "--port") {
+            Some(raw) => raw
+                .parse::<u16>()
+                .map_err(|_| format!("invalid --port '{raw}'"))?,
+            None => mcp_http::DEFAULT_PORT,
+        };
+        let server = McpHttpServer::start(
+            McpHttpConfig { host, port },
+            Some(std::sync::Arc::new(callbacks)),
+        )
+        .map_err(|e| e.to_string())?;
+        let snap = server.snapshot();
+        eprintln!(
+            "apdt MCP HTTP server listening on {} (health: http://{}:{}/health)",
+            snap.url, snap.host, snap.port
+        );
+        loop {
+            thread::sleep(Duration::from_secs(3600));
+        }
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     mcp::serve_stdio(stdin.lock(), stdout.lock(), Some(&callbacks)).map_err(|e| e.to_string())
@@ -696,7 +726,7 @@ fn help() {
         "apdt — Analogue Pocket Dev Tools CLI & MCP Server\n\
          \n\
          Commands:\n\
-           mcp                                   Start Model Context Protocol stdio server\n\
+           mcp [--http] [--port N] [--lan]       Start Model Context Protocol server (stdio or HTTP)\n\
            auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]\n\
            scaffold <dest-dir|zip> --author A --shortname S --platform P [--rbf file] [--json]\n\
            reverse-rbf <src.rbf> <dest.rbf_r> [--json]\n\
@@ -723,7 +753,7 @@ fn dispatch() -> Result<(), String> {
     let rest = &raw[1..];
     let json = flag(rest, "--json");
     match cmd {
-        "mcp" => run_mcp(),
+        "mcp" => run_mcp(rest),
         "auth" => run_auth(rest, json),
         "scaffold" => run_scaffold(rest, json),
         "reverse-rbf" => run_reverse_rbf(rest, json),

@@ -1,69 +1,69 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { open as pick } from '@tauri-apps/plugin-dialog';
-  import { Button, Icon, Modal } from '@ui';
+  import { BrandMark, Button, Icon } from '@ui';
   import PackageEditorView from './lib/PackageEditorView.svelte';
   import ImageConverterView from './lib/ImageConverterView.svelte';
-  import BuilderView from './lib/BuilderView.svelte';
   import BuildsView from './lib/BuildsView.svelte';
   import CheckView from './lib/CheckView.svelte';
-  import ResultsView from './lib/ResultsView.svelte';
   import DiagnosticsView from './lib/DiagnosticsView.svelte';
+  import McpServerView from './lib/McpServerView.svelte';
   import AppToasts from './lib/AppToasts.svelte';
+  import { packageEditorDirty } from './lib/packageEditorStore';
+  import { errorMessage } from './lib/backend';
   import { refreshCores } from './lib/coresStore';
   import { refreshDisabled } from './lib/coreStateStore';
-  import { cardLabel, refreshRole, roleOf, syncConfirmRealCard } from './lib/devStore';
-  import { getPrefs, mountedCards, rememberRecentCard } from './lib/tau-api';
+  import {
+    cardLabel,
+    confirmRealCard,
+    markTestCard,
+    refreshRole,
+    roleOf,
+    setConfirmRealCard,
+    syncConfirmRealCard,
+  } from './lib/devStore';
+  import {
+    getPrefs,
+    mcpServerStatus,
+    mountedCards,
+    rememberRecentCard,
+    setRunInBackground,
+  } from './lib/tau-api';
   import { setThemePreference, themePreference, type ThemePreference } from './lib/themeStore';
   import type { MountedCard } from './lib/types';
 
-  type Page = 'package-editor' | 'converter' | 'builder' | 'builds' | 'check' | 'results' | 'diagnostics';
+  type Page = 'package-editor' | 'converter' | 'builds' | 'check' | 'diagnostics' | 'mcp';
   let page: Page = 'package-editor';
   let card = '';
   let mounted: MountedCard[] = [];
   let recent: string[] = [];
   let navOpen = false;
   let showSwitcher = false;
-  let showMcpModal = false;
-  let mcpCopied = false;
-
-  const MCP_CONFIG_SNIPPET = JSON.stringify(
-    {
-      mcpServers: {
-        'analogue-pocket-dev-tools': {
-          command: 'apdt',
-          args: ['mcp'],
-        },
-      },
-    },
-    null,
-    2,
-  );
-
-  async function copyMcpSnippet() {
-    await navigator.clipboard?.writeText(MCP_CONFIG_SNIPPET).catch(() => {});
-    mcpCopied = true;
-    setTimeout(() => {
-      mcpCopied = false;
-    }, 2000);
-  }
+  let mcpRunning = false;
+  let runInBackground = true;
+  let roleError = '';
 
   const NAV: { id: Page; label: string; icon: string }[] = [
     { id: 'package-editor', label: 'Package Editor', icon: 'sliders-horizontal' },
     { id: 'converter', label: 'Image Converter', icon: 'image' },
-    { id: 'builder', label: 'Builder', icon: 'package' },
     { id: 'builds', label: 'Builds', icon: 'file-zip' },
     { id: 'check', label: 'Check', icon: 'magnifying-glass' },
-    { id: 'results', label: 'Results', icon: 'list-bullets' },
     { id: 'diagnostics', label: 'Diagnostics', icon: 'warning' },
+    { id: 'mcp', label: 'MCP & Skill', icon: 'cpu' },
   ];
 
   onMount(async () => {
     await syncConfirmRealCard();
     try {
-      const [m, p] = await Promise.all([mountedCards(), getPrefs()]);
+      const [m, p, mcp] = await Promise.all([
+        mountedCards(),
+        getPrefs(),
+        mcpServerStatus().catch(() => null),
+      ]);
       mounted = m;
       recent = p.recent_cards ?? [];
+      runInBackground = p.run_in_background ?? true;
+      mcpRunning = Boolean(mcp?.running);
       if (mounted.length > 0) {
         await openCard(mounted[0].path);
       } else if (recent.length > 0) {
@@ -91,6 +91,24 @@
     if (typeof r === 'string') await openCard(r);
   }
 
+  async function switchRole(test: boolean) {
+    if (!card) return;
+    roleError = '';
+    try {
+      await markTestCard(card, test);
+    } catch (e) {
+      roleError = errorMessage(e);
+    }
+  }
+
+  async function toggleBackground(enabled: boolean) {
+    try {
+      runInBackground = await setRunInBackground(enabled);
+    } catch {
+      /* ignore */
+    }
+  }
+
   const THEMES: ThemePreference[] = ['system', 'light', 'dark'];
   function nextTheme() {
     const idx = THEMES.indexOf($themePreference);
@@ -98,7 +116,16 @@
   }
 
   $: knownCards = Array.from(new Set([...mounted.map((m) => m.path), ...recent]));
+
+  function onWindowBeforeUnload(e: BeforeUnloadEvent) {
+    if ($packageEditorDirty) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  }
 </script>
+
+<svelte:window on:beforeunload={onWindowBeforeUnload} />
 
 <main>
   <button
@@ -116,7 +143,7 @@
 
   <aside id="sidebar" class:open={navOpen} aria-label="Primary navigation">
     <div class="brand">
-      <span class="mark">AP</span>
+      <BrandMark size={34} />
       <span>Pocket Dev Tools<small>Analogue Pocket SDK kit</small></span>
     </div>
 
@@ -147,6 +174,29 @@
             {/each}
           {/if}
           <button class="switcher-manage" on:click={pickCardFolder}>Choose SD card folder…</button>
+
+          {#if card}
+            <div class="switcher-role">
+              <p class="switcher-label">Card Safety &amp; Role</p>
+              <div class="role-pills">
+                <Button variant={$roleOf.role === 'real' ? 'primary' : 'ghost'} size="xs" on:click={() => switchRole(false)}>
+                  Real Card
+                </Button>
+                <Button variant={$roleOf.role === 'test' ? 'primary' : 'ghost'} size="xs" on:click={() => switchRole(true)}>
+                  Test Card
+                </Button>
+              </div>
+              <label class="role-chk">
+                <input
+                  type="checkbox"
+                  checked={$confirmRealCard}
+                  on:change={(e) => setConfirmRealCard((e.currentTarget as HTMLInputElement).checked)}
+                />
+                <span>Confirm name before Real-card writes</span>
+              </label>
+              {#if roleError}<p class="role-err" role="alert">{roleError}</p>{/if}
+            </div>
+          {/if}
         </div>
       {/if}
     </div>
@@ -162,15 +212,21 @@
         >
           <span class="nav-ic"><Icon name={item.icon} size={16} /></span>
           <span>{item.label}</span>
+          {#if item.id === 'package-editor' && $packageEditorDirty}
+            <span class="nav-dirty-dot" title="Unsaved package edits" aria-label="Unsaved edits"></span>
+          {/if}
+          {#if item.id === 'mcp' && mcpRunning}
+            <span class="nav-live-dot" title="Exposed MCP HTTP server running" aria-label="Running"></span>
+          {/if}
         </button>
       {/each}
     </nav>
 
     <div class="sb-foot">
-      <Button variant="ghost" on:click={() => (showMcpModal = true)}>
-        MCP Server
+      <Button variant="ghost" size="sm" on:click={() => toggleBackground(!runInBackground)}>
+        Background: {runInBackground ? 'On' : 'Off'}
       </Button>
-      <Button variant="ghost" on:click={nextTheme}>
+      <Button variant="ghost" size="sm" on:click={nextTheme}>
         Theme: {$themePreference}
       </Button>
     </div>
@@ -178,58 +234,35 @@
 
   <div class="content">
     {#if page === 'package-editor'}
-      <PackageEditorView {card} />
+      <PackageEditorView {card} openBuilds={() => (page = 'builds')} />
     {:else if page === 'converter'}
       <ImageConverterView />
-    {:else if page === 'builder'}
-      <BuilderView {card} />
     {:else if page === 'builds'}
       <BuildsView {card} />
     {:else if page === 'check'}
       <CheckView {card} />
-    {:else if page === 'results'}
-      <ResultsView {card} />
     {:else if page === 'diagnostics'}
       <DiagnosticsView {card} />
+    {:else if page === 'mcp'}
+      <McpServerView
+        {runInBackground}
+        onToggleBackground={toggleBackground}
+        onStatusChange={(running) => (mcpRunning = running)}
+      />
     {/if}
   </div>
 </main>
 
 <AppToasts />
 
-{#if showMcpModal}
-  <Modal title="Built-in MCP Server (apdt mcp)" size="md" onClose={() => (showMcpModal = false)}>
-    <div class="mcp-modal-body">
-      <p>
-        Use the built-in stdio <strong>Model Context Protocol</strong> server to scaffold cores, reverse Quartus <code>.rbf</code> bitstreams, edit packages, convert <code>.bin</code> artwork, run pre-flight lint, inspect SD cards, and submit to openFPGA Library without custom Python scripts.
-      </p>
-      <pre class="mcp-code">{MCP_CONFIG_SNIPPET}</pre>
-      <div class="mcp-tools">
-        <strong>18 Tools · 3 Spec Resources · 2 Workflow Prompts</strong>
-        <ul>
-          <li><code>pocket_package_scaffold</code> / <code>pocket_package_open</code> / <code>pocket_package_edit_save</code></li>
-          <li><code>pocket_reverse_bitstream</code> / <code>pocket_plan_build</code> / <code>pocket_build_core</code> / <code>pocket_lint_package</code></li>
-          <li><code>pocket_convert_image</code> / <code>pocket_decode_bin</code> / <code>pocket_check_card</code> / <code>pocket_card_install_plan</code></li>
-          <li><code>pocket_openfpga_validate_submission</code> / <code>pocket_openfpga_submit</code> (uses your linked OAuth account)</li>
-        </ul>
-      </div>
-    </div>
-    <svelte:fragment slot="footer">
-      <Button variant="primary" size="sm" on:click={copyMcpSnippet}>
-        {mcpCopied ? 'Copied JSON' : 'Copy Client Config'}
-      </Button>
-      <Button variant="ghost" size="sm" on:click={() => (showMcpModal = false)}>Close</Button>
-    </svelte:fragment>
-  </Modal>
-{/if}
-
 <style>
   nav button{display:flex;align-items:center;gap:8px}
   .nav-ic{display:inline-flex;align-items:center;opacity:.85}
-  .sb-foot{margin-top:auto;padding-top:12px;border-top:1px solid var(--border);display:grid;gap:6px}
-  .mcp-modal-body{display:grid;gap:12px;font-size:13px;line-height:1.5}
-  .mcp-modal-body p{margin:0;color:var(--text-secondary)}
-  .mcp-code{margin:0;padding:12px;border-radius:9px;background:var(--bg-input);border:1px solid var(--border);font-size:12px;overflow:auto}
-  .mcp-tools{display:grid;gap:6px}
-  .mcp-tools ul{margin:0;padding-left:18px;display:grid;gap:4px;font-size:12px;color:var(--text-muted)}
+  .nav-live-dot{width:7px;height:7px;border-radius:999px;background:var(--accent-solid);margin-left:auto}
+  .nav-dirty-dot{width:7px;height:7px;border-radius:999px;background:var(--warn-text);margin-left:auto}
+  .sb-foot{margin-top:auto;padding-top:14px;border-top:1px solid var(--border-subtle);display:grid;gap:6px}
+  .switcher-role{margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);display:grid;gap:7px}
+  .role-pills{display:flex;gap:6px}
+  .role-chk{display:flex;gap:6px;align-items:flex-start;font-size:11.5px;color:var(--text-secondary);line-height:1.35;cursor:pointer}
+  .role-err{margin:0;font-size:11.5px;color:var(--danger-text)}
 </style>

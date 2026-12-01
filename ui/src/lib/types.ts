@@ -542,6 +542,11 @@ export type Prefs = {
   last_install: Record<string, string>;
   confirm_real_card: boolean;
   recent_cards: string[];
+  mcp_auto_start?: boolean;
+  mcp_expose_lan?: boolean;
+  mcp_port?: number;
+  skill_auto_update?: boolean;
+  run_in_background?: boolean;
 };
 
 export type FrameworkMeta = {
@@ -565,6 +570,31 @@ export type DataSlotSummary = {
   filename: string;
   extensions: string[];
   required: boolean;
+};
+
+export type PreviousCoreRef = {
+  author: string;
+  shortname: string;
+  platform_id: string;
+};
+
+export type UpdatersMeta = {
+  license_filename: string;
+  previous: PreviousCoreRef[];
+  plugins: string[];
+  declare_ai: string[];
+};
+
+export type EcosystemSignals = {
+  has_updaters_json: boolean;
+  has_instance_packager: boolean;
+  has_data_slot_md5: boolean;
+  has_alternate_filenames: boolean;
+  has_jotego_analogizer: boolean;
+  has_standard_analogizer: boolean;
+  has_display_modes: boolean;
+  has_alternatives_folder: boolean;
+  has_tau_compat: boolean;
 };
 
 export type PackageDocument = {
@@ -591,8 +621,14 @@ export type PackageDocument = {
   video_json: string | null;
   audio_json: string | null;
   input_json: string | null;
+  variants_json: string | null;
+  updaters: UpdatersMeta;
+  instance_packager_json: string | null;
+  ecosystem: EcosystemSignals;
   assets_summary: DataSlotSummary[];
   files: [string, number][];
+  new_rbf_path: string | null;
+  extra_files: ExtraFile[];
 };
 
 export type PackageSaveResult = {
@@ -601,6 +637,158 @@ export type PackageSaveResult = {
   bytes: number;
   sha256: string;
   lint: LintReport;
+  raw_bitstream_sha256?: string | null;
+  converted_bitstream_sha256?: string | null;
+};
+
+export type McpRequestLog = {
+  timestamp: number;
+  method: string;
+  tool_name: string | null;
+  ok: boolean;
+  detail: string;
+};
+
+export type McpToolInfo = { name: string; description: string };
+export type McpResourceInfo = { uri: string; name: string; description: string };
+export type McpPromptInfo = { name: string; description: string };
+
+export type McpServerStatus = {
+  running: boolean;
+  host: string;
+  port: number;
+  url: string;
+  expose_lan: boolean;
+  auto_start: boolean;
+  started_at: number;
+  request_count: number;
+  discovery_file: string;
+  last_error: string | null;
+  recent_requests: McpRequestLog[];
+  tools: McpToolInfo[];
+  resources: McpResourceInfo[];
+  prompts: McpPromptInfo[];
+};
+
+export type McpClientEntry = {
+  id: string;
+  name: string;
+  config_path: string;
+  exists: boolean;
+  parent_exists: boolean;
+  status: 'connected_http' | 'connected_stdio' | 'not_configured';
+  configured_url: string | null;
+};
+
+export type SkillSyncMeta = {
+  repo: string;
+  branch: string;
+  commit_sha: string;
+  commit_date: string;
+  commit_message: string;
+  synced_at: number;
+  source: string;
+};
+
+export type KbEntrySummary = {
+  id: string;
+  path: string;
+  title: string;
+  status: string;
+  confidence: string;
+  first_seen: string;
+  last_verified: string;
+  tags: string[];
+  applies_to: string;
+};
+
+export type SkillDocSummary = {
+  path: string;
+  title: string;
+  kind: 'skill' | 'reference' | 'kb';
+  kb: KbEntrySummary | null;
+};
+
+export type SkillSearchHit = {
+  path: string;
+  title: string;
+  kind: string;
+  id: string | null;
+  status: string | null;
+  confidence: string | null;
+  tags: string[];
+  score: number;
+  excerpt: string;
+};
+
+export type SkillOverviewData = {
+  root: string;
+  sync: SkillSyncMeta;
+  total_docs: number;
+  kb_count: number;
+  docs: SkillDocSummary[];
+  status_counts: Record<string, number>;
+};
+
+export type SkillSyncTarget = {
+  id: string;
+  name: string;
+  path: string;
+  installed: boolean;
+  parent_exists: boolean;
+};
+
+export type LearningKind = 'new_entry' | 'evidence_update';
+
+export type LearningDraft = {
+  id: string;
+  kind: LearningKind;
+  target_kb_id: string | null;
+  title: string;
+  status: string;
+  confidence: string;
+  tags: string[];
+  applies_to: string;
+  claim: string;
+  evidence: string;
+  how_to_validate: string;
+  sources: string[];
+  created_at: number;
+  created_by: string;
+  pr_url: string | null;
+  pr_number: number | null;
+  assigned_kb_id: string | null;
+};
+
+export type SkillOverviewDto = {
+  overview: SkillOverviewData;
+  auto_update: boolean;
+  skill_url: string;
+  learnings: LearningDraft[];
+  installed_targets: SkillSyncTarget[];
+};
+
+export type SkillDocContent = { path: string; content: string };
+
+export type SkillUpdateResult = {
+  updated: boolean;
+  commit_sha: string;
+  commit_message: string;
+  overview: SkillOverviewDto;
+};
+
+export type LearningPreview = {
+  filename: string;
+  markdown: string;
+  duplicates: SkillSearchHit[];
+};
+
+export type SkillPrResult = {
+  pr_number: number;
+  html_url: string;
+  branch: string;
+  kb_id: string;
+  learning: LearningDraft;
 };
 
 export type SubmissionDraft = {

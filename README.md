@@ -1,33 +1,36 @@
 # Analogue Pocket Dev Tools
 
-Cross-platform desktop app (Tauri 2 + Svelte + Rust), CLI (`apdt`), and **Model Context Protocol (MCP) server** (`apdt mcp`) for **Analogue Pocket** openFPGA core authoring, package editing, openFPGA Library publishing, monochrome `.bin` conversion, and Tau Alpha diagnostics.
+Cross-platform desktop app, `apdt` CLI, and built-in MCP server for authoring, testing, debugging, and publishing **Analogue Pocket** openFPGA cores.
 
-Extracted from [Tau Omega](https://github.com/alfatreze/Tau-Omega) so consumer multi-system library management and Analogue Pocket developer/diagnostic workflows stay focused and independent.
+## Download & Install
 
-## Features
+Pre-built installers and standalone CLI binaries are available on [GitHub Releases](https://github.com/alfatreze/analogue-pocket-dev-tools/releases):
 
-- **Package Studio & Editor:** Open any core `.zip`, unpacked folder, or installed core on an SD card; manually edit every metadata field, framework flag (`Dock`, `Analog Out`, `Link Port`, `Sleep`, `Cartridge Adapter`), platform descriptor, `info.txt`, artwork, and config JSON (`data.json`, `interact.json`, `video.json`, `audio.json`, `input.json`) alongside a live **openFPGA Library Card Preview**, then export a linted `.zip`.
-- **First-Class GitHub OAuth (Device Flow) & openFPGA Library Submission:** Sign in directly with your own GitHub account via **OAuth Device Flow** (RFC 8628 — zero client secret required, shared between Desktop & `apdt` CLI/MCP in `0600` storage), **GitHub CLI (`gh`) session detection**, or a Personal Access Token; pre-verify your public repo, latest release assets, or repo file path; and submit a formatted `[New Core]` issue directly to `openfpga-library/analogue-pocket`.
-- **Built-in MCP Server (`apdt mcp`):** Connect Claude Code, Antigravity, Cursor, or any MCP client over stdio to scaffold cores, bit-reverse `.rbf` -> `.rbf_r` bitstreams, edit packages, run official pre-flight lint checks, convert `.bin` artwork, inspect SD cards, decode `TAUD1`/TPG reports, and validate/submit cores without writing custom Python scripts.
-- **Pocket Monochrome `.bin` Image Converter:** Convert PNG or JPEG images (`contain`, `cover`, or `stretch`) to Analogue Pocket monochrome 16bpp `.bin` bitmaps (`Cores/<id>/icon.bin` at `36x36` / `2,592 B` and `Platforms/_images/<platform>.bin` at `521x165` / `171,930 B`), batch-convert files, and inspect/export `.bin` files back to PNG.
-- **Core Builder:** Convert raw `.rbf` Quartus bitstreams into byte-reversed `.rbf_r` cores from an installed or zip template, update `core.json` / icons / extra assets, lint against Pocket limits, and emit installable zips.
-- **Builds, Check, Results & Diagnostics:** Track build series, inspect card installations and "not in menu" symptoms, decode `TAUD1` QR / `TPG` screenshots and `interact_persist.json`, collect offline diagnostic zips, and toggle `.omega-role` Real vs Test cards.
+- **Desktop App:** `.dmg` (macOS Apple Silicon & Intel), `.msi` / `-setup.exe` (Windows x64), `.AppImage` / `.deb` (Linux x64)
+- **CLI & MCP (`apdt`):** `apdt-macos-arm64.tar.gz`, `apdt-macos-x64.tar.gz`, `apdt-windows-x64.zip`, `apdt-linux-x64.tar.gz` — extract `apdt` (or `apdt.exe`) onto your `PATH`
+- **Build from source:** `cargo build --release --package apdt-cli` (outputs `target/release/apdt`)
 
-## GitHub OAuth Device Flow Setup
+## What's Included
 
-`Analogue Pocket Dev Tools` uses GitHub OAuth Device Flow (RFC 8628), which works cleanly in desktop/CLI apps without embedding any OAuth client secret:
+- **Package Editor:** Open any core `.zip`, unpacked folder, or SD card core. Edit metadata, hardware capabilities (`Dock`, `Analog Out`, `Link Port`, `Sleep`, cartridge adapter), artwork, ecosystem metadata (`updaters.json`, `instance-packager.json`), raw `.rbf` -> `.rbf_r` replacement bitstreams, and config JSON files alongside a live **openFPGA Library** card preview, then save `.zip`, export to Builds, or submit to `openfpga-library/analogue-pocket` from the **Export** tab.
+- **Image Converter:** Convert PNG or JPEG artwork (`contain`, `cover`, `stretch`) into Analogue Pocket 16bpp monochrome `.bin` assets (`Cores/<id>/icon.bin` at `36x36` or `Platforms/_images/<platform>.bin` at `521x165`), batch convert folders, or inspect and export `.bin` files back to PNG.
+- **Builds:** Manage build series, track versions, carry forward assets, and install builds directly to a Pocket SD card with backups.
+- **Check:** Validate packages and installed cores on an SD card before booting on hardware, and diagnose common "not in menu" issues.
+- **Diagnostics:** Scan `/System/Logs` and `/Memories/Screenshots`, decode `TAUD1` QR / `TPG` test reports, inspect `interact_persist.json`, export offline diagnostic `.zip` bundles, and mark cards as Real or Test (`.omega-role`).
+- **MCP & Skill:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) plus the bundled `analogue-pocket-dev` skill and knowledge base (`http://127.0.0.1:41737/skill/SKILL.md`), with GitHub auto-updates, `/learn` PR capture, one-click AI client config, and optional background tray mode.
 
-1. Create or reuse a GitHub OAuth App (`https://github.com/settings/applications/new`) with **Enable Device Flow** checked.
-2. Provide the public Client ID using any of:
-   - In-app **Sign in with GitHub (OAuth)** one-time Client ID setup (saved locally)
-   - `apdt auth login --client-id <CLIENT_ID> --save-client-id`
-   - Runtime env `APDT_GITHUB_OAUTH_CLIENT_ID=<CLIENT_ID>`
-   - GitHub Actions repository variable `vars.APDT_GITHUB_OAUTH_CLIENT_ID` for automated builds in `.github/workflows/release.yml`
-3. Shared credential storage lives at `com.alfatreze.analogue-pocket-dev-tools` (`$APPDATA` on Windows, `~/Library/Application Support` on macOS, `$XDG_CONFIG_HOME` on Linux, or `APDT_CONFIG_DIR`).
+## Connect AI Agents (MCP & Skill)
 
-## Built-in MCP Server (`apdt mcp`)
+### Option 1: Live Desktop App (Zero Config)
 
-Add to your MCP client configuration (also copyable from the **MCP Server** button in the app sidebar):
+While **Analogue Pocket Dev Tools** is open (or running in the menu bar), it exposes the MCP server and skill docs automatically:
+
+- **MCP HTTP Endpoint:** `http://127.0.0.1:41737/mcp`
+- **Skill Markdown (`SKILL.md`):** `http://127.0.0.1:41737/skill/SKILL.md`
+
+One-click setup buttons for supported local clients and skill folders are available inside the **MCP & Skill** tab.
+
+### Option 2: Local `apdt` CLI (stdio)
 
 ```json
 {
@@ -40,16 +43,14 @@ Add to your MCP client configuration (also copyable from the **MCP Server** butt
 }
 ```
 
-### Exposed MCP Capabilities
+Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan]`.
 
-- **18 Tools:** `pocket_reverse_bitstream`, `pocket_plan_build`, `pocket_build_core`, `pocket_package_scaffold`, `pocket_package_open`, `pocket_package_edit_save`, `pocket_lint_package`, `pocket_convert_image`, `pocket_decode_bin`, `pocket_check_card`, `pocket_card_install_plan`, `pocket_card_role`, `pocket_decode_screenshot_report`, `pocket_read_persisted_settings`, `pocket_collect_diagnostics`, `pocket_builds_list`, `pocket_openfpga_validate_submission`, `pocket_openfpga_submit` (requires `confirm: true`).
-- **3 Resources:** `apdt://specs/pocket-limits`, `apdt://specs/library-platforms`, `apdt://specs/openfpga-submission`.
-- **2 Prompts:** `build-and-lint-core`, `prepare-openfpga-submission`.
+The MCP server exposes **21 tools** (bitstream reversal, package scaffold/open/edit/save, linting, `.bin` image conversion, card inspection & installation planning, screenshot telemetry decoding, knowledge-base search/read/learnings, and openFPGA validation/submission), **5 resources**, and **3 prompts**.
 
-## CLI (`apdt`)
+## CLI Quick Reference
 
 ```bash
-apdt mcp
+apdt mcp [--http] [--port N] [--lan]
 apdt auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]
 apdt scaffold <dest-dir|zip> --author A --shortname S --platform P [--rbf file] [--json]
 apdt reverse-rbf <src.rbf> <dest.rbf_r> [--json]
@@ -65,15 +66,10 @@ apdt diag <card-root> [dest-dir] [--limit N] [--json]
 apdt validate-submit <owner/repo> [--title NAME] [--asset-filter REGEX] [--content-path PATH] [--json]
 ```
 
-## Installation
+## GitHub Sign-In
 
-Pre-built Desktop App installers and standalone `apdt` CLI/MCP binaries are published on [GitHub Releases](https://github.com/alfatreze/analogue-pocket-dev-tools/releases):
+Release builds include a public GitHub OAuth Client ID for **Device Flow** sign-in (no client secret needed). You can also authenticate via an existing `gh` CLI session, a Personal Access Token, or your own OAuth Client ID (`--client-id` / `APDT_GITHUB_OAUTH_CLIENT_ID`). Credentials are stored with `0600` permissions in your user config directory (`com.alfatreze.analogue-pocket-dev-tools`).
 
-- **Desktop App:** `.dmg` (macOS Apple Silicon & Intel), `.msi` / `-setup.exe` (Windows x64), `.AppImage` / `.deb` (Linux x64).
-- **CLI & MCP Server (`apdt`):** `apdt-macos-arm64.tar.gz`, `apdt-macos-x64.tar.gz`, `apdt-windows-x64.zip`, `apdt-linux-x64.tar.gz` — extract `apdt` (or `apdt.exe`) onto your `PATH`.
-- **Build from source:** `cargo build --release --package apdt-cli` (outputs `target/release/apdt`).
+## License
 
-## Cross-Platform & License
-
-- Supported hosts: **macOS** (Apple Silicon & Intel), **Windows** (`x86_64`), **Linux** (`x86_64`).
-- Licensed under the **MIT License** (`LICENSE`).
+MIT — see [`LICENSE`](LICENSE).

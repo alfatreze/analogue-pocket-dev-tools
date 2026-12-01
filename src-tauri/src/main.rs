@@ -8,20 +8,33 @@ mod device;
 mod diag_cmds;
 mod github_cmds;
 mod image_convert_cmds;
+mod mcp_cmds;
 mod package_editor_cmds;
 mod results_cmds;
 mod role_cmds;
+mod skill_cmds;
 
 use apdt_core::{ErrorCode, TauError, build_series, core_install, core_state, corehub};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-use tauri::Manager;
+use tauri::{
+    Manager,
+    menu::{MenuBuilder, MenuItemBuilder},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 
 pub(crate) const PREFS_FILE: &str = "prefs.json";
+const TRAY_ID: &str = "apdt-tray";
+
+static RUN_IN_BACKGROUND: AtomicBool = AtomicBool::new(true);
+static QUITTING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +44,11 @@ pub(crate) struct Prefs {
     pub last_install: BTreeMap<String, String>,
     pub confirm_real_card: bool,
     pub recent_cards: Vec<String>,
+    pub mcp_auto_start: bool,
+    pub mcp_expose_lan: bool,
+    pub mcp_port: u16,
+    pub skill_auto_update: bool,
+    pub run_in_background: bool,
 }
 
 impl Default for Prefs {
@@ -41,6 +59,11 @@ impl Default for Prefs {
             last_install: BTreeMap::new(),
             confirm_real_card: true,
             recent_cards: Vec::new(),
+            mcp_auto_start: true,
+            mcp_expose_lan: false,
+            mcp_port: apdt_core::mcp_http::DEFAULT_PORT,
+            skill_auto_update: true,
+            run_in_background: true,
         }
     }
 }
@@ -65,6 +88,19 @@ pub(crate) fn read_prefs(app: &tauri::AppHandle) -> Result<Prefs, TauError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Prefs::default()),
         Err(e) => Err(TauError::from(e)),
     }
+}
+
+pub(crate) fn write_prefs(app: &tauri::AppHandle, prefs: &Prefs) -> Result<(), TauError> {
+    let dir = config_dir(app)?;
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(
+        dir.join(PREFS_FILE),
+        serde_json::to_vec_pretty(prefs).map_err(|e| TauError {
+            code: ErrorCode::Json,
+            message: e.to_string(),
+        })?,
+    )?;
+    Ok(())
 }
 
 static CARD_WRITE: Mutex<()> = Mutex::new(());
@@ -96,15 +132,7 @@ fn remember_recent_card(app: tauri::AppHandle, card: String) -> Result<Vec<Strin
         prefs.recent_cards.retain(|c| c != &trimmed);
         prefs.recent_cards.insert(0, trimmed);
         prefs.recent_cards.truncate(6);
-        let dir = config_dir(&app)?;
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(
-            dir.join(PREFS_FILE),
-            serde_json::to_vec_pretty(&prefs).map_err(|e| TauError {
-                code: ErrorCode::Json,
-                message: e.to_string(),
-            })?,
-        )?;
+        write_prefs(&app, &prefs)?;
     }
     Ok(prefs.recent_cards)
 }
@@ -177,11 +205,179 @@ fn persist_names() -> BTreeMap<u64, String> {
     BTreeMap::new()
 }
 
+fn restore_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn ensure_or_toggle_tray(app: &tauri::AppHandle, enabled: bool) -> Result<(), TauError> {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        tray.set_visible(enabled).map_err(|e| TauError {
+            code: ErrorCode::Io,
+            message: e.to_string(),
+        })?;
+        return Ok(());
+    }
+    if !enabled {
+        return Ok(());
+    }
+
+    let show_item = MenuItemBuilder::with_id("show", "Open Analogue Pocket Dev Tools")
+        .build(app)
+        .map_err(|e| TauError {
+            code: ErrorCode::Io,
+            message: e.to_string(),
+        })?;
+    let hide_item = MenuItemBuilder::with_id("hide", "Hide to Background")
+        .build(app)
+        .map_err(|e| TauError {
+            code: ErrorCode::Io,
+            message: e.to_string(),
+        })?;
+    let reload_item = MenuItemBuilder::with_id("reload", "Reload Window")
+        .build(app)
+        .map_err(|e| TauError {
+            code: ErrorCode::Io,
+            message: e.to_string(),
+        })?;
+    let quit_item = MenuItemBuilder::with_id("quit", "Quit Analogue Pocket Dev Tools")
+        .build(app)
+        .map_err(|e| TauError {
+            code: ErrorCode::Io,
+            message: e.to_string(),
+        })?;
+    let menu = MenuBuilder::new(app)
+        .item(&show_item)
+        .item(&hide_item)
+        .item(&reload_item)
+        .separator()
+        .item(&quit_item)
+        .build()
+        .map_err(|e| TauError {
+            code: ErrorCode::Io,
+            message: e.to_string(),
+        })?;
+
+    let icon =
+        tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png")).map_err(|e| {
+            TauError {
+                code: ErrorCode::Io,
+                message: e.to_string(),
+            }
+        })?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip("Analogue Pocket Dev Tools")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => restore_main_window(app),
+            "hide" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            "reload" => {
+                restore_main_window(app);
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.eval("window.location.reload()");
+                }
+            }
+            "quit" => {
+                QUITTING.store(true, Ordering::Relaxed);
+                mcp_cmds::stop_internal(app);
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                restore_main_window(tray.app_handle());
+            }
+        });
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.icon_templated(icon);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.icon(icon);
+    }
+
+    builder.build(app).map_err(|e| TauError {
+        code: ErrorCode::Io,
+        message: e.to_string(),
+    })?;
+
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn set_run_in_background(app: tauri::AppHandle, enabled: bool) -> Result<bool, TauError> {
+    let mut prefs = read_prefs(&app).unwrap_or_default();
+    prefs.run_in_background = enabled;
+    RUN_IN_BACKGROUND.store(enabled, Ordering::Relaxed);
+    write_prefs(&app, &prefs)?;
+    ensure_or_toggle_tray(&app, enabled)?;
+    Ok(enabled)
+}
+
+#[tauri::command(async)]
+fn hide_to_background(app: tauri::AppHandle) -> Result<(), TauError> {
+    if !RUN_IN_BACKGROUND.load(Ordering::Relaxed) {
+        let mut prefs = read_prefs(&app).unwrap_or_default();
+        prefs.run_in_background = true;
+        RUN_IN_BACKGROUND.store(true, Ordering::Relaxed);
+        write_prefs(&app, &prefs)?;
+        ensure_or_toggle_tray(&app, true)?;
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.hide();
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let prefs = read_prefs(&handle).unwrap_or_default();
+            RUN_IN_BACKGROUND.store(prefs.run_in_background, Ordering::Relaxed);
+            let _ = ensure_or_toggle_tray(&handle, prefs.run_in_background);
+            if prefs.mcp_auto_start {
+                let port = if prefs.mcp_port == 0 {
+                    apdt_core::mcp_http::DEFAULT_PORT
+                } else {
+                    prefs.mcp_port
+                };
+                let _ = mcp_cmds::start_internal(&handle, port, prefs.mcp_expose_lan);
+            }
+            skill_cmds::seed_and_maybe_autoupdate(handle);
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event
+                && !QUITTING.load(Ordering::Relaxed)
+                && RUN_IN_BACKGROUND.load(Ordering::Relaxed)
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_prefs,
+            set_run_in_background,
+            hide_to_background,
             remember_recent_card,
             mounted_cards,
             platform_tree,
@@ -201,9 +397,27 @@ fn main() {
             image_convert_cmds::pocket_bin_export_png,
             package_editor_cmds::pkg_editor_open,
             package_editor_cmds::pkg_editor_save_zip,
+            package_editor_cmds::pkg_editor_save_to_builds,
             package_editor_cmds::pkg_editor_preview_icon,
             package_editor_cmds::pkg_editor_preview_banner,
             package_editor_cmds::openfpga_prefilled_url,
+            mcp_cmds::mcp_server_status,
+            mcp_cmds::mcp_server_start,
+            mcp_cmds::mcp_server_stop,
+            mcp_cmds::mcp_server_set_autostart,
+            mcp_cmds::mcp_clients_list,
+            mcp_cmds::mcp_client_configure,
+            skill_cmds::skill_overview,
+            skill_cmds::skill_read_doc,
+            skill_cmds::skill_search,
+            skill_cmds::skill_check_update,
+            skill_cmds::skill_set_auto_update,
+            skill_cmds::skill_sync_target,
+            skill_cmds::skill_learnings_list,
+            skill_cmds::skill_learning_save,
+            skill_cmds::skill_learning_delete,
+            skill_cmds::skill_learning_preview,
+            skill_cmds::skill_learning_submit_pr,
             github_cmds::github_auth_status,
             github_cmds::github_save_oauth_client_id,
             github_cmds::github_connect_pat,
@@ -251,6 +465,12 @@ fn main() {
             diag_cmds::read_platform_image,
             diag_cmds::describe_persisted_layout,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Analogue Pocket Dev Tools");
+        .build(tauri::generate_context!())
+        .expect("error while building Analogue Pocket Dev Tools")
+        .run(|app, event| match event {
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => restore_main_window(app),
+            tauri::RunEvent::Exit => mcp_cmds::stop_internal(app),
+            _ => {}
+        });
 }

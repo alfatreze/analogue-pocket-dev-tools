@@ -19,8 +19,8 @@
 
   let tab: 'encode' | 'inspect' = 'encode';
   const TABS = [
-    { id: 'encode', label: 'PNG / JPEG → Pocket .bin' },
-    { id: 'inspect', label: 'Inspect & Export .bin → PNG' },
+    { id: 'encode', label: 'PNG / JPEG → Pocket .bin', icon: 'image' },
+    { id: 'inspect', label: 'Inspect & Export .bin → PNG', icon: 'magnifying-glass' },
   ];
 
   const SLOTS: { id: ImageSlot; label: string; detail: string }[] = [
@@ -252,7 +252,7 @@
         <div class="ic-row">
           <label class="ic-field ic-grow">
             <span>Source image (PNG or JPEG)</span>
-            <input bind:value={sourcePath} placeholder="/path/to/artwork.png" on:change={refreshPreview} />
+            <input autocorrect="off" autocapitalize="none" spellcheck={false} bind:value={sourcePath} placeholder="/path/to/artwork.png" on:change={refreshPreview} />
           </label>
           <Button variant="ghost" on:click={chooseSource}>Choose image…</Button>
         </div>
@@ -260,7 +260,7 @@
         <div class="ic-row">
           <label class="ic-field ic-grow">
             <span>Output .bin path</span>
-            <input bind:value={destPath} placeholder="icon.bin or platform.bin" />
+            <input autocorrect="off" autocapitalize="none" spellcheck={false} bind:value={destPath} placeholder="icon.bin or platform.bin" />
           </label>
           <Button variant="primary" disabled={busy || !sourcePath.trim()} on:click={convertOne}>
             {busy ? 'Converting…' : 'Convert & Save .bin'}
@@ -319,11 +319,11 @@
       {/if}
     </section>
   {:else}
-    <div class="ic-form">
+    <div class="ic-inspect-pane">
       <div class="ic-row">
         <label class="ic-field ic-grow">
           <span>Pocket .bin file (36×36 icon.bin or 521×165 platform.bin)</span>
-          <input bind:value={binPath} placeholder="/path/to/icon.bin" on:keydown={(e) => e.key === 'Enter' && inspectBin()} />
+          <input autocorrect="off" autocapitalize="none" spellcheck={false} bind:value={binPath} placeholder="/path/to/icon.bin" on:keydown={(e) => e.key === 'Enter' && inspectBin()} />
         </label>
         <Button variant="ghost" on:click={chooseBin}>Choose .bin…</Button>
         <Button variant="primary" disabled={busy || !binPath.trim()} on:click={inspectBin}>Inspect</Button>
@@ -349,27 +349,35 @@
 </section>
 
 <style>
-  .ic-grid{display:grid;grid-template-columns:1.2fr .9fr;gap:18px;margin-top:16px;align-items:start}
-  .ic-form,.ic-preview,.ic-batch{background:var(--bg-surface);border:1px solid var(--border);border-radius:12px;padding:16px;display:grid;gap:12px}
-  .ic-batch{margin-top:18px}
-  .ic-batch-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-  .ic-field{display:grid;gap:6px;font-size:12.5px;color:var(--text-secondary)}
+  .ic-grid{display:grid;grid-template-columns:1.25fr .85fr;gap:32px;padding-top:24px;align-items:start}
+  .ic-form{display:grid;gap:18px}
+  .ic-preview{display:grid;gap:14px;border-left:1px solid var(--border-subtle);padding-left:28px}
+  .ic-batch{border-top:1px solid var(--border-subtle);padding-top:24px;margin-top:28px;display:grid;gap:14px}
+  .ic-inspect-pane{padding-top:24px;display:grid;gap:18px;max-width:760px}
+  .ic-batch-head{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}
+  .ic-field{display:grid;gap:6px;font-size:13px;font-weight:500;color:var(--text)}
   .ic-grow{flex:1;min-width:220px}
   .ic-row{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap}
-  .ic-radios{display:grid;gap:8px}
-  .ic-radio{display:flex;gap:10px;align-items:flex-start;padding:9px 11px;border:1px solid var(--border);border-radius:9px;cursor:pointer}
-  .ic-radio strong{display:block;color:var(--text-primary);font-size:13px}
+  .ic-radios{display:grid;gap:10px}
+  .ic-radio{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:9px;cursor:pointer;transition:border-color .14s ease,background-color .14s ease}
+  .ic-radio:hover{border-color:var(--border-strong)}
+  .ic-radio:has(input:checked){border-color:var(--accent);background:var(--accent-soft-bg)}
+  .ic-radio strong{display:block;color:var(--text-strong);font-size:13px}
   .ic-radio small,.ic-sub{color:var(--text-muted);font-size:12px;margin:0}
-  .ic-preview h2,.ic-batch h2{margin:0;font-size:14px}
-  .ic-frame{background:#111;border:1px solid var(--border);border-radius:10px;padding:20px;display:flex;justify-content:center;align-items:center;min-height:140px}
-  .ic-frame img{image-rendering:pixelated;max-width:100%;height:auto}
+  .ic-preview h2,.ic-batch h2{margin:0;font-size:14.5px}
+  .ic-frame{background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:20px;display:flex;justify-content:center;align-items:center;min-height:140px;overflow:hidden}
+  .ic-frame img{image-rendering:pixelated;filter:var(--lib-art-filter);max-width:100%;height:auto;display:block}
   .ic-frame:not(.banner) img{width:108px;height:108px}
+  .ic-frame.banner{padding:0;min-height:0;display:block}
+  .ic-frame.banner img{width:100%;height:auto;aspect-ratio:521/165;object-fit:contain}
   .ic-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .ic-err{color:var(--danger-text);font-size:12.5px;margin:0}
   .ic-ok{color:var(--accent-soft-text);font-size:12.5px;margin:0}
-  .ic-list{list-style:none;margin:0;padding:0;border:1px solid var(--border);border-radius:9px}
-  .ic-list li{display:flex;justify-content:space-between;gap:10px;padding:8px 12px;border-bottom:1px solid var(--border);font-size:12.5px}
-  .ic-list li:last-child{border:0}
-  .ic-inspect-card{display:grid;gap:12px;padding-top:6px}
-  @media(max-width:900px){.ic-grid{grid-template-columns:1fr}}
+  .ic-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--border-subtle)}
+  .ic-list li{display:flex;justify-content:space-between;gap:10px;padding:9px 0;border-bottom:1px solid var(--border-subtle);font-size:12.5px}
+  .ic-inspect-card{display:grid;gap:14px;padding-top:12px;border-top:1px solid var(--border-subtle)}
+  @media(max-width:900px){
+    .ic-grid{grid-template-columns:1fr;gap:24px}
+    .ic-preview{border-left:0;border-top:1px solid var(--border-subtle);padding-left:0;padding-top:24px}
+  }
 </style>

@@ -4,7 +4,7 @@
 
 use apdt_core::{
     ErrorCode, build_series,
-    builder::TemplateSource,
+    builder::{self, ExtraFile, TemplateSource},
     card_role::{self, Role},
     core_install, core_lint, core_pack,
     core_package::Limits,
@@ -13,13 +13,17 @@ use apdt_core::{
         LIBRARY_REPO, SubmissionDraft, format_new_core_issue, parse_github_repo,
         prefilled_browser_url, prepare_submission,
     },
-    package_editor::{open_package, save_package_zip},
+    package_editor::{
+        EcosystemSignals, PackagePatch, PreviousCoreRef, UpdatersMeta, apply_patch, open_package,
+        save_package_zip, save_package_zip_with_known,
+    },
     taud,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -49,17 +53,21 @@ impl Drop for ScratchDir {
 }
 
 fn create_minimal_core_package(root: &Path) {
-    let core_dir = root.join("Cores/dev.TestCore");
+    create_minimal_core_package_with_id(root, "dev", "TestCore");
+}
+
+fn create_minimal_core_package_with_id(root: &Path, author: &str, shortname: &str) {
+    let core_dir = root.join(format!("Cores/{author}.{shortname}"));
     let plat_dir = root.join("Platforms");
-    fs::create_dir_all(&core_dir).expect("create Cores/dev.TestCore");
+    fs::create_dir_all(&core_dir).expect("create Cores/<id>");
     fs::create_dir_all(&plat_dir).expect("create Platforms");
 
     let core_json = json!({
         "core": {
             "metadata": {
                 "platform_ids": ["test"],
-                "shortname": "TestCore",
-                "author": "dev",
+                "shortname": shortname,
+                "author": author,
                 "url": "https://github.com/dev/openfpga-testcore",
                 "version": "1.0.0",
                 "date_release": "2026-12-01",
@@ -308,6 +316,287 @@ fn package_editor_round_trip_lint_and_invalid_json_rejection() {
     let bad_zip = dir.path().join("out/bad.zip");
     let err = save_package_zip(&zip_src, &bad_doc, &bad_zip).expect_err("invalid data_json fails");
     assert_eq!(err.code(), ErrorCode::Json);
+}
+
+fn read_zip_entry(zip_path: &Path, entry_name: &str) -> Option<Vec<u8>> {
+    let file = fs::File::open(zip_path).expect("open zip");
+    let mut archive = zip::ZipArchive::new(file).expect("read zip archive");
+    let mut entry = archive.by_name(entry_name).ok()?;
+    let mut buf = Vec::new();
+    entry.read_to_end(&mut buf).expect("read zip entry");
+    Some(buf)
+}
+
+#[test]
+fn package_editor_variants_updaters_instance_packager_roundtrip_and_clear() {
+    let dir = ScratchDir::new("apdt-pkg-eco");
+    let pkg_dir = dir.path().join("pkg");
+    create_minimal_core_package_with_id(&pkg_dir, "dev", "EcoEditCore");
+
+    let folder_src = TemplateSource::Folder {
+        path: pkg_dir.to_string_lossy().into_owned(),
+    };
+    let mut doc = open_package(&folder_src).expect("open minimal package");
+    assert!(doc.variants_json.is_some());
+    assert!(doc.updaters.is_empty());
+    assert!(doc.instance_packager_json.is_none());
+    assert_eq!(doc.ecosystem, EcosystemSignals::default());
+
+    let variants_payload = json!({
+        "variants": {
+            "magic": "APF_VER_1",
+            "variant_list": [
+                { "name": "Rev B", "id": 1 }
+            ]
+        }
+    });
+    let packager_payload = json!({
+        "output": "Assets/test/dev.EcoEditCore",
+        "platform_id": "test",
+        "data_slots": [
+            { "id": 0, "filename": "*.bin", "sort": "single", "required": true, "as_filename": true }
+        ]
+    });
+
+    apply_patch(
+        &mut doc,
+        &PackagePatch {
+            variants_json: Some(serde_json::to_string_pretty(&variants_payload).unwrap()),
+            updaters: Some(UpdatersMeta {
+                license_filename: "  coinop.key  ".into(),
+                previous: vec![PreviousCoreRef {
+                    author: "  legacy ".into(),
+                    shortname: " OldCore ".into(),
+                    platform_id: " test ".into(),
+                }],
+                plugins: vec![
+                    " jotego-analogizer-config ".into(),
+                    "".into(),
+                    "coinop-license".into(),
+                ],
+                declare_ai: vec![" Claude ".into(), "   ".into()],
+            }),
+            instance_packager_json: Some(serde_json::to_string_pretty(&packager_payload).unwrap()),
+            ..PackagePatch::default()
+        },
+    );
+
+    let out_zip = dir.path().join("out/dev.EcoEditCore_1.1.0.zip");
+    let saved = save_package_zip(&folder_src, &doc, &out_zip).expect("save package with updaters");
+    assert_eq!(
+        saved.lint.errors, 0,
+        "unexpected lint errors: {:?}",
+        saved.lint.findings
+    );
+
+    // Inspect raw zip entries directly
+    let raw_variants: Value = serde_json::from_slice(
+        &read_zip_entry(&out_zip, "Cores/dev.EcoEditCore/variants.json")
+            .expect("variants.json written"),
+    )
+    .unwrap();
+    assert_eq!(raw_variants["variants"]["variant_list"][0]["name"], "Rev B");
+
+    let raw_updaters: Value = serde_json::from_slice(
+        &read_zip_entry(&out_zip, "Cores/dev.EcoEditCore/updaters.json")
+            .expect("updaters.json written"),
+    )
+    .unwrap();
+    assert_eq!(raw_updaters["license"]["filename"], "coinop.key");
+    assert_eq!(raw_updaters["previous"][0]["author"], "legacy");
+    assert_eq!(raw_updaters["previous"][0]["shortname"], "OldCore");
+    assert_eq!(raw_updaters["previous"][0]["platform_id"], "test");
+    assert_eq!(
+        raw_updaters["plugins"],
+        json!(["jotego-analogizer-config", "coinop-license"])
+    );
+    assert_eq!(raw_updaters["declare_ai"], json!(["Claude"]));
+
+    let raw_packager: Value = serde_json::from_slice(
+        &read_zip_entry(&out_zip, "Cores/dev.EcoEditCore/instance-packager.json")
+            .expect("instance-packager.json written"),
+    )
+    .unwrap();
+    assert_eq!(raw_packager, packager_payload);
+
+    // Re-open zip and verify parsed fields & ecosystem signals
+    let zip_src = TemplateSource::Zip {
+        path: out_zip.to_string_lossy().into_owned(),
+    };
+    let mut reopened = open_package(&zip_src).expect("reopen zip with updaters");
+    assert_eq!(
+        reopened.updaters,
+        UpdatersMeta {
+            license_filename: "coinop.key".into(),
+            previous: vec![PreviousCoreRef {
+                author: "legacy".into(),
+                shortname: "OldCore".into(),
+                platform_id: "test".into(),
+            }],
+            plugins: vec!["jotego-analogizer-config".into(), "coinop-license".into()],
+            declare_ai: vec!["Claude".into()],
+        }
+    );
+    let reopened_variants: Value =
+        serde_json::from_str(reopened.variants_json.as_deref().unwrap()).unwrap();
+    assert_eq!(reopened_variants["variants"]["variant_list"][0]["id"], 1);
+    let reopened_packager: Value =
+        serde_json::from_str(reopened.instance_packager_json.as_deref().unwrap()).unwrap();
+    assert_eq!(reopened_packager["output"], "Assets/test/dev.EcoEditCore");
+    assert!(reopened.ecosystem.has_updaters_json);
+    assert!(reopened.ecosystem.has_instance_packager);
+
+    // Invalid variants.json or instance-packager.json must be rejected with ErrorCode::Json
+    let mut bad_variants = reopened.clone();
+    bad_variants.variants_json = Some("{ invalid".into());
+    assert_eq!(
+        save_package_zip(&zip_src, &bad_variants, &dir.path().join("out/bad_v.zip"))
+            .expect_err("invalid variants_json fails")
+            .code(),
+        ErrorCode::Json
+    );
+
+    let mut bad_packager = reopened.clone();
+    bad_packager.instance_packager_json = Some("[ invalid".into());
+    assert_eq!(
+        save_package_zip(&zip_src, &bad_packager, &dir.path().join("out/bad_p.zip"))
+            .expect_err("invalid instance_packager_json fails")
+            .code(),
+        ErrorCode::Json
+    );
+
+    // Clearing updaters + instance-packager.json via apply_patch removes both files cleanly
+    apply_patch(
+        &mut reopened,
+        &PackagePatch {
+            updaters: Some(UpdatersMeta::default()),
+            instance_packager_json: Some("   ".into()),
+            ..PackagePatch::default()
+        },
+    );
+    assert!(reopened.instance_packager_json.is_none());
+
+    let cleared_zip = dir.path().join("out/dev.EcoEditCore_1.1.1.zip");
+    save_package_zip(&zip_src, &reopened, &cleared_zip).expect("save cleared zip");
+    assert!(
+        read_zip_entry(&cleared_zip, "Cores/dev.EcoEditCore/updaters.json").is_none(),
+        "updaters.json should be removed when cleared"
+    );
+    assert!(
+        read_zip_entry(&cleared_zip, "Cores/dev.EcoEditCore/instance-packager.json").is_none(),
+        "instance-packager.json should be removed when cleared"
+    );
+
+    let cleared_doc = open_package(&TemplateSource::Zip {
+        path: cleared_zip.to_string_lossy().into_owned(),
+    })
+    .expect("reopen cleared zip");
+    assert!(cleared_doc.updaters.is_empty());
+    assert!(cleared_doc.instance_packager_json.is_none());
+    assert!(!cleared_doc.ecosystem.has_updaters_json);
+    assert!(!cleared_doc.ecosystem.has_instance_packager);
+    assert!(cleared_doc.variants_json.is_some());
+}
+
+#[test]
+fn package_editor_detects_all_ecosystem_signals() {
+    let dir = ScratchDir::new("apdt-pkg-signals");
+    let pkg_dir = dir.path().join("pkg");
+    create_minimal_core_package_with_id(&pkg_dir, "dev", "EcoSigCore");
+
+    let core_dir = pkg_dir.join("Cores/dev.EcoSigCore");
+    fs::write(
+        core_dir.join("data.json"),
+        serde_json::to_vec_pretty(&json!({
+            "data": {
+                "magic": "APF_VER_1",
+                "data_slots": [
+                    {
+                        "name": "ROM",
+                        "id": 0,
+                        "filename": "game.bin",
+                        "md5": "d41d8cd98f00b204e9800998ecf8427e",
+                        "alternate_filenames": ["game_alt.bin"],
+                        "extensions": ["bin"],
+                        "required": false
+                    },
+                    {
+                        "name": "Jotego Analogizer",
+                        "id": 1,
+                        "filename": "crtcfg.bin",
+                        "extensions": ["bin"],
+                        "required": false
+                    },
+                    {
+                        "name": "Standard Analogizer",
+                        "id": 2,
+                        "filename": "analog/ANALOGIZER.BIN",
+                        "extensions": ["bin"],
+                        "required": false
+                    }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("video.json"),
+        serde_json::to_vec_pretty(&json!({
+            "video": {
+                "magic": "APF_VER_1",
+                "display_modes": [
+                    { "id": 0, "name": "Trinitron" }
+                ]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("updaters.json"),
+        serde_json::to_vec_pretty(&json!({ "declare_ai": ["Claude"] })).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("instance-packager.json"),
+        serde_json::to_vec_pretty(&json!({ "platform_id": "test", "data_slots": [] })).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        core_dir.join("tau-compat.json"),
+        serde_json::to_vec_pretty(&json!({ "schema": 1 })).unwrap(),
+    )
+    .unwrap();
+    let alt_dir = pkg_dir.join("Assets/test/_alternatives/Subset");
+    fs::create_dir_all(&alt_dir).unwrap();
+    fs::write(alt_dir.join("rom.bin"), [0x01, 0x02]).unwrap();
+
+    let expected = EcosystemSignals {
+        has_updaters_json: true,
+        has_instance_packager: true,
+        has_data_slot_md5: true,
+        has_alternate_filenames: true,
+        has_jotego_analogizer: true,
+        has_standard_analogizer: true,
+        has_display_modes: true,
+        has_alternatives_folder: true,
+        has_tau_compat: true,
+    };
+
+    let folder_src = TemplateSource::Folder {
+        path: pkg_dir.to_string_lossy().into_owned(),
+    };
+    let doc = open_package(&folder_src).expect("open package with all ecosystem signals");
+    assert_eq!(doc.ecosystem, expected);
+
+    let out_zip = dir.path().join("out/signals.zip");
+    save_package_zip(&folder_src, &doc, &out_zip).expect("save zip preserving ecosystem files");
+    let reopened = open_package(&TemplateSource::Zip {
+        path: out_zip.to_string_lossy().into_owned(),
+    })
+    .expect("reopen zip with all ecosystem signals");
+    assert_eq!(reopened.ecosystem, expected);
 }
 
 #[test]
@@ -588,4 +877,97 @@ fn diag_and_taud_decode_valid_and_reject_invalid_payloads() {
     let bad_crc_err =
         taud::parse_record(&[b'T', b'D', 1, 2, 0, 0, 0, 0]).expect_err("bad CRC must fail");
     assert_eq!(bad_crc_err.code(), ErrorCode::InvalidTaudRecord);
+}
+
+#[test]
+fn package_editor_raw_rbf_replacement_known_hash_rejection_and_extra_files() {
+    let dir = ScratchDir::new("apdt-pkg-rbf-extra");
+    let pkg_dir = dir.path().join("pkg");
+    create_minimal_core_package(&pkg_dir);
+
+    let raw_bytes = vec![0x01u8, 0xA0, 0x55, 0x12, 0xF0];
+    let reversed_bytes = builder::reverse_bits(&raw_bytes);
+    let raw_sha = builder::sha256(&raw_bytes);
+    let conv_sha = builder::sha256(&reversed_bytes);
+
+    let raw_rbf = dir.path().join("quartus_out.rbf");
+    fs::write(&raw_rbf, &raw_bytes).unwrap();
+    let fw_src = dir.path().join("fw.bin");
+    fs::write(&fw_src, b"FIRMWARE_V1").unwrap();
+
+    let folder_src = TemplateSource::Folder {
+        path: pkg_dir.to_string_lossy().into_owned(),
+    };
+    let mut doc = open_package(&folder_src).expect("open minimal package");
+    doc.new_rbf_path = Some(raw_rbf.to_string_lossy().into_owned());
+    doc.extra_files = vec![ExtraFile {
+        src: fw_src.to_string_lossy().into_owned(),
+        dest: "Cores/{id}/fw.bin".into(),
+    }];
+
+    let out_zip = dir.path().join("out/dev.TestCore_1.0.1.zip");
+    let saved = save_package_zip_with_known(&folder_src, &doc, &out_zip, &[])
+        .expect("save package with raw .rbf and extra_files");
+    assert_eq!(saved.core_id, "dev.TestCore");
+    assert_eq!(
+        saved.lint.errors, 0,
+        "unexpected lint errors: {:?}",
+        saved.lint.findings
+    );
+    assert_eq!(
+        saved.raw_bitstream_sha256.as_deref(),
+        Some(raw_sha.as_str())
+    );
+    assert_eq!(
+        saved.converted_bitstream_sha256.as_deref(),
+        Some(conv_sha.as_str())
+    );
+    assert_eq!(
+        read_zip_entry(&out_zip, "Cores/dev.TestCore/bitstream.rbf_r"),
+        Some(reversed_bytes.clone())
+    );
+    assert_eq!(
+        read_zip_entry(&out_zip, "Cores/dev.TestCore/fw.bin"),
+        Some(b"FIRMWARE_V1".to_vec())
+    );
+
+    // Reject a .rbf whose SHA-256 matches a known already-converted bitstream
+    let double_rbf = dir.path().join("already_reversed.rbf");
+    fs::write(&double_rbf, &reversed_bytes).unwrap();
+    let mut double_doc = open_package(&folder_src).expect("reopen minimal");
+    double_doc.new_rbf_path = Some(double_rbf.to_string_lossy().into_owned());
+    let double_err = save_package_zip_with_known(
+        &folder_src,
+        &double_doc,
+        &dir.path().join("out/double.zip"),
+        std::slice::from_ref(&conv_sha),
+    )
+    .expect_err("known converted .rbf hash must be rejected");
+    assert_eq!(double_err.code(), ErrorCode::InstallRefused);
+
+    // Reject unsafe ../ traversal paths in extra_files
+    for bad_dest in [
+        "../escape.bin",
+        "Cores/{id}/../../escape.bin",
+        "/abs/path.bin",
+        "OtherRoot/fw.bin",
+    ] {
+        let mut bad_extra_doc = open_package(&folder_src).expect("reopen for bad extra");
+        bad_extra_doc.extra_files = vec![ExtraFile {
+            src: fw_src.to_string_lossy().into_owned(),
+            dest: bad_dest.into(),
+        }];
+        let err = save_package_zip_with_known(
+            &folder_src,
+            &bad_extra_doc,
+            &dir.path().join("out/bad_extra.zip"),
+            &[],
+        )
+        .expect_err("unsafe extra_files path must be rejected");
+        assert_eq!(
+            err.code(),
+            ErrorCode::InstallRefused,
+            "expected InstallRefused for dest {bad_dest:?}"
+        );
+    }
 }

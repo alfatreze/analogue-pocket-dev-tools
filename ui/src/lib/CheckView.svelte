@@ -35,7 +35,7 @@
   <header><div><p class="eyebrow">DEVELOPER</p><h1 id="check-title">Check</h1><p class="lede">The core checker: every documented limit and rule, with the rule it comes from and how to fix it. Run it on a package before you install, or on a core that is already on the card. Nothing is written.</p></div></header>
 
   <div class="ck-src">
-    <label class="ck-in"><span>A package zip or a core folder</span><input bind:value={source} placeholder="/path/to/core.zip or /path/to/folder" on:keydown={(e) => e.key === 'Enter' && source.trim() && checkPath()} /></label>
+    <label class="ck-in"><span>A package zip or a core folder</span><input autocorrect="off" autocapitalize="none" spellcheck={false} bind:value={source} placeholder="/path/to/core.zip or /path/to/folder" on:keydown={(e) => e.key === 'Enter' && source.trim() && checkPath()} /></label>
     <Button variant="ghost" on:click={() => choose(false)}>Choose a zip…</Button><Button variant="ghost" on:click={() => choose(true)}>Choose a folder…</Button>
     <Button variant="primary" disabled={!source.trim() || busy} on:click={checkPath}>Check it</Button>
   </div>
@@ -72,13 +72,13 @@
   {/if}
 </section>
 <style>
-  .ck-src{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin:0 0 12px}.ck-in{display:grid;gap:5px;flex:1;min-width:260px;font-size:12px;color:var(--text-secondary)}
+  .ck-src{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin:0 0 16px}.ck-in{display:grid;gap:6px;flex:1;min-width:260px;font-size:13px;font-weight:500;color:var(--text)}
   .ck-in input,.ck-in select{width:100%}
-  .ck-err{color:var(--danger-text);font-size:12.5px}.ck-note{font-size:12.5px;color:var(--text-muted)}.ck-ok{font-size:13px;color:var(--accent-soft-text);margin:8px 0}.ck-h{font-size:15px;margin:18px 0 8px}
-  .ck-rows{list-style:none;margin:0;padding:0;border:1px solid var(--border);border-radius:12px;background:var(--bg-surface)}.ck-rows li{border-bottom:1px solid var(--border)}.ck-rows li:last-child{border:0}
-  .ck-row{width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) auto;gap:12px;align-items:center;padding:11px 16px;background:transparent;color:inherit;text-align:left}.ck-row:hover{background:var(--bg-card)}.ck-row:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+  .ck-err{color:var(--danger-text);font-size:12.5px}.ck-note{font-size:12.5px;color:var(--text-muted)}.ck-ok{font-size:13px;color:var(--accent-soft-text);margin:10px 0}.ck-h{font-size:15px;margin:24px 0 10px;padding-top:20px;border-top:1px solid var(--border-subtle)}
+  .ck-rows{list-style:none;margin:0;padding:0;border-top:1px solid var(--border-subtle)}.ck-rows li{border-bottom:1px solid var(--border-subtle)}
+  .ck-row{width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr) auto;gap:12px;align-items:center;padding:12px 4px;background:transparent;color:inherit;text-align:left;border-radius:0}.ck-row:hover{background:var(--bg-subtle)}.ck-row:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
   .ck-row small{color:var(--text-muted);font-size:12px;overflow:hidden;text-overflow:ellipsis}.ck-chips{display:flex;gap:6px}
-  .ck-res{border:1px solid var(--border);border-radius:12px;background:var(--bg-surface);padding:16px 18px;margin:16px 0}.ck-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.ck-head h2{margin:0;font-size:16px}
-  .ck-verdict{margin:4px 0 0;font-size:13px;color:var(--accent-soft-text)}.ck-verdict.bad{color:var(--danger-text)}.ck-res h3{margin:16px 0 6px;font-size:11px;letter-spacing:.09em;color:var(--text-secondary);text-transform:uppercase}
-  .ck-sym{list-style:none;margin:6px 0;padding:0;border:1px solid var(--border);border-radius:9px}.ck-sym li{display:flex;gap:10px;align-items:flex-start;padding:9px 12px;border-bottom:1px solid var(--border);font-size:12.5px}.ck-sym li:last-child{border:0}.ck-sym small{display:block;color:var(--text-muted);font-size:11.5px;margin-top:2px}
+  .ck-res{border-top:1px solid var(--border-subtle);padding:22px 0 0;margin:20px 0 0}.ck-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.ck-head h2{margin:0;font-size:16px}
+  .ck-verdict{margin:4px 0 0;font-size:13px;color:var(--accent-soft-text)}.ck-verdict.bad{color:var(--danger-text)}.ck-res h3{margin:20px 0 8px;font-size:11px;letter-spacing:.09em;color:var(--text-secondary);text-transform:uppercase}
+  .ck-sym{list-style:none;margin:8px 0;padding:0;border-top:1px solid var(--border-subtle)}.ck-sym li{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--border-subtle);font-size:12.5px}.ck-sym small{display:block;color:var(--text-muted);font-size:11.5px;margin-top:2px}
 </style>

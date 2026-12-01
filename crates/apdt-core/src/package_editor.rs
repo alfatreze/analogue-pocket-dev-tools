@@ -58,6 +58,53 @@ pub struct DataSlotSummary {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(default))]
+pub struct PreviousCoreRef {
+    pub author: String,
+    pub shortname: String,
+    pub platform_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct UpdatersMeta {
+    pub license_filename: String,
+    pub previous: Vec<PreviousCoreRef>,
+    pub plugins: Vec<String>,
+    pub declare_ai: Vec<String>,
+}
+
+impl UpdatersMeta {
+    pub fn is_empty(&self) -> bool {
+        self.license_filename.trim().is_empty()
+            && self.previous.iter().all(|p| {
+                p.author.trim().is_empty()
+                    && p.shortname.trim().is_empty()
+                    && p.platform_id.trim().is_empty()
+            })
+            && self.plugins.iter().all(|s| s.trim().is_empty())
+            && self.declare_ai.iter().all(|s| s.trim().is_empty())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct EcosystemSignals {
+    pub has_updaters_json: bool,
+    pub has_instance_packager: bool,
+    pub has_data_slot_md5: bool,
+    pub has_alternate_filenames: bool,
+    pub has_jotego_analogizer: bool,
+    pub has_standard_analogizer: bool,
+    pub has_display_modes: bool,
+    pub has_alternatives_folder: bool,
+    pub has_tau_compat: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct PackageDocument {
     pub source_core_id: String,
     pub author: String,
@@ -82,8 +129,14 @@ pub struct PackageDocument {
     pub video_json: Option<String>,
     pub audio_json: Option<String>,
     pub input_json: Option<String>,
+    pub variants_json: Option<String>,
+    pub updaters: UpdatersMeta,
+    pub instance_packager_json: Option<String>,
+    pub ecosystem: EcosystemSignals,
     pub assets_summary: Vec<DataSlotSummary>,
     pub files: Vec<(String, u64)>,
+    pub new_rbf_path: Option<String>,
+    pub extra_files: Vec<builder::ExtraFile>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +147,10 @@ pub struct PackageSaveResult {
     pub bytes: u64,
     pub sha256: String,
     pub lint: LintReport,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub raw_bitstream_sha256: Option<String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub converted_bitstream_sha256: Option<String>,
 }
 
 fn data_url(png: &[u8]) -> String {
@@ -126,13 +183,18 @@ fn collect_all_files(
             Ok((core_id, map))
         }
         TemplateSource::Folder { path } => {
-            let tmp = std::env::temp_dir().join(format!("apdt-open-{}", std::process::id()));
+            static OPEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = OPEN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = std::env::temp_dir().join(format!("apdt-open-{}-{seq}", std::process::id()));
             fs::create_dir_all(&tmp)?;
-            let packed = core_pack::pack_folder(Path::new(path), &tmp, Limits::default())?;
-            let res = collect_all_files(&TemplateSource::Zip {
-                path: packed.zip.to_string_lossy().into_owned(),
-            });
-            let _ = fs::remove_file(&packed.zip);
+            let res = core_pack::pack_folder(Path::new(path), &tmp, Limits::default()).and_then(
+                |packed| {
+                    collect_all_files(&TemplateSource::Zip {
+                        path: packed.zip.to_string_lossy().into_owned(),
+                    })
+                },
+            );
+            let _ = fs::remove_dir_all(&tmp);
             res
         }
         TemplateSource::Card { card, id } => {
@@ -196,6 +258,139 @@ fn parse_data_slots(raw: &str) -> Vec<DataSlotSummary> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn parse_updaters(raw: Option<&[u8]>) -> UpdatersMeta {
+    let Some(bytes) = raw else {
+        return UpdatersMeta::default();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(bytes) else {
+        return UpdatersMeta::default();
+    };
+    let str_vec = |key: &str| -> Vec<String> {
+        v.get(key)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let previous = v
+        .get("previous")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|p| PreviousCoreRef {
+                    author: p
+                        .get("author")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    shortname: p
+                        .get("shortname")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                    platform_id: p
+                        .get("platform_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string(),
+                })
+                .filter(|p| {
+                    !p.author.is_empty() || !p.shortname.is_empty() || !p.platform_id.is_empty()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    UpdatersMeta {
+        license_filename: v
+            .pointer("/license/filename")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        previous,
+        plugins: str_vec("plugins"),
+        declare_ai: str_vec("declare_ai"),
+    }
+}
+
+fn detect_ecosystem(
+    map: &BTreeMap<String, Vec<u8>>,
+    core_prefix: &str,
+    data_json: Option<&str>,
+    video_json: Option<&str>,
+) -> EcosystemSignals {
+    let mut sig = EcosystemSignals {
+        has_updaters_json: map.contains_key(&format!("{core_prefix}updaters.json")),
+        has_instance_packager: map.contains_key(&format!("{core_prefix}instance-packager.json")),
+        ..EcosystemSignals::default()
+    };
+
+    if let Some(dj) = data_json.and_then(|s| serde_json::from_str::<Value>(s).ok())
+        && let Some(slots) = dj.pointer("/data/data_slots").and_then(Value::as_array)
+    {
+        for slot in slots {
+            if slot
+                .get("md5")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                sig.has_data_slot_md5 = true;
+            }
+            if slot
+                .get("alternate_filenames")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                sig.has_alternate_filenames = true;
+            }
+            if let Some(fname) = slot.get("filename").and_then(Value::as_str) {
+                let base = fname
+                    .trim()
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if base == "crtcfg.bin" {
+                    sig.has_jotego_analogizer = true;
+                } else if base == "analogizer.bin" {
+                    sig.has_standard_analogizer = true;
+                }
+            }
+        }
+    }
+
+    if let Some(vj) = video_json.and_then(|s| serde_json::from_str::<Value>(s).ok())
+        && vj
+            .pointer("/video/display_modes")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    {
+        sig.has_display_modes = true;
+    }
+
+    for k in map.keys() {
+        let lower = k.to_ascii_lowercase();
+        if lower.contains("/_alternatives/") || lower.starts_with("_alternatives/") {
+            sig.has_alternatives_folder = true;
+        }
+        if lower == "tau-compat.json" || lower.ends_with("/tau-compat.json") {
+            sig.has_tau_compat = true;
+        }
+    }
+
+    sig
 }
 
 /// Loads every core manifest, framework field, platform JSON, artwork bitmap, and
@@ -292,6 +487,12 @@ pub fn open_package(source: &TemplateSource) -> Result<PackageDocument, TauError
             .map(|b| String::from_utf8_lossy(b).into_owned())
     };
     let data_json = read_opt("data.json");
+    let video_json = read_opt("video.json");
+    let updaters = parse_updaters(
+        map.get(&format!("{prefix}updaters.json"))
+            .map(Vec::as_slice),
+    );
+    let ecosystem = detect_ecosystem(&map, &prefix, data_json.as_deref(), video_json.as_deref());
     let assets_summary = data_json
         .as_deref()
         .map(parse_data_slots)
@@ -349,14 +550,20 @@ pub fn open_package(source: &TemplateSource) -> Result<PackageDocument, TauError
         new_banner_fit: icon::Fit::Contain,
         data_json,
         interact_json: read_opt("interact.json"),
-        video_json: read_opt("video.json"),
+        video_json,
         audio_json: read_opt("audio.json"),
         input_json: read_opt("input.json"),
+        variants_json: read_opt("variants.json"),
+        updaters,
+        instance_packager_json: read_opt("instance-packager.json"),
+        ecosystem,
         assets_summary,
         files: map
             .iter()
             .map(|(k, v)| (k.clone(), v.len() as u64))
             .collect(),
+        new_rbf_path: None,
+        extra_files: Vec::new(),
     })
 }
 
@@ -366,6 +573,23 @@ fn validate_json_text(label: &str, text: &str) -> Result<Vec<u8>, TauError> {
     serde_json::to_vec_pretty(&val).map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))
 }
 
+fn resolve_extra_dest(raw_dest: &str, core_id: &str) -> Result<String, TauError> {
+    let dest = raw_dest.trim().replace("{id}", core_id).replace('\\', "/");
+    if dest.starts_with('/')
+        || dest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || !(dest.starts_with("Cores/")
+            || dest.starts_with("Assets/")
+            || dest.starts_with("Platforms/"))
+    {
+        return Err(err_bad(format!(
+            "Extra file destination '{raw_dest}' must be a relative path under Cores/, Assets/, or Platforms/ without '..'."
+        )));
+    }
+    Ok(dest)
+}
+
 /// Applies manual edits cleanly onto the opened package, updates `core.json` /
 /// `Platforms/<id>.json` / `info.txt` / artwork / optional JSON files, writes a
 /// clean `.zip` atomically to `dest_zip`, and runs the core pre-flight linter.
@@ -373,6 +597,18 @@ pub fn save_package_zip(
     source: &TemplateSource,
     edits: &PackageDocument,
     dest_zip: &Path,
+) -> Result<PackageSaveResult, TauError> {
+    save_package_zip_with_known(source, edits, dest_zip, &[])
+}
+
+/// Same as [`save_package_zip`], also checking optional `known_converted` SHA-256
+/// bitstream hashes so an already bit-reversed `.rbf_r` from prior builds cannot
+/// be inverted a second time.
+pub fn save_package_zip_with_known(
+    source: &TemplateSource,
+    edits: &PackageDocument,
+    dest_zip: &Path,
+    known_converted: &[String],
 ) -> Result<PackageSaveResult, TauError> {
     let author = edits.author.trim();
     let shortname = edits.shortname.trim();
@@ -481,10 +717,97 @@ pub fn save_package_zip(
         ("video.json", &edits.video_json),
         ("audio.json", &edits.audio_json),
         ("input.json", &edits.input_json),
+        ("variants.json", &edits.variants_json),
     ] {
         if let Some(txt) = content {
             let pretty = validate_json_text(filename, txt)?;
             out_map.insert(format!("{new_prefix}{filename}"), pretty);
+        }
+    }
+
+    // Ecosystem updater metadata (updaters.json — PocketSync, pupdate, openFPGA Library)
+    let updaters_key = format!("{new_prefix}updaters.json");
+    let mut updaters_obj: Map<String, Value> = out_map
+        .get(&updaters_key)
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let license_name = edits.updaters.license_filename.trim();
+    if !license_name.is_empty() {
+        updaters_obj.insert("license".into(), json!({ "filename": license_name }));
+    } else {
+        updaters_obj.remove("license");
+    }
+    let previous: Vec<Value> = edits
+        .updaters
+        .previous
+        .iter()
+        .filter(|p| {
+            !p.author.trim().is_empty()
+                || !p.shortname.trim().is_empty()
+                || !p.platform_id.trim().is_empty()
+        })
+        .map(|p| {
+            json!({
+                "author": p.author.trim(),
+                "shortname": p.shortname.trim(),
+                "platform_id": p.platform_id.trim(),
+            })
+        })
+        .collect();
+    if !previous.is_empty() {
+        updaters_obj.insert("previous".into(), Value::Array(previous));
+    } else {
+        updaters_obj.remove("previous");
+    }
+    let plugins: Vec<Value> = edits
+        .updaters
+        .plugins
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| json!(s))
+        .collect();
+    if !plugins.is_empty() {
+        updaters_obj.insert("plugins".into(), Value::Array(plugins));
+    } else {
+        updaters_obj.remove("plugins");
+    }
+    let declare_ai: Vec<Value> = edits
+        .updaters
+        .declare_ai
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| json!(s))
+        .collect();
+    if !declare_ai.is_empty() {
+        updaters_obj.insert("declare_ai".into(), Value::Array(declare_ai));
+    } else {
+        updaters_obj.remove("declare_ai");
+    }
+    if updaters_obj.is_empty() {
+        out_map.remove(&updaters_key);
+    } else {
+        let updaters_bytes = serde_json::to_vec_pretty(&Value::Object(updaters_obj))
+            .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+        out_map.insert(updaters_key, updaters_bytes);
+    }
+
+    // instance-packager.json (PocketSync + pupdate)
+    let packager_key = format!("{new_prefix}instance-packager.json");
+    match edits
+        .instance_packager_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(txt) => {
+            let pretty = validate_json_text("instance-packager.json", txt)?;
+            out_map.insert(packager_key, pretty);
+        }
+        None => {
+            out_map.remove(&packager_key);
         }
     }
 
@@ -510,6 +833,76 @@ pub fn save_package_zip(
         let p_doc = serde_json::to_vec_pretty(&json!({ "platform": p_obj }))
             .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
         out_map.insert(format!("Platforms/{pid}.json"), p_doc);
+    }
+
+    // Optional raw Quartus .rbf -> bit-reversed .rbf_r replacement (folded Builder flow)
+    let mut raw_bitstream_sha256: Option<String> = None;
+    let mut converted_bitstream_sha256: Option<String> = None;
+    if let Some(rbf_src) = edits
+        .new_rbf_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw_bytes = builder::read_raw_bitstream(Path::new(rbf_src), known_converted)?;
+        let raw_sha = builder::sha256(&raw_bytes);
+        let converted = builder::reverse_bits(&raw_bytes);
+        let conv_sha = builder::sha256(&converted);
+        let primary_name = edits
+            .cores
+            .first()
+            .map(|c| c.filename.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("bitstream.rbf_r");
+        if edits.cores.len() <= 1 {
+            out_map.retain(|k, _| {
+                let Some(rest) = k.strip_prefix(&new_prefix) else {
+                    return true;
+                };
+                if rest.contains('/') {
+                    return true;
+                }
+                let lower = rest.to_ascii_lowercase();
+                !(lower.ends_with(".rbf_r") || lower.ends_with(".rbf"))
+            });
+        }
+        out_map.insert(format!("{new_prefix}{primary_name}"), converted);
+        raw_bitstream_sha256 = Some(raw_sha);
+        converted_bitstream_sha256 = Some(conv_sha);
+    }
+
+    // Optional extra files injected into Cores/<id>/, Assets/, or Platforms/
+    for extra in &edits.extra_files {
+        let src = extra.src.trim();
+        let dest = extra.dest.trim();
+        if src.is_empty() && dest.is_empty() {
+            continue;
+        }
+        if src.is_empty() || dest.is_empty() {
+            return Err(err_bad(
+                "Extra package files require both a source file and a destination path.",
+            ));
+        }
+        let rel = resolve_extra_dest(dest, &new_core_id)?;
+        let src_path = Path::new(src);
+        let meta = fs::metadata(src_path)
+            .map_err(|e| err_bad(format!("Extra file {}: {e}", src_path.display())))?;
+        if !meta.is_file() {
+            return Err(err_bad(format!(
+                "Extra file {} is not a file.",
+                src_path.display()
+            )));
+        }
+        if meta.len() > builder::MAX_FILE {
+            return Err(err_bad(format!(
+                "Extra file {} is {} MB, over the {} MB limit.",
+                src_path.display(),
+                meta.len() >> 20,
+                builder::MAX_FILE >> 20
+            )));
+        }
+        let bytes = fs::read(src_path)?;
+        out_map.insert(rel, bytes);
     }
 
     // Optional icon.bin replacement
@@ -568,6 +961,8 @@ pub fn save_package_zip(
         bytes: zip_bytes.len() as u64,
         sha256,
         lint,
+        raw_bitstream_sha256,
+        converted_bitstream_sha256,
     })
 }
 
@@ -607,6 +1002,11 @@ pub struct PackagePatch {
     pub video_json: Option<String>,
     pub audio_json: Option<String>,
     pub input_json: Option<String>,
+    pub variants_json: Option<String>,
+    pub updaters: Option<UpdatersMeta>,
+    pub instance_packager_json: Option<String>,
+    pub new_rbf_path: Option<String>,
+    pub extra_files: Option<Vec<builder::ExtraFile>>,
 }
 
 /// Applies non-`None` fields from `patch` onto `doc`.
@@ -700,6 +1100,29 @@ pub fn apply_patch(doc: &mut PackageDocument, patch: &PackagePatch) {
     }
     if let Some(v) = &patch.input_json {
         doc.input_json = Some(v.clone());
+    }
+    if let Some(v) = &patch.variants_json {
+        doc.variants_json = Some(v.clone());
+    }
+    if let Some(u) = &patch.updaters {
+        doc.updaters = u.clone();
+    }
+    if let Some(v) = &patch.instance_packager_json {
+        if v.trim().is_empty() {
+            doc.instance_packager_json = None;
+        } else {
+            doc.instance_packager_json = Some(v.clone());
+        }
+    }
+    if let Some(v) = &patch.new_rbf_path {
+        if v.trim().is_empty() {
+            doc.new_rbf_path = None;
+        } else {
+            doc.new_rbf_path = Some(v.clone());
+        }
+    }
+    if let Some(v) = &patch.extra_files {
+        doc.extra_files = v.clone();
     }
 }
 
@@ -921,6 +1344,8 @@ pub fn scaffold_package(
             bytes: zip_bytes.len() as u64,
             sha256: format!("{:x}", h.finalize()),
             lint,
+            raw_bitstream_sha256: None,
+            converted_bitstream_sha256: None,
         });
     }
 
@@ -945,5 +1370,7 @@ pub fn scaffold_package(
         bytes: total_bytes,
         sha256: format!("{:x}", hasher.finalize()),
         lint,
+        raw_bitstream_sha256: None,
+        converted_bitstream_sha256: None,
     })
 }

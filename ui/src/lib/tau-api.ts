@@ -26,7 +26,11 @@ import type {
   InstallPlan,
   InstallReport,
   LayoutView,
+  LearningDraft,
+  LearningPreview,
   LintReport,
+  McpClientEntry,
+  McpServerStatus,
   MountedCard,
   NextName,
   PackageDocument,
@@ -42,6 +46,12 @@ import type {
   SchemeField,
   SchemeTry,
   ScreenshotEntry,
+  SkillDocContent,
+  SkillOverviewDto,
+  SkillPrResult,
+  SkillSearchHit,
+  SkillSyncTarget,
+  SkillUpdateResult,
   SubmissionDraft,
   SubmissionResult,
   TaudReport,
@@ -50,6 +60,9 @@ import type {
 } from './types';
 
 export const getPrefs = () => invoke<Prefs>('get_prefs');
+export const setRunInBackground = (enabled: boolean) =>
+  invoke<boolean>('set_run_in_background', { enabled });
+export const hideToBackground = () => invoke<void>('hide_to_background');
 export const rememberRecentCard = (card: string) =>
   invoke<string[]>('remember_recent_card', { card });
 export const mountedCards = () => invoke<MountedCard[]>('mounted_cards');
@@ -187,6 +200,11 @@ export const pkgEditorOpen = (source: TemplateSource) =>
   invoke<PackageDocument>('pkg_editor_open', { source });
 export const pkgEditorSaveZip = (source: TemplateSource, edits: PackageDocument, destZip: string) =>
   invoke<PackageSaveResult>('pkg_editor_save_zip', { source, edits, destZip });
+export const pkgEditorSaveToBuilds = (
+  source: TemplateSource,
+  edits: PackageDocument,
+  outDir?: string | null,
+) => invoke<PackageSaveResult>('pkg_editor_save_to_builds', { source, edits, outDir: outDir ?? null });
 export const pkgEditorPreviewIcon = (sourcePath: string, fit: Fit) =>
   invoke<ImageConvertPreview>('pkg_editor_preview_icon', { sourcePath, fit });
 export const pkgEditorPreviewBanner = (sourcePath: string, fit: Fit) =>
@@ -215,3 +233,33 @@ export const githubVerifySubmissionRepo = (
 export const githubSubmitOpenfpgaCore = (draft: SubmissionDraft) =>
   invoke<SubmissionResult>('github_submit_openfpga_core', { draft });
 export const openExternalUrl = (url: string) => invoke<void>('open_external_url', { url });
+
+export const mcpServerStatus = () => invoke<McpServerStatus>('mcp_server_status');
+export const mcpServerStart = (port: number, exposeLan: boolean, autoStart: boolean) =>
+  invoke<McpServerStatus>('mcp_server_start', { port, exposeLan, autoStart });
+export const mcpServerStop = () => invoke<McpServerStatus>('mcp_server_stop');
+export const mcpServerSetAutostart = (autoStart: boolean) =>
+  invoke<McpServerStatus>('mcp_server_set_autostart', { autoStart });
+export const mcpClientsList = () => invoke<McpClientEntry[]>('mcp_clients_list');
+export const mcpClientConfigure = (clientId: string, mode: 'http' | 'stdio' | 'remove') =>
+  invoke<McpClientEntry[]>('mcp_client_configure', { clientId, mode });
+
+export const skillOverview = () => invoke<SkillOverviewDto>('skill_overview');
+export const skillReadDoc = (target: string) => invoke<SkillDocContent>('skill_read_doc', { target });
+export const skillSearch = (query: string, status?: string | null) =>
+  invoke<SkillSearchHit[]>('skill_search', { query, status: status ?? null });
+export const skillCheckUpdate = (force: boolean) =>
+  invoke<SkillUpdateResult>('skill_check_update', { force });
+export const skillSetAutoUpdate = (enabled: boolean) =>
+  invoke<SkillOverviewDto>('skill_set_auto_update', { enabled });
+export const skillSyncTarget = (targetId: string, remove: boolean) =>
+  invoke<SkillSyncTarget[]>('skill_sync_target', { targetId, remove });
+export const skillLearningsList = () => invoke<LearningDraft[]>('skill_learnings_list');
+export const skillLearningSave = (draft: LearningDraft) =>
+  invoke<LearningDraft>('skill_learning_save', { draft });
+export const skillLearningDelete = (id: string) =>
+  invoke<LearningDraft[]>('skill_learning_delete', { id });
+export const skillLearningPreview = (draft: LearningDraft) =>
+  invoke<LearningPreview>('skill_learning_preview', { draft });
+export const skillLearningSubmitPr = (id: string) =>
+  invoke<SkillPrResult>('skill_learning_submit_pr', { id });

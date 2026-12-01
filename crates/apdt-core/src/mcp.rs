@@ -13,13 +13,14 @@ use crate::{
     image_convert::{self, ImageSlot},
     inspect_card, menu_symptoms, openfpga_submit,
     package_editor::{self, PackagePatch, ScaffoldSpec},
+    skill_kb::{self, LearningDraft, LearningKind},
     taud,
 };
 use serde_json::{Map, Value, json};
 use std::{
     env, fs,
     io::{self, BufRead, Write},
-    path::Path,
+    path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -32,10 +33,17 @@ const LIBRARY_PLATFORMS_JSON: &str = include_str!("../data/library_platforms.jso
 type SubmitCallback =
     Box<dyn Fn(&openfpga_submit::SubmissionDraft) -> Result<Value, TauError> + Send + Sync>;
 
-/// Host callbacks injected by CLI/app binaries for operations requiring network access.
+/// Host callbacks and environment configuration injected by CLI/app binaries.
 #[derive(Default)]
 pub struct McpCallbacks {
     pub submit_openfpga_core: Option<SubmitCallback>,
+    pub skill_root: Option<PathBuf>,
+}
+
+fn resolve_skill_root(callbacks: Option<&McpCallbacks>) -> PathBuf {
+    callbacks
+        .and_then(|c| c.skill_root.clone())
+        .unwrap_or_else(skill_kb::default_skill_root)
 }
 
 fn unix_now() -> u64 {
@@ -214,7 +222,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_package_open",
-            "Open an openFPGA package zip, unpacked directory, or installed SD-card core and inspect metadata, framework flags, platform info, data slots, and JSON files.",
+            "Open an openFPGA package zip, unpacked directory, or installed SD-card core and inspect metadata, framework flags, platform info, data slots, official JSONs (including variants.json), updater metadata (updaters.json / instance-packager.json), and detected ecosystem signals.",
             json!({
                 "type": "object",
                 "required": ["source"],
@@ -226,7 +234,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_package_edit_save",
-            "Apply partial edits (metadata, framework flags, platform JSON, info.txt, artwork paths, data/interact/video/audio/input JSON) onto an existing package and write a linted .zip.",
+            "Apply partial edits (metadata, framework flags, platform JSON, info.txt, artwork paths, data/interact/video/audio/input/variants JSON, updaters.json, instance-packager.json) onto an existing package and write a linted .zip.",
             json!({
                 "type": "object",
                 "required": ["source", "edits", "dest_zip"],
@@ -381,6 +389,57 @@ pub fn list_tools() -> Vec<Value> {
                 }
             }),
         ),
+        tool_def(
+            "pocket_skill_search",
+            "Search the bundled & GitHub-synced analogue-pocket-dev skill references and evidence-graded KB entries (hardware-validated > source-verified > docs-verified > community-reported).",
+            json!({
+                "type": "object",
+                "required": ["query"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "status": {
+                        "type": "string",
+                        "enum": ["all", "hardware-validated", "source-verified", "docs-verified", "community-reported", "disputed", "refuted"]
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                }
+            }),
+        ),
+        tool_def(
+            "pocket_skill_read",
+            "Read SKILL.md, INDEX.md, a KB entry by ID (e.g. KB-079), or a relative file path inside the analogue-pocket-dev skill.",
+            json!({
+                "type": "object",
+                "required": ["target"],
+                "properties": {
+                    "target": { "type": "string" }
+                }
+            }),
+        ),
+        tool_def(
+            "pocket_skill_learn",
+            "Record a new evidence-graded Analogue Pocket finding or evidence update into the local /learn queue so the developer can review and open a GitHub PR to analogue-pocket-dev-skill.",
+            json!({
+                "type": "object",
+                "required": ["kind", "evidence"],
+                "properties": {
+                    "kind": { "type": "string", "enum": ["new_entry", "evidence_update"] },
+                    "target_kb_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "status": {
+                        "type": "string",
+                        "enum": ["community-reported", "docs-verified", "source-verified", "hardware-validated", "disputed", "refuted"]
+                    },
+                    "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "applies_to": { "type": "string" },
+                    "claim": { "type": "string" },
+                    "evidence": { "type": "string" },
+                    "how_to_validate": { "type": "string" },
+                    "sources": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        ),
     ]
 }
 
@@ -404,10 +463,48 @@ pub fn list_resources() -> Vec<Value> {
             "description": "Schema and URL rules matching openfpga-library/analogue-pocket/.github/ISSUE_TEMPLATE/new-core.yml.",
             "mimeType": "application/json"
         }),
+        json!({
+            "uri": "apdt://skill/analogue-pocket-dev/SKILL.md",
+            "name": "analogue-pocket-dev SKILL.md",
+            "description": "Main openFPGA / APF development reference, rules, and knowledge-base workflow.",
+            "mimeType": "text/markdown"
+        }),
+        json!({
+            "uri": "apdt://skill/analogue-pocket-dev/INDEX.md",
+            "name": "analogue-pocket-dev Knowledge Base INDEX.md",
+            "description": "Evidence-graded index of all KB-NNN claims (hardware-validated, source-verified, docs-verified, community-reported).",
+            "mimeType": "text/markdown"
+        }),
     ]
 }
 
 pub fn read_resource(uri: &str) -> Result<Value, TauError> {
+    read_resource_at(uri, None)
+}
+
+pub fn read_resource_at(uri: &str, callbacks: Option<&McpCallbacks>) -> Result<Value, TauError> {
+    if uri == "apdt://skill/analogue-pocket-dev/SKILL.md" {
+        let root = resolve_skill_root(callbacks);
+        let (_, text) = skill_kb::read_file(&root, "SKILL.md")?;
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": text
+            }]
+        }));
+    }
+    if uri == "apdt://skill/analogue-pocket-dev/INDEX.md" {
+        let root = resolve_skill_root(callbacks);
+        let (_, text) = skill_kb::read_file(&root, "INDEX.md")?;
+        return Ok(json!({
+            "contents": [{
+                "uri": uri,
+                "mimeType": "text/markdown",
+                "text": text
+            }]
+        }));
+    }
     let limits = Limits::default();
     let text = match uri {
         "apdt://specs/pocket-limits" => serde_json::to_string_pretty(&json!({
@@ -469,6 +566,14 @@ pub fn list_prompts() -> Vec<Value> {
                 { "name": "repository", "required": true }
             ]
         }),
+        json!({
+            "name": "learn-pocket-finding",
+            "description": "Gemini /learn workflow: search existing KB entries, verify evidence & leak hygiene, and save a draft PR entry via pocket_skill_learn.",
+            "arguments": [
+                { "name": "topic", "required": true },
+                { "name": "hardware_result", "required": false }
+            ]
+        }),
     ]
 }
 
@@ -494,6 +599,15 @@ pub fn get_prompt(name: &str, args: &Value) -> Result<Value, TauError> {
              4. Only call `pocket_openfpga_submit` with `confirm: true` after explicit user confirmation.",
             get("package_path"),
             get("repository"),
+        ),
+        "learn-pocket-finding" => format!(
+            "Capture a new verified learning for `analogue-pocket-dev` (/learn workflow):\n\
+             1. Call `pocket_skill_search` for `{}` to check if a `KB-NNN` entry already exists.\n\
+             2. Ensure zero project-private identifiers leak into public notes and classify confidence conservatively (`community-reported` vs `hardware-validated`).\n\
+             3. Call `pocket_skill_learn` (with `{}` observation details if provided) using `evidence_update` for an existing KB or `new_entry` for a new finding.\n\
+             4. Tell the developer the draft is ready in `MCP & Skill → Learn & Pull Requests` to review and open a PR.",
+            get("topic"),
+            get("hardware_result"),
         ),
         other => {
             return Err(TauError::e(
@@ -785,6 +899,74 @@ fn call_tool_inner(
             let res = submit_fn(&draft)?;
             json_tool_ok(&res)
         }
+        "pocket_skill_search" => {
+            let root = resolve_skill_root(callbacks);
+            let query = req_str(args, "query")?;
+            let status = opt_str(args, "status");
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|n| usize::try_from(n).unwrap_or(15))
+                .unwrap_or(15);
+            let hits = skill_kb::search(&root, query, status, limit)?;
+            json_tool_ok(&hits)
+        }
+        "pocket_skill_read" => {
+            let root = resolve_skill_root(callbacks);
+            let target = req_str(args, "target")?;
+            let (path, content) = skill_kb::read_file(&root, target)?;
+            json_tool_ok(&json!({ "path": path, "content": content }))
+        }
+        "pocket_skill_learn" => {
+            let root = resolve_skill_root(callbacks);
+            let kind = match req_str(args, "kind")? {
+                "evidence_update" => LearningKind::EvidenceUpdate,
+                _ => LearningKind::NewEntry,
+            };
+            let str_vec = |k: &str| -> Vec<String> {
+                args.get(k)
+                    .and_then(Value::as_array)
+                    .map(|xs| {
+                        xs.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let draft = LearningDraft {
+                id: String::new(),
+                kind,
+                target_kb_id: opt_str(args, "target_kb_id").map(str::to_string),
+                title: opt_str(args, "title").unwrap_or_default().to_string(),
+                status: opt_str(args, "status")
+                    .unwrap_or("community-reported")
+                    .to_string(),
+                confidence: opt_str(args, "confidence").unwrap_or("low").to_string(),
+                tags: str_vec("tags"),
+                applies_to: opt_str(args, "applies_to").unwrap_or_default().to_string(),
+                claim: opt_str(args, "claim").unwrap_or_default().to_string(),
+                evidence: req_str(args, "evidence")?.to_string(),
+                how_to_validate: opt_str(args, "how_to_validate")
+                    .unwrap_or_default()
+                    .to_string(),
+                sources: str_vec("sources"),
+                created_at: unix_now(),
+                created_by: "mcp-agent".to_string(),
+                pr_url: None,
+                pr_number: None,
+                assigned_kb_id: None,
+            };
+            let saved = skill_kb::save_learning(&root, draft)?;
+            let (rel_path, preview_markdown) = skill_kb::preview_learning_markdown(&root, &saved)?;
+            json_tool_ok(&json!({
+                "draft": saved,
+                "target_path": rel_path,
+                "markdown_preview": preview_markdown,
+            }))
+        }
         other => Err(TauError::e(
             ErrorCode::InvalidPathReference,
             format!("unknown MCP tool '{other}'"),
@@ -862,7 +1044,7 @@ pub fn handle_message(msg: &Value, callbacks: Option<&McpCallbacks>) -> Option<V
                 .get("uri")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            match read_resource(uri) {
+            match read_resource_at(uri, callbacks) {
                 Ok(v) => rpc_ok(req_id, v),
                 Err(e) => rpc_err(req_id, -32602, e.to_string()),
             }

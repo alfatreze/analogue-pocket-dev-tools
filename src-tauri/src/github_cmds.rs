@@ -12,7 +12,12 @@ use apdt_core::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::{env, path::PathBuf, process::Command, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+    time::Duration,
+};
 
 const USER_AGENT: &str = "analogue-pocket-dev-tools/0.1";
 
@@ -72,8 +77,25 @@ fn err(code: ErrorCode, msg: impl Into<String>) -> TauError {
     }
 }
 
-fn auth_dir(app: &tauri::AppHandle) -> PathBuf {
+pub(crate) fn auth_dir(app: &tauri::AppHandle) -> PathBuf {
     config_dir(app).unwrap_or_else(|_| github_oauth::default_config_dir())
+}
+
+pub(crate) fn resolve_token(app: &tauri::AppHandle) -> Option<String> {
+    if let Some(saved) = github_oauth::read_stored_auth(&auth_dir(app))
+        && !saved.token.trim().is_empty()
+    {
+        return Some(saved.token);
+    }
+    if let Ok(out) = Command::new("gh").args(["auth", "token"]).output()
+        && out.status.success()
+    {
+        let tok = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !tok.is_empty() {
+            return Some(tok);
+        }
+    }
+    None
 }
 
 fn resolve_oauth_client_id(
@@ -91,7 +113,7 @@ fn resolve_oauth_client_id(
     )
 }
 
-fn http_agent() -> ureq::Agent {
+pub(crate) fn http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_global(Some(Duration::from_secs(20)))
@@ -99,7 +121,7 @@ fn http_agent() -> ureq::Agent {
         .new_agent()
 }
 
-fn github_get_json(url: &str, token: Option<&str>) -> Result<Value, TauError> {
+pub(crate) fn github_get_json(url: &str, token: Option<&str>) -> Result<Value, TauError> {
     let agent = http_agent();
     let mut req = agent
         .get(url)
@@ -119,7 +141,7 @@ fn github_get_json(url: &str, token: Option<&str>) -> Result<Value, TauError> {
     serde_json::from_str(&body).map_err(|e| err(ErrorCode::Json, e.to_string()))
 }
 
-fn post_json_bytes(
+pub(crate) fn post_json_bytes(
     url: &str,
     accept: &str,
     token: Option<&str>,
@@ -140,6 +162,25 @@ fn post_json_bytes(
     let mut resp = req
         .send(&raw)
         .map_err(|e| err(ErrorCode::Io, format!("GitHub POST failed: {e}")))?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| err(ErrorCode::Io, e.to_string()))?;
+    serde_json::from_str(&body).map_err(|e| err(ErrorCode::Json, e.to_string()))
+}
+
+pub(crate) fn put_json_bytes(url: &str, token: &str, payload: Value) -> Result<Value, TauError> {
+    let agent = http_agent();
+    let raw = serde_json::to_vec(&payload).map_err(|e| err(ErrorCode::Json, e.to_string()))?;
+    let mut resp = agent
+        .put(url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .header("Authorization", &format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .send(&raw)
+        .map_err(|e| err(ErrorCode::Io, format!("GitHub PUT failed: {e}")))?;
     let body = resp
         .body_mut()
         .read_to_string()
@@ -501,14 +542,13 @@ pub fn github_verify_submission_repo(
     })
 }
 
-#[tauri::command(async)]
-pub fn github_submit_openfpga_core(
-    app: tauri::AppHandle,
-    draft: SubmissionDraft,
+pub(crate) fn submit_openfpga_core_from_dir(
+    dir: &Path,
+    draft: &SubmissionDraft,
 ) -> Result<SubmissionResult, TauError> {
-    let (title, body) = openfpga_submit::format_new_core_issue(&draft)?;
+    let (title, body) = openfpga_submit::format_new_core_issue(draft)?;
 
-    if let Some(saved) = github_oauth::read_stored_auth(&auth_dir(&app)) {
+    if let Some(saved) = github_oauth::read_stored_auth(dir) {
         let v = post_json_bytes(
             &format!("https://api.github.com/repos/{LIBRARY_REPO}/issues"),
             "application/vnd.github+json",
@@ -568,6 +608,14 @@ pub fn github_submit_openfpga_core(
         ErrorCode::InstallRefused,
         "No GitHub account linked yet. Sign in with GitHub OAuth, gh CLI, a Personal Access Token, or use the pre-filled browser button.",
     ))
+}
+
+#[tauri::command(async)]
+pub fn github_submit_openfpga_core(
+    app: tauri::AppHandle,
+    draft: SubmissionDraft,
+) -> Result<SubmissionResult, TauError> {
+    submit_openfpga_core_from_dir(&auth_dir(&app), &draft)
 }
 
 #[tauri::command(async)]

@@ -10,10 +10,20 @@ pub struct MountedCard {
 }
 
 fn looks_like_pocket_card(root: &Path) -> bool {
-    root.is_dir()
-        && (root.join("Cores").is_dir()
-            || root.join("Assets").is_dir()
-            || root.join("Platforms").is_dir())
+    if !root.is_dir() {
+        return false;
+    }
+    if std::fs::canonicalize(root).is_ok_and(|c| c == Path::new("/")) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        matches!(name.as_ref(), "Cores" | "Assets" | "Platforms") && entry.path().is_dir()
+    })
 }
 
 fn push_if_pocket(out: &mut Vec<MountedCard>, dir: &Path) {
@@ -64,6 +74,12 @@ pub fn discover_mounted_cards() -> Vec<MountedCard> {
             if let Ok(entries) = std::fs::read_dir(parent) {
                 for entry in entries.flatten() {
                     let p = entry.path();
+                    if cfg!(target_os = "macos")
+                        && p.is_symlink()
+                        && std::fs::canonicalize(&p).is_ok_and(|c| c == Path::new("/"))
+                    {
+                        continue;
+                    }
                     if p.is_dir() {
                         push_if_pocket(&mut out, &p);
                     }

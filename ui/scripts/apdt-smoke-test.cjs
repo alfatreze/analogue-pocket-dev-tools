@@ -39,6 +39,43 @@ const ok = (msg) => {
   await p.locator('#pe-title').waitFor({ state: 'visible' });
   ok('Package Editor loads as the initial view');
 
+  // Verify redesigned 6-item sidebar navigation (no Builder or Results), live MCP dot, Background toggle, and Card Role switcher
+  const nav = p.getByRole('navigation', { name: 'Main' });
+  const navLabels = (await nav.locator('button').allInnerTexts()).map((s) => s.trim());
+  assert.deepEqual(navLabels, [
+    'Package Editor',
+    'Image Converter',
+    'Builds',
+    'Check',
+    'Diagnostics',
+    'MCP & Skill',
+  ]);
+  assert.ok(!navLabels.includes('Builder') && !navLabels.includes('Results'), 'Builder and Results must not appear in sidebar nav');
+  await p.locator('#sidebar .nav-live-dot').waitFor({ state: 'visible' });
+  ok('Sidebar shows 6-item nav without Builder/Results and displays live MCP dot');
+
+  // Background On/Off toggle in sidebar footer
+  const bgBtn = p.locator('#sidebar .sb-foot').getByRole('button', { name: /^Background: / });
+  assert.equal((await bgBtn.innerText()).trim(), 'Background: On');
+  await bgBtn.click();
+  assert.equal((await bgBtn.innerText()).trim(), 'Background: Off');
+  await bgBtn.click();
+  assert.equal((await bgBtn.innerText()).trim(), 'Background: On');
+  ok('Sidebar footer Background: On/Off toggle updates cleanly');
+
+  // Card Role (Real Card / Test Card) inside Sidebar Card Switcher popover
+  const switchBtn = p.locator('#sidebar').getByRole('button', { name: 'Switch card' });
+  await switchBtn.click();
+  const switcherPanel = p.locator('#sidebar .switcher-panel');
+  await switcherPanel.waitFor({ state: 'visible' });
+  await switcherPanel.getByRole('button', { name: 'Real Card', exact: true }).click();
+  assert.match(await switchBtn.innerText(), /Real card/);
+  await switcherPanel.getByRole('button', { name: 'Test Card', exact: true }).click();
+  assert.match(await switchBtn.innerText(), /Test card/);
+  await switchBtn.click();
+  await switcherPanel.waitFor({ state: 'hidden' });
+  ok('Sidebar Card Switcher popover toggles Real Card / Test Card role');
+
   // Provide deterministic responses for Tauri plugin-dialog open/save in browser dev mode.
   await p.evaluate(() => {
     const tauri = window.__TAURI_INTERNALS__;
@@ -60,15 +97,126 @@ const ok = (msg) => {
   assert.match(await preview.innerText(), /ExampleCore/);
   ok('opens mock core package zip into Package Editor with live card preview');
 
-  // Edit Shortname and Description, verify live preview updates
+  // Verify Save/Revert controls live in .pe-tabbar .pe-tabbar-acts and preview has no .pe-preview-head or heading
+  const tabbarActs = p.locator('.pe-tabbar .pe-tabbar-acts');
+  assert.equal(await tabbarActs.getByRole('button', { name: /Save \.zip/ }).count(), 1);
+  assert.equal(await preview.locator('.pe-preview-head').count(), 0);
+  assert.equal(await preview.getByText('openFPGA Library Card Preview', { exact: false }).count(), 0);
+  ok('Save/Export controls sit in .pe-tabbar top-right row without .pe-preview-head heading in preview');
+
+  // Verify redesigned openFPGA Library .lib-card structure and unclipped .pe-preview-pane
+  const libCard = preview.locator('.lib-card');
+  await libCard.waitFor({ state: 'visible' });
+  for (const sel of ['.lib-banner', '.lib-title', '.lib-author', '.lib-cat', '.lib-footer']) {
+    await libCard.locator(sel).waitFor({ state: 'visible' });
+  }
+  const footerBtns = libCard.locator('.lib-footer .lib-btn-group button');
+  assert.equal(await footerBtns.count(), 3);
+  assert.deepEqual(
+    await footerBtns.evaluateAll((els) => els.map((el) => el.getAttribute('aria-label'))),
+    ['Open source repository', 'Sponsor links preview', 'Download or save package zip'],
+  );
+  const verDateText = (await libCard.locator('.lib-footer .lib-ver-date').innerText()).trim();
+  assert.match(verDateText, /\d+\.\d+\.\d+/);
+  assert.match(verDateText, /\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/);
+  assert.ok(!/Updated \d{4}-\d{2}-\d{2}/.test(verDateText), `Unexpected raw Updated date in: ${verDateText}`);
+
+  const previewStyle = await preview.evaluate((el) => {
+    const cs = getComputedStyle(el);
+    return { position: cs.position, maxHeight: cs.maxHeight, overflowY: cs.overflowY };
+  });
+  assert.notEqual(previewStyle.position, 'sticky', 'Preview pane must not use position: sticky');
+  assert.equal(previewStyle.maxHeight, 'none', 'Preview pane must not have max-height clipping');
+  assert.notEqual(previewStyle.overflowY, 'auto', 'Preview pane must not clip with overflow-y: auto');
+  assert.equal(await libCard.locator('.lib-footer').isVisible(), true);
+  ok('openFPGA Library .lib-card renders banner, title, author, category, 3 footer actions, formatted version/date, and unclipped pane');
+
+  // Verify Package Editor tabs render svg.tab-ic icons alongside labels
+  const peTablist = p.getByRole('tablist', { name: 'Package editor sections' });
+  const peTabs = peTablist.getByRole('tab');
+  const peTabCount = await peTabs.count();
+  assert.equal(peTabCount, 6);
+  for (let i = 0; i < peTabCount; i++) {
+    const tab = peTabs.nth(i);
+    assert.equal(await tab.locator('svg.tab-ic').count(), 1, `Expected svg.tab-ic in Package Editor tab ${i}`);
+    assert.equal(await tab.locator('.tab-label').count(), 1, `Expected .tab-label in Package Editor tab ${i}`);
+  }
+  ok('Package Editor tabs render svg.tab-ic icons alongside tab labels');
+
+  // Edit Shortname to MyPocketCore, verify Unsaved badge & sidebar .nav-dirty-dot persist across navigation
+  const peNavBtn = nav.locator('button', { hasText: 'Package Editor' });
+  await p.getByLabel(/Shortname/).fill('MyPocketCore');
+  await tabbarActs.getByText('Unsaved', { exact: true }).waitFor({ state: 'visible' });
+  await peNavBtn.locator('.nav-dirty-dot').waitFor({ state: 'visible' });
+
+  await nav.getByRole('button', { name: 'Builds', exact: true }).click();
+  await p.locator('#builds-title').waitFor({ state: 'visible' });
+  await peNavBtn.locator('.nav-dirty-dot').waitFor({ state: 'visible' });
+
+  await peNavBtn.click();
+  await p.locator('#pe-title').waitFor({ state: 'visible' });
+  assert.equal(await p.getByLabel(/Shortname/).inputValue(), 'MyPocketCore');
+  await tabbarActs.getByText('Unsaved', { exact: true }).waitFor({ state: 'visible' });
+  await peNavBtn.locator('.nav-dirty-dot').waitFor({ state: 'visible' });
+  ok('Package Editor preserves Shortname, Unsaved badge, and .nav-dirty-dot across sidebar navigation');
+
+  // Unsaved-edits guards (role="alertdialog"): Cancel keeps edits, Revert confirms Discard Changes, Discard & Switch loads new core
+  const cardSelect = p.getByLabel('Open core from SD card');
+  await cardSelect.selectOption('spiritualized.GBA');
+  const guardModal = p.getByRole('alertdialog');
+  await guardModal.waitFor({ state: 'visible' });
+  assert.ok((await guardModal.innerText()).includes('Unsaved edits on current core'));
+  const switchGuardBtns = (await guardModal.locator('.pe-guard-acts button').allInnerTexts()).map((s) => s.trim());
+  assert.deepEqual(switchGuardBtns, ['Discard & Switch', 'Cancel', 'Save .zip & Switch']);
+  const isCancelFocused = await guardModal
+    .getByRole('button', { name: 'Cancel', exact: true })
+    .evaluate((el) => el === document.activeElement);
+  assert.equal(isCancelFocused, true, 'Expected Cancel button to receive autofocus in switch guard');
+
+  await guardModal.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await guardModal.waitFor({ state: 'hidden' });
+  assert.equal(await p.getByLabel(/Shortname/).inputValue(), 'MyPocketCore');
+
+  await tabbarActs.getByRole('button', { name: 'Revert', exact: true }).click();
+  await guardModal.waitFor({ state: 'visible' });
+  assert.ok((await guardModal.innerText()).includes('Discard unsaved edits?'));
+  const revertGuardBtns = (await guardModal.locator('.pe-guard-acts button').allInnerTexts()).map((s) => s.trim());
+  assert.deepEqual(revertGuardBtns, ['Discard Changes', 'Cancel']);
+
+  await guardModal.getByRole('button', { name: 'Discard Changes', exact: true }).click();
+  await guardModal.waitFor({ state: 'hidden' });
+  assert.equal(await p.getByLabel(/Shortname/).inputValue(), 'ExampleCore');
+  await tabbarActs.getByText('Unsaved', { exact: true }).waitFor({ state: 'hidden' });
+  await tabbarActs.getByRole('button', { name: 'Revert', exact: true }).waitFor({ state: 'hidden' });
+  await peNavBtn.locator('.nav-dirty-dot').waitFor({ state: 'hidden' });
+
+  await p.getByLabel(/Shortname/).fill('DirtyBeforeSwitch');
+  await tabbarActs.getByText('Unsaved', { exact: true }).waitFor({ state: 'visible' });
+  await cardSelect.selectOption('spiritualized.GBA');
+  await guardModal.waitFor({ state: 'visible' });
+  await guardModal.getByRole('button', { name: 'Discard & Switch', exact: true }).click();
+  await guardModal.waitFor({ state: 'hidden' });
+  assert.equal(await cardSelect.inputValue(), 'spiritualized.GBA');
+  await tabbarActs.getByText('Unsaved', { exact: true }).waitFor({ state: 'hidden' });
+  await peNavBtn.locator('.nav-dirty-dot').waitFor({ state: 'hidden' });
+  assert.equal(await p.getByLabel(/Shortname/).inputValue(), 'ExampleCore');
+  ok('Unsaved-edits guards protect switching cores and reverting changes cleanly');
+
+  // Re-load mock package zip and apply edits for downstream Card Preview & tab checks
+  await p.locator('input[placeholder="/path/to/core-package.zip or unpacked folder"]').fill('/tmp/developer.ExampleCore.zip');
+  await p.locator('.pe-src-input').getByRole('button', { name: 'Load', exact: true }).click();
+  assert.equal(await cardSelect.inputValue(), '');
+
   await p.getByLabel(/Shortname/).fill('MyPocketCore');
   await p.getByLabel(/Description/).fill('Fast edited Pocket FPGA core');
   const previewTextAfterMeta = await preview.innerText();
   assert.ok(previewTextAfterMeta.includes('MyPocketCore'), 'Preview shortname updated');
   assert.ok(previewTextAfterMeta.includes('Fast edited Pocket FPGA core'), 'Preview description updated');
-  ok('editing Shortname and Description live-updates the openFPGA Library Card Preview');
+  assert.equal((await preview.locator('.pe-preview-meta .lib-meta code').innerText()).trim(), 'developer.MyPocketCore');
+  assert.equal((await preview.locator('.lib-card .lib-desc').innerText()).trim(), 'Fast edited Pocket FPGA core');
+  ok('editing Shortname and Description live-updates .pe-preview-meta and .lib-desc in preview');
 
-  // Switch to Hardware tab and toggle Analogue Dock supported
+  // Switch to Hardware tab: verify Analogue Dock, raw .rbf replacement, and Extra Package Files
   await p.getByRole('tab', { name: 'Hardware' }).click();
   const dockCheckbox = p.getByLabel('Analogue Dock supported');
   assert.equal(await dockCheckbox.isChecked(), true);
@@ -76,16 +224,12 @@ const ok = (msg) => {
   assert.equal(await preview.locator('.lib-chips').getByText('Dock', { exact: true }).count(), 0);
   await dockCheckbox.check();
   assert.equal(await preview.locator('.lib-chips').getByText('Dock', { exact: true }).count(), 1);
-  ok('toggling Analogue Dock supported live-updates the Dock badge in Card Preview');
 
-  // Save Package .zip...
-  await preview.getByRole('button', { name: /Save Package \.zip/ }).click();
-  const savedBanner = preview.locator('.pe-saved');
-  await savedBanner.waitFor({ state: 'visible' });
-  const savedText = await savedBanner.innerText();
-  assert.ok(savedText.includes('developer.MyPocketCore'), `Expected saved core id, got: ${savedText}`);
-  assert.ok(savedText.includes('passes Pocket pre-flight checks'), `Expected clean lint pass, got: ${savedText}`);
-  ok('Save Package .zip saves and displays clean lint summary');
+  await p.locator('#pe-raw-rbf').fill('/tmp/output_files/core.rbf');
+  await p.getByRole('button', { name: 'Add file', exact: true }).click();
+  await p.getByLabel('Source path for extra file 1').fill('/tmp/fw.bin');
+  await p.getByLabel('Package destination for extra file 1').fill('Cores/{id}/fw.bin');
+  ok('Hardware tab supports Dock toggle, raw .rbf replacement, and Extra Package Files');
 
   // Switch to Artwork tab
   await p.getByRole('tab', { name: 'Artwork' }).click();
@@ -93,12 +237,68 @@ const ok = (msg) => {
   await p.locator('img[alt="Platform monochrome banner"]').waitFor({ state: 'visible' });
   ok('Artwork tab renders 36x36 core icon and 521x165 platform banner previews');
 
-  // Switch to Submit to openFPGA Library tab
-  await p.getByRole('tab', { name: 'Submit to openFPGA Library' }).click();
+  // Switch to Updaters & Ecosystem tab and exercise updaters.json, instance-packager.json & live Card Preview
+  await p.getByRole('tab', { name: 'Updaters & Ecosystem' }).click();
+  await p.getByPlaceholder('e.g. beta.bin or coinop.key (resolved in Licenses/)').fill('coinop.key');
+  await p.getByPlaceholder('e.g. Claude, Copilot, Codex').fill('Claude');
+  await p.getByRole('button', { name: 'Add AI Tool', exact: true }).click();
+  await p.getByRole('button', { name: '+ jotego-analogizer-config', exact: true }).click();
+  await p.getByRole('button', { name: 'Add previous ID', exact: true }).click();
+  await p.getByLabel('Previous author').fill('olddev');
+  await p.getByLabel('Previous shortname').fill('OldCore');
+  await p.getByRole('button', { name: 'Create starter instance-packager.json', exact: true }).click();
+  await p.locator('textarea.pe-code').waitFor({ state: 'visible' });
+
+  const previewChipsText = await preview.locator('.lib-chips').innerText();
+  assert.ok(previewChipsText.includes('License: coinop.key'), `Expected License chip, got: ${previewChipsText}`);
+  assert.ok(previewChipsText.includes('AI: Claude'), `Expected AI chip, got: ${previewChipsText}`);
+  assert.ok(previewChipsText.includes('1 plugin'), `Expected plugin count chip, got: ${previewChipsText}`);
+  assert.ok(previewChipsText.includes('Instance Packager'), `Expected Instance Packager chip, got: ${previewChipsText}`);
+  const replacesText = await preview.locator('.lib-replaces').innerText();
+  assert.ok(replacesText.includes('Replaces: olddev.OldCore'), `Expected Replaces line, got: ${replacesText}`);
+  ok('Updaters & Ecosystem tab updates Card Preview with license, AI, plugin, Instance Packager, and Replaces chips');
+
+  // Switch to Advanced JSON & Files tab and verify .pe-json-nav -> variants.json + All files provenance badges
+  await p.getByRole('tab', { name: 'Advanced JSON & Files' }).click();
+  const jsonNav = p.locator('.pe-json-nav');
+  await jsonNav.waitFor({ state: 'visible' });
+  await jsonNav.getByRole('button', { name: /variants\.json/ }).click();
+  const variantsTextarea = p.locator('#pe-json-variants_json');
+  await variantsTextarea.waitFor({ state: 'visible' });
+  assert.ok((await variantsTextarea.inputValue()).includes('APF_VER_1'), 'Expected variants.json JSON content');
+  await jsonNav.getByRole('button', { name: /All files/ }).click();
+  const coreEntryText = await p.locator('.pe-files li', { hasText: 'core.json' }).innerText();
+  assert.ok(coreEntryText.includes('Analogue OS'), `Expected Analogue OS provenance badge, got: ${coreEntryText}`);
+  assert.ok(coreEntryText.includes('openFPGA Library'), `Expected openFPGA Library provenance badge, got: ${coreEntryText}`);
+  assert.ok(coreEntryText.includes('PocketSync'), `Expected PocketSync provenance badge, got: ${coreEntryText}`);
+  assert.ok(coreEntryText.includes('pupdate'), `Expected pupdate provenance badge, got: ${coreEntryText}`);
+  assert.ok(coreEntryText.includes('Tau Omega'), `Expected Tau Omega provenance badge, got: ${coreEntryText}`);
+  ok('Advanced JSON & Files tab uses .pe-json-nav for variants.json and All files provenance badges');
+
+  // Switch to Export tab
+  await p.getByRole('tab', { name: 'Export', exact: true }).click();
+  const savedBanner = p.locator('.pe-panel .pe-saved');
+  assert.equal(await savedBanner.count(), 0, 'Saved banner should not appear before saving/exporting');
+
+  await p.getByRole('button', { name: 'Save Package .zip…', exact: true }).click();
+  await savedBanner.waitFor({ state: 'visible' });
+  const savedText = await savedBanner.innerText();
+  assert.ok(savedText.includes('developer.MyPocketCore'), `Expected saved core id, got: ${savedText}`);
+  assert.ok(savedText.includes('passes Pocket pre-flight checks'), `Expected clean lint pass, got: ${savedText}`);
+  await tabbarActs.getByText('Unsaved', { exact: true }).waitFor({ state: 'hidden' });
+  await peNavBtn.locator('.nav-dirty-dot').waitFor({ state: 'hidden' });
+  assert.equal(await savedBanner.getByRole('button', { name: 'Show in Builds', exact: true }).count(), 0);
+  ok('Export tab Save Package .zip… saves package, displays clean lint summary, and clears dirty state');
+
+  await p.getByRole('button', { name: 'Export to Builds', exact: true }).click();
+  await savedBanner.getByRole('button', { name: 'Show in Builds', exact: true }).waitFor({ state: 'visible' });
+  assert.ok((await savedBanner.innerText()).includes('/tmp/pocket-builds/developer.MyPocketCore_1.0.0.zip'));
+  ok('Export tab Export to Builds exports package and reveals Show in Builds');
+
   const ghCard = p.getByRole('region', { name: 'GitHub Account Link' });
   await ghCard.waitFor({ state: 'visible' });
   assert.ok((await ghCard.innerText()).includes('@developer'), 'Expected linked @developer account');
-  ok('Submit tab shows linked @developer GitHub account');
+  ok('Export tab shows linked @developer GitHub account');
 
   await p.getByRole('button', { name: 'Verify Repo & Release' }).click();
   const verifyBox = p.locator('.pe-verify');
@@ -134,22 +334,13 @@ const ok = (msg) => {
   await ghCard.getByRole('button', { name: 'Sign in with GitHub (OAuth)' }).waitFor({ state: 'visible' });
   ok('Disconnect clears linked account and reveals Sign in with GitHub (OAuth) CTA');
 
-  // Sidebar MCP Server modal
-  await p.locator('#sidebar').getByRole('button', { name: 'MCP Server', exact: true }).click();
-  const mcpDialog = p.getByRole('dialog', { name: 'Built-in MCP Server (apdt mcp)' });
-  await mcpDialog.waitFor({ state: 'visible' });
-  const mcpJson = JSON.parse(await mcpDialog.locator('.mcp-code').innerText());
-  assert.deepEqual(mcpJson.mcpServers['analogue-pocket-dev-tools'], { command: 'apdt', args: ['mcp'] });
-  await mcpDialog.locator('footer').getByRole('button', { name: 'Close' }).click();
-  await mcpDialog.waitFor({ state: 'hidden' });
-  ok('Sidebar MCP Server button opens MCP config modal with apdt mcp JSON and closes cleanly');
-
   // Navigate to Image Converter and test both mode tabs
-  const nav = p.getByRole('navigation', { name: 'Main' });
   await nav.getByRole('button', { name: 'Image Converter', exact: true }).click();
   await p.locator('#conv-title').waitFor({ state: 'visible' });
-  const icTabs = await p.getByRole('tablist', { name: 'Image converter mode' }).getByRole('tab').allInnerTexts();
+  const icTablist = p.getByRole('tablist', { name: 'Image converter mode' });
+  const icTabs = (await icTablist.getByRole('tab').allInnerTexts()).map((s) => s.trim());
   assert.deepEqual(icTabs, ['PNG / JPEG → Pocket .bin', 'Inspect & Export .bin → PNG']);
+  assert.equal(await icTablist.locator('[role="tab"] svg.tab-ic').count(), 2);
   await p.locator('input[placeholder="/path/to/artwork.png"]').fill('/tmp/sample.png');
   await p.locator('input[placeholder="/path/to/artwork.png"]').dispatchEvent('change');
   await p.locator('img[alt="Converted Analogue Pocket monochrome preview"]').waitFor({ state: 'visible' });
@@ -159,33 +350,94 @@ const ok = (msg) => {
   await p.locator('img[alt="Decoded Analogue Pocket .bin output"]').waitFor({ state: 'visible' });
   ok('Image Converter renders both encode and inspect/export tabs cleanly');
 
-  // Navigate through Builder, Builds, Check, Results
+  // Navigate through Builds and Check
   for (const [label, titleId] of [
-    ['Builder', '#builder-title'],
     ['Builds', '#builds-title'],
     ['Check', '#check-title'],
-    ['Results', '#results-title'],
   ]) {
     await nav.getByRole('button', { name: label, exact: true }).click();
     await p.locator(titleId).waitFor({ state: 'visible' });
   }
-  ok('Builder, Builds, Check, and Results views navigate and render cleanly');
+  ok('Builds and Check views navigate and render cleanly');
 
-  // Navigate to Diagnostics and check all 4 tabs
+  // Unified Diagnostics view: verify 4 tabs + Screenshot Decoder telemetry
   await nav.getByRole('button', { name: 'Diagnostics', exact: true }).click();
   await p.locator('#diag-title').waitFor({ state: 'visible' });
-  const diagTabs = await p.getByRole('tablist', { name: 'Diagnostics tools' }).getByRole('tab').allInnerTexts();
+  const diagTablist = p.getByRole('tablist', { name: 'Diagnostics workspaces' });
+  const diagTabs = (await diagTablist.getByRole('tab').allInnerTexts()).map((s) => s.trim());
   assert.deepEqual(diagTabs, [
-    'Diagnostics Bundle',
-    'Persisted Settings',
-    'Screenshot QR / TPG Decoder',
-    'Card Role',
+    'Check Runs',
+    'Screenshot Decoder',
+    'Run Notes',
+    'Card & Settings',
   ]);
-  for (const tabLabel of diagTabs) {
-    await p.getByRole('tab', { name: tabLabel }).click();
-    await p.locator('.dg-card').waitFor({ state: 'visible' });
-  }
-  ok('Diagnostics view renders all 4 tabs cleanly');
+  assert.equal(await diagTablist.locator('[role="tab"] svg.tab-ic').count(), 4);
+  await p.getByRole('tab', { name: 'Run Notes' }).click();
+  await p.locator('.dg-panel').waitFor({ state: 'visible' });
+  await p.getByRole('tab', { name: 'Card & Settings' }).click();
+  await p.getByRole('button', { name: 'Read Card Diagnostics' }).waitFor({ state: 'visible' });
+
+  await p.getByRole('tab', { name: 'Screenshot Decoder' }).click();
+  const shotBtn = p.locator('.dg-shot-list').getByRole('button', { name: /20261201_114847\.png/ });
+  await shotBtn.waitFor({ state: 'visible' });
+  await shotBtn.click();
+  const decDetail = p.locator('.dg-dec-detail');
+  await decDetail.locator('.rd').waitFor({ state: 'visible' });
+  const decText = await decDetail.innerText();
+  assert.ok(decText.includes('Player / Info Report'), `Expected Player / Info Report, got: ${decText}`);
+  assert.ok(decText.includes('Sunset Bridge.flac'), `Expected Sunset Bridge.flac, got: ${decText}`);
+  assert.ok(decText.includes('FLAC 44.1 kHz / 16-bit'), `Expected FLAC codec row, got: ${decText}`);
+  assert.ok(decText.includes('0.9.4'), `Expected firmware 0.9.4, got: ${decText}`);
+  assert.ok(!decText.includes('0 tests'), 'Player / Info Report must never render "0 tests"');
+  ok('Unified Diagnostics view renders all 4 tabs and decodes Screenshot Decoder telemetry cleanly');
+
+  // Navigate to MCP & Skill view and exercise all 3 tabs
+  await nav.getByRole('button', { name: 'MCP & Skill', exact: true }).click();
+  await p.locator('#mcp-title').waitFor({ state: 'visible' });
+
+  // 1. Exposed MCP Server tab
+  await p.getByRole('tab', { name: /Exposed MCP Server/ }).waitFor({ state: 'visible' });
+  await p.getByRole('button', { name: 'Hide to Tray', exact: true }).click();
+  await p.getByRole('button', { name: 'Stop Server', exact: true }).click();
+  await p.getByRole('button', { name: 'Start Exposed Server', exact: true }).waitFor({ state: 'visible' });
+  await p.locator('#sidebar .nav-live-dot').waitFor({ state: 'hidden' });
+  await p.getByRole('button', { name: 'Start Exposed Server', exact: true }).click();
+  await p.getByRole('button', { name: 'Stop Server', exact: true }).waitFor({ state: 'visible' });
+  await p.locator('#sidebar .nav-live-dot').waitFor({ state: 'visible' });
+
+  await p.locator('.ms-list').first().getByRole('button', { name: 'Connect (HTTP)', exact: true }).first().click();
+  await p.locator('.ms-list').first().getByText('Connected (HTTP)', { exact: true }).first().waitFor({ state: 'visible' });
+  ok('MCP & Skill Exposed MCP Server tab toggles server, Hide to Tray, and Connect (HTTP)');
+
+  // 2. Skill & Knowledge Base tab
+  await p.getByRole('tab', { name: /Skill & Knowledge Base/ }).click();
+  await p.getByRole('button', { name: 'Check for Updates', exact: true }).click();
+  await p.locator('.ms-ok', { hasText: 'Updated to commit' }).waitFor({ state: 'visible' });
+  await p.getByLabel('Search skill knowledge base').fill('interact');
+  await p.getByLabel('Filter KB trust status').selectOption('hardware-validated');
+  const kb79Btn = p.locator('.ms-doc-list').getByRole('button', { name: /KB-079/ });
+  await kb79Btn.waitFor({ state: 'visible' });
+  await kb79Btn.click();
+  const readerText = await p.locator('.ms-doc-reader').innerText();
+  assert.ok(readerText.includes('KB-079'), 'Expected KB-079 in doc reader');
+  assert.ok(readerText.includes('Analogue Pocket silently caps Interact UI variables.'), 'Expected KB-079 markdown body');
+  ok('MCP & Skill Knowledge Base tab checks updates, filters KB entries, and reads KB-079');
+
+  // 3. Learn & Pull Requests tab
+  await p.getByRole('tab', { name: /Learn & Pull Requests/ }).click();
+  await p.getByLabel('Entry Title').fill('SDRAM clock phase margin check');
+  await p.getByLabel('Claim').fill('Shifting SDRAM clock by -2.5ns eliminates read errors at 133 MHz.');
+  await p.getByLabel(/^Evidence \(/).fill('Verified with 10 Quick Check runs on hardware.');
+  await p.getByRole('button', { name: 'Preview Markdown', exact: true }).click();
+  await p.locator('.ms-preview').waitFor({ state: 'visible' });
+  await p.getByRole('button', { name: 'Save to Learn Queue', exact: true }).click();
+  await p.locator('.ms-ok', { hasText: 'Saved draft "SDRAM clock phase margin check" to queue.' }).waitFor({ state: 'visible' });
+  const newLearnRow = p.locator('.ms-learn-row', { hasText: 'SDRAM clock phase margin check' });
+  await newLearnRow.waitFor({ state: 'visible' });
+  await newLearnRow.getByRole('button', { name: 'Open Pull Request', exact: true }).click();
+  await p.locator('.ms-ok', { hasText: 'Opened Pull Request #77' }).waitFor({ state: 'visible' });
+  await newLearnRow.getByRole('button', { name: /PR #77/ }).waitFor({ state: 'visible' });
+  ok('MCP & Skill Learn & Pull Requests tab saves draft to queue and opens PR #77');
 
   assert.deepEqual(errors, [], `No console/page/unmocked errors expected, got: ${errors.join('; ')}`);
   ok('no page errors and no unmocked commands');

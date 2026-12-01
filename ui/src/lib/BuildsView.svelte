@@ -95,7 +95,7 @@
   <header><div><p class="eyebrow">DEVELOPER</p><h1 id="builds-title">Builds</h1><p class="lede">Your test builds, grouped into series by your own naming, compared with the open card. Nothing is written until you review and confirm an install.</p></div></header>
 
   <div class="b-folder">
-    <label class="b-in"><span>Build folder</span><input bind:value={dirInput} placeholder="/path/to/your/builds" on:keydown={(e) => e.key === 'Enter' && useFolder()} /></label>
+    <label class="b-in"><span>Build folder</span><input autocorrect="off" autocapitalize="none" spellcheck={false} bind:value={dirInput} placeholder="/path/to/your/builds" on:keydown={(e) => e.key === 'Enter' && useFolder()} /></label>
     <Button variant="ghost" on:click={chooseFolder}>Choose…</Button><Button variant="primary" disabled={!dirInput.trim() || busy} on:click={useFolder}>Use this folder</Button>
     {#if list}<Button variant="ghost" disabled={busy} on:click={rescan}>Rescan</Button>{/if}
   </div>
@@ -111,7 +111,7 @@
       <div class="b-scheme" role="group" aria-label={`Scheme ${s.name}`}>
         <label>Name<input bind:value={s.name} /></label>
         <label>Reads<select bind:value={s.field} on:change={() => retry(i)}>{#each FIELDS as [v, l]}<option value={v}>{l}</option>{/each}</select></label>
-        <label>Template<input bind:value={s.template} on:input={() => retry(i)} aria-label={`Template for ${s.name}`} /></label>
+        <label>Template<input autocorrect="off" autocapitalize="none" spellcheck={false} bind:value={s.template} on:input={() => retry(i)} aria-label={`Template for ${s.name}`} /></label>
         <label>Try a {fieldLabel(s.field).toLowerCase()}<input bind:value={tryText[i]} on:input={() => retry(i)} placeholder="TAU DEV 12" /></label>
         <Button variant="ghost" on:click={() => dropScheme(i)} ariaLabel={`Remove scheme ${s.name}`}>Remove</Button>
         {#if tries[i]}<p class="b-try" class:bad={!!tries[i]?.error} role="status">{sample(tries[i])}</p>{/if}
@@ -123,8 +123,8 @@
   </details>
 
   {#if pickedRows.length}<div class="b-pickbar" role="status"><span><strong>{plural(pickedRows.length, 'build')} selected.</strong> They are reviewed and installed together.</span><span class="b-pickbtns"><Button variant="ghost" on:click={() => (picked = {})}>Clear</Button><Button variant="primary" disabled={!card} on:click={installPicked}>{pickedRows.length === 1 ? 'Install 1 build' : `Install ${pickedRows.length} builds`}</Button></span></div>{/if}
-  {#if !cfg?.dir && !list}<EmptyState title="Choose your build folder" description="Point Omega at the folder your builds land in: zips and package folders are listed, never changed." />
-  {:else if list && !list.rows.length}<EmptyState title="No builds in this folder" description="Omega lists core zips and package folders one level down." />
+  {#if !cfg?.dir && !list}<EmptyState title="Choose your build folder" description="Point Pocket Dev Tools at the folder your builds land in: zips and package folders are listed, never changed." />
+  {:else if list && !list.rows.length}<EmptyState title="No builds in this folder" description="Pocket Dev Tools lists core zips and package folders one level down." />
   {:else}
     {#each groups as g (g.key)}
       <section class="b-group" aria-labelledby={`bg-${g.key.replace(/\W+/g, '-')}`}>
@@ -185,22 +185,22 @@
   </Modal>
 {/if}
 <style>
-  .b-folder{display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;margin:0 0 8px}.b-in{display:grid;gap:5px;flex:1;min-width:260px;font-size:12px;color:var(--text-secondary)}
+  .b-folder{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin:0 0 10px}.b-in{display:grid;gap:6px;flex:1;min-width:260px;font-size:13px;font-weight:500;color:var(--text)}
   .b-in input,.b-scheme input,.b-scheme select{width:100%}
-  .b-card{font-size:12.5px;color:var(--text-secondary);margin:4px 0 12px}.b-err{color:var(--danger-text);font-size:12.5px}.b-ok{color:var(--accent-soft-text);font-size:13px}
-  .b-schemes{border:1px solid var(--border);border-radius:12px;background:var(--bg-surface);padding:12px 16px;margin:0 0 18px}.b-schemes summary{cursor:pointer;font-size:14px;font-weight:600}.b-schemes summary small{font-weight:400;color:var(--text-muted);margin-left:8px}
-  .b-help{font-size:12.5px;color:var(--text-secondary);line-height:1.6;margin:10px 0}.b-help code,.b-builtin code{font-size:11.5px;background:var(--bg-input);border-radius:5px;padding:1px 5px}
-  .b-scheme{display:grid;grid-template-columns:1.1fr .8fr 1.2fr 1.2fr auto;gap:10px;align-items:end;border-top:1px solid var(--border);padding:12px 0;font-size:12px;color:var(--text-secondary)}.b-scheme label{display:grid;gap:5px}
+  .b-card{font-size:12.5px;color:var(--text-secondary);margin:4px 0 18px}.b-err{color:var(--danger-text);font-size:12.5px}.b-ok{color:var(--accent-soft-text);font-size:13px}
+  .b-schemes{border-top:1px solid var(--border-subtle);border-bottom:1px solid var(--border-subtle);padding:14px 0;margin:0 0 24px}.b-schemes summary{cursor:pointer;font-size:13.5px;font-weight:600}.b-schemes summary small{font-weight:400;color:var(--text-muted);margin-left:8px}
+  .b-help{font-size:12.5px;color:var(--text-secondary);line-height:1.6;margin:12px 0}.b-help code,.b-builtin code{font-size:11.5px;background:var(--bg-input);border-radius:5px;padding:1px 5px}
+  .b-scheme{display:grid;grid-template-columns:1.1fr .8fr 1.2fr 1.2fr auto;gap:12px;align-items:end;border-top:1px solid var(--border-subtle);padding:14px 0;font-size:12.5px;color:var(--text)}.b-scheme label{display:grid;gap:6px}
   .b-try{grid-column:1/-1;margin:0;font-size:12.5px;color:var(--accent-soft-text)}.b-try.bad{color:var(--danger-text)}
-  .b-sbar{display:flex;gap:10px;align-items:center;margin:8px 0}.b-snote{font-size:12.5px;color:var(--text-secondary)}
-  .b-schemes h3{margin:14px 0 6px;font-size:11px;letter-spacing:.09em;color:var(--text-secondary);text-transform:uppercase}.b-builtin{list-style:none;margin:0;padding:0;display:grid;gap:6px}.b-builtin li{display:flex;gap:12px;align-items:baseline;font-size:13px}.b-builtin small{color:var(--text-muted);font-size:12px}
-  .b-group{margin:0 0 22px}.b-group h2{font-size:15px;margin:0 0 8px;text-transform:none}.b-group h2 small{font-size:12px;font-weight:400;color:var(--text-muted);margin-left:6px}
-  .b-list{list-style:none;margin:0;padding:0;border:1px solid var(--border);border-radius:12px;background:var(--bg-surface)}
-  .b-row{display:grid;grid-template-columns:minmax(0,1.6fr) auto auto;gap:14px;align-items:center;padding:12px 16px;border-bottom:1px solid var(--border)}.b-row:last-child{border:0}
+  .b-sbar{display:flex;gap:10px;align-items:center;margin:10px 0}.b-snote{font-size:12.5px;color:var(--text-secondary)}
+  .b-schemes h3{margin:16px 0 8px;font-size:11px;letter-spacing:.09em;color:var(--text-secondary);text-transform:uppercase}.b-builtin{list-style:none;margin:0;padding:0;display:grid;gap:6px}.b-builtin li{display:flex;gap:12px;align-items:baseline;font-size:13px}.b-builtin small{color:var(--text-muted);font-size:12px}
+  .b-group{margin:0 0 28px}.b-group h2{font-size:15px;margin:0 0 10px;text-transform:none}.b-group h2 small{font-size:12px;font-weight:400;color:var(--text-muted);margin-left:6px}
+  .b-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--border-subtle)}
+  .b-row{display:grid;grid-template-columns:minmax(0,1.6fr) auto auto;gap:14px;align-items:center;padding:14px 0;border-bottom:1px solid var(--border-subtle)}
   .b-main{min-width:0;display:grid;gap:3px}.b-main strong{font-size:14px}.b-main small{font-size:12px;color:var(--text-muted);overflow:hidden;text-overflow:ellipsis}
   .b-chips{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}.b-act{display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end}
   .b-row.has-pick{grid-template-columns:auto minmax(0,1.6fr) auto auto}.b-pick{width:16px;height:16px;accent-color:var(--accent)}
-  .b-pickbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 14px;padding:10px 14px;border:1px solid var(--border-strong);background:var(--info-bg);border-radius:10px;font-size:13px}.b-pickbtns{display:flex;gap:8px}
+  .b-pickbar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 16px;padding:10px 14px;border:1px solid var(--border-strong);background:var(--info-bg);border-radius:10px;font-size:13px}.b-pickbtns{display:flex;gap:8px}
   .b-rm{list-style:none;margin:10px 0;padding:0;border:1px solid var(--border);border-radius:9px}.b-rm li{display:flex;justify-content:space-between;gap:10px;padding:9px 12px;border-bottom:1px solid var(--border);font-size:13px}.b-rm li:last-child{border:0}.b-rm small{color:var(--text-muted)}
   .b-actions{display:flex;justify-content:flex-end}
   @media(max-width:900px){.b-scheme{grid-template-columns:1fr 1fr}.b-row{grid-template-columns:1fr}.b-chips,.b-act{justify-content:flex-start}}

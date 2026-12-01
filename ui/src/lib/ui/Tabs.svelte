@@ -1,7 +1,10 @@
 <script context="module" lang="ts">
+  import type { IconName } from '../icons/phosphor';
+
   export type TabItem = {
     id: string;
     label: string;
+    icon?: IconName | string;
     count?: number | null;
     badge?: string;
     dot?: boolean;
@@ -12,8 +15,10 @@
 </script>
 
 <script lang="ts">
-  // Global accessible tablist with keyboard navigation (ArrowLeft/ArrowRight/Home/End) and optional counters/dots.
+  // Global accessible tablist with keyboard navigation (ArrowLeft/ArrowRight/Home/End), optional icons/counters/dots,
+  // scroll-into-view on selection, and aria-selected-driven pseudo-element underline so tabs never shift width.
   import { createEventDispatcher } from 'svelte';
+  import Icon from './Icon.svelte';
 
   export let items: TabItem[] = [];
   export let value = '';
@@ -30,6 +35,12 @@
     value = id;
     onChange?.(id);
     dispatch('change', id);
+    requestAnimationFrame(() => {
+      document.getElementById(`${idPrefix}-tab-${id}`)?.scrollIntoView({
+        block: 'nearest',
+        inline: 'nearest',
+      });
+    });
   }
 
   function onKeyDown(e: KeyboardEvent) {
@@ -67,11 +78,16 @@
       title={item.title || undefined}
       data-testid={item.testId}
       aria-selected={value === item.id}
-      aria-controls={`${idPrefix}-panel-${item.id}`}
       tabindex={value === item.id ? 0 : -1}
       on:click={() => select(item.id)}
     >
-      {item.label}{#if item.count !== undefined && item.count !== null}{' '}<span class="tab-n">{item.count}</span>{/if}{#if item.badge}{' '}<span class="tab-badge">{item.badge}</span>{/if}{#if item.dot}<span class="tab-dot" aria-hidden="true"></span>{/if}
+      {#if item.icon}
+        <Icon name={item.icon} size={14} className="tab-ic" />
+      {/if}
+      <span class="tab-label">{item.label}</span>
+      {#if item.count !== undefined && item.count !== null}<span class="tab-n">{item.count}</span>{/if}
+      {#if item.badge}<span class="tab-badge">{item.badge}</span>{/if}
+      {#if item.dot}<span class="tab-dot" aria-hidden="true"></span>{/if}
     </button>
   {/each}
 </div>
@@ -80,12 +96,20 @@
   .ui-tabs {
     display: flex;
     gap: 2px;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scroll-snap-type: inline proximity;
     border-bottom: 1px solid var(--border);
+    scrollbar-width: none;
+  }
+
+  .ui-tabs::-webkit-scrollbar {
+    display: none;
   }
 
   .ui-tabs.v-pill {
     gap: 6px;
+    flex-wrap: wrap;
     border-bottom: 0;
   }
 
@@ -94,40 +118,54 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 14px;
+    flex: none;
+    white-space: nowrap;
+    scroll-snap-align: start;
+    padding: 10px 12px;
     background: transparent;
     border: 0;
-    border-bottom: 2px solid transparent;
     border-radius: 6px 6px 0 0;
     color: var(--text-muted);
     font: inherit;
     font-size: 13px;
-    font-weight: 500;
-    margin-bottom: -1px;
+    font-weight: 550;
     cursor: pointer;
-    transition: color 0.14s ease, border-color 0.14s ease, background-color 0.14s ease;
+    transition: color 0.14s ease, background-color 0.14s ease;
   }
 
   button.ui-tab:hover:not(:disabled) {
     color: var(--text);
   }
 
-  button.ui-tab.current {
+  button.ui-tab[aria-selected='true'] {
     color: var(--accent);
-    border-bottom-color: var(--accent);
-    font-weight: 600;
+  }
+
+  .ui-tabs.v-underline button.ui-tab[aria-selected='true']::after {
+    content: '';
+    position: absolute;
+    inset: auto 0 0;
+    border-block-end: 2px solid var(--accent);
+  }
+
+  button.ui-tab :global(.tab-ic) {
+    opacity: 0.78;
+    transition: opacity 0.14s ease;
+  }
+
+  button.ui-tab[aria-selected='true'] :global(.tab-ic) {
+    opacity: 1;
   }
 
   .ui-tabs.v-pill button.ui-tab {
     border: 1px solid var(--border);
     border-radius: 999px;
-    margin-bottom: 0;
     padding: 6px 12px;
     font-size: 12.5px;
     background: transparent;
   }
 
-  .ui-tabs.v-pill button.ui-tab.current {
+  .ui-tabs.v-pill button.ui-tab[aria-selected='true'] {
     background: var(--accent-soft-bg);
     border-color: var(--accent-soft-border);
     color: var(--accent-soft-text);
@@ -153,7 +191,7 @@
     font-variant-numeric: tabular-nums;
   }
 
-  button.ui-tab.current .tab-n {
+  button.ui-tab[aria-selected='true'] .tab-n {
     background: var(--accent-soft-bg);
     color: var(--accent);
   }

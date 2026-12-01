@@ -8,6 +8,173 @@ let cardRoleState: 'real' | 'test' = 'test';
 let confirmReal = true;
 let mockOauthClientId = 'Ov23liAPDT_MOCK_CID';
 let mockPollCount = 0;
+let mockMcpRunning = true;
+let mockMcpPort = 41737;
+let mockMcpExposeLan = false;
+let mockMcpAutoStart = true;
+let mockRunInBackground = true;
+const mockMcpClients = [
+  { id: 'antigravity', name: 'Antigravity', config_path: '/Users/dev/.gemini/antigravity/mcp_config.json', exists: true, parent_exists: true, status: 'not_configured', configured_url: null as string | null },
+  { id: 'claude-desktop', name: 'Claude Desktop', config_path: '/Users/dev/Library/Application Support/Claude/claude_desktop_config.json', exists: false, parent_exists: true, status: 'not_configured', configured_url: null as string | null },
+  { id: 'cursor', name: 'Cursor', config_path: '/Users/dev/.cursor/mcp.json', exists: false, parent_exists: false, status: 'not_configured', configured_url: null as string | null },
+];
+let mockSkillAutoUpdate = true;
+let mockSkillSha = 'a1b2c3d4e5f60123456789';
+let mockSkillSource = 'seed';
+const mockSkillDocs = [
+  { path: 'SKILL.md', title: 'SKILL.md — Main Reference & Rules', kind: 'skill', kb: null },
+  { path: 'references/json-files.md', title: 'JSON Configuration Files Reference', kind: 'reference', kb: null },
+  {
+    path: 'references/knowledge-base/entries/KB-079-interact-json-silently-caps-at-16-shown-ui-entries.md',
+    title: 'interact.json silently caps at 16 shown UI entries',
+    kind: 'kb',
+    kb: {
+      id: 'KB-079',
+      path: 'references/knowledge-base/entries/KB-079-interact-json-silently-caps-at-16-shown-ui-entries.md',
+      title: 'interact.json silently caps at 16 shown UI entries',
+      status: 'hardware-validated',
+      confidence: 'high',
+      first_seen: '2026-09-30',
+      last_verified: '2026-09-30',
+      tags: ['interact-json', 'ui-limit'],
+      applies_to: 'Analogue Pocket firmware 1.1+',
+    },
+  },
+];
+const mockSkillBodies: Record<string, string> = {
+  'SKILL.md': '# Analogue Pocket openFPGA development\n\nBundled skill reference ready for MCP and local agents.',
+  'references/json-files.md': '# JSON Files\n\ncore.json, data.json, interact.json, video.json, audio.json, input.json, variants.json.',
+  'references/knowledge-base/entries/KB-079-interact-json-silently-caps-at-16-shown-ui-entries.md':
+    '---\nid: KB-079\ntitle: interact.json silently caps at 16 shown UI entries\nstatus: hardware-validated\nconfidence: high\n---\n\n## Claim\n\nAnalogue Pocket silently caps Interact UI variables.',
+  'KB-079': '---\nid: KB-079\ntitle: interact.json silently caps at 16 shown UI entries\nstatus: hardware-validated\nconfidence: high\n---\n\n## Claim\n\nAnalogue Pocket silently caps Interact UI variables.',
+};
+const mockSkillTargets = [
+  { id: 'antigravity', name: 'Antigravity Skills', path: '/Users/dev/.gemini/antigravity/skills/analogue-pocket-dev', installed: false, parent_exists: true },
+  { id: 'claude-code', name: 'Claude Code Skills', path: '/Users/dev/.claude/skills/analogue-pocket-dev', installed: false, parent_exists: false },
+];
+let mockLearnings: Array<Record<string, unknown>> = [
+  {
+    id: 'learn-1796140000-agent-finding',
+    kind: 'new_entry',
+    target_kb_id: null,
+    title: 'TPG pixel grid captures Player Info rows identically to QR mode',
+    status: 'hardware-validated',
+    confidence: 'high',
+    tags: ['tpg', 'diagnostics'],
+    applies_to: 'Analogue Pocket 2.x',
+    claim: 'Lossless RGB565 screenshot grids preserve tag 26 info_rows and tag 27 now_playing.',
+    evidence: 'Verified against 20261201_114847.png capture.',
+    how_to_validate: 'Capture a screenshot from Player 2 Report and decode via apdt report-code.',
+    sources: ['first-hand hardware capture'],
+    created_at: 1796140000,
+    created_by: 'mcp-agent',
+    pr_url: null,
+    pr_number: null,
+    assigned_kb_id: null,
+  },
+];
+const mockSkillOverviewDto = () => ({
+  overview: {
+    root: '/Users/dev/Library/Application Support/com.alfatreze.analogue-pocket-dev-tools/skills/analogue-pocket-dev',
+    sync: {
+      repo: 'alfatreze/analogue-pocket-dev-skill',
+      branch: 'main',
+      commit_sha: mockSkillSha,
+      commit_date: '2026-11-26T12:53:23Z',
+      commit_message: 'Add KB-260 macOS SDKROOT finding',
+      synced_at: 1796144000,
+      source: mockSkillSource,
+    },
+    total_docs: mockSkillDocs.length,
+    kb_count: 1,
+    docs: mockSkillDocs,
+    status_counts: { 'hardware-validated': 1 },
+  },
+  auto_update: mockSkillAutoUpdate,
+  skill_url: `http://127.0.0.1:${mockMcpPort}/skill/SKILL.md`,
+  learnings: [...mockLearnings],
+  installed_targets: mockSkillTargets.map((t) => ({ ...t })),
+});
+const EMPTY_ENTRIES = {
+  build: null,
+  memory: [],
+  sdram: null,
+  sdram_raw: [],
+  psram: null,
+  psram_raw: [],
+  cold: [],
+  time: [],
+  audio: null,
+  audio_raw: [],
+  library: [],
+  settings: [],
+  errors: [],
+  notes: [],
+  decode_profile: null,
+  decode_profile_raw: [],
+  decode_sweep: [],
+  stack: null,
+  stack_raw: [],
+  decode_profile2: null,
+  decode_profile2_raw: [],
+  info_export: null,
+  meter_config: null,
+  meter_trace: [],
+  heap: null,
+  heap_raw: [],
+  load: null,
+  load_raw: [],
+  load2: null,
+  load2_raw: [],
+  info_rows: [],
+  now_playing: null,
+};
+const MOCK_PLAYER_REPORT = {
+  format: 1,
+  profile: 'none',
+  tests: [],
+  verdict: 'no result',
+  unknown: [],
+  entries: {
+    ...EMPTY_ENTRIES,
+    build: { firmware: '0.9.4', bitstream: 'A1B2C3D4', flags: 0, heap_gap: 18432 },
+    now_playing: { state: 'playing', queue_pos: 3, queue_len: 12, title: 'Sunset Bridge.flac', artist: 'Tau Test', album: 'QA Suite' },
+    info_rows: [
+      { row: 0, label: 'Codec', value: 'FLAC 44.1 kHz / 16-bit' },
+      { row: 1, label: 'SDRAM', value: '18 avg / 26 max cyc' },
+    ],
+    load: { busy_pct: 24, busy_worst_pct: 31, io_pct: 4, secs: 15, sub_fdct_pct: 0, sub_hw_pct: 0 },
+  },
+};
+const mockMcpStatus = () => ({
+  running: mockMcpRunning,
+  host: mockMcpExposeLan ? '0.0.0.0' : '127.0.0.1',
+  port: mockMcpPort,
+  url: `http://127.0.0.1:${mockMcpPort}/mcp`,
+  expose_lan: mockMcpExposeLan,
+  auto_start: mockMcpAutoStart,
+  started_at: mockMcpRunning ? 1796144000 : 0,
+  request_count: mockMcpRunning ? 2 : 0,
+  discovery_file: '/Users/dev/Library/Application Support/com.alfatreze.analogue-pocket-dev-tools/mcp-server.json',
+  last_error: null,
+  recent_requests: mockMcpRunning
+    ? [
+        { timestamp: 1796144002, method: 'tools/list', tool_name: null, ok: true, detail: 'ok' },
+        { timestamp: 1796144001, method: 'initialize', tool_name: null, ok: true, detail: 'ok' },
+      ]
+    : [],
+  tools: [
+    { name: 'pocket_package_open', description: 'Open and inspect an Analogue Pocket package' },
+    { name: 'pocket_reverse_bitstream', description: 'Convert raw Quartus .rbf to bit-reversed .rbf_r' },
+    { name: 'pocket_lint_package', description: 'Run Pocket pre-flight checks' },
+  ],
+  resources: [
+    { uri: 'apdt://specs/pocket-limits', name: 'Pocket Hardware & Package Limits', description: 'Hardware & FAT32 constraints' },
+  ],
+  prompts: [
+    { name: 'build-and-lint-core', description: 'Convert a raw Quartus .rbf bitstream and assemble a package' },
+  ],
+});
 let mockGhAuth = {
   connected: true,
   method: 'gh_cli',
@@ -33,8 +200,18 @@ export function installDevMock(): void {
             build_schemes: [],
             last_install: {},
             confirm_real_card: confirmReal,
+            mcp_auto_start: mockMcpAutoStart,
+            mcp_expose_lan: mockMcpExposeLan,
+            mcp_port: mockMcpPort,
+            skill_auto_update: mockSkillAutoUpdate,
+            run_in_background: mockRunInBackground,
             recent_cards: ['/Volumes/POCKET_DEV'],
           };
+        case 'set_run_in_background':
+          mockRunInBackground = Boolean(args.enabled);
+          return mockRunInBackground;
+        case 'hide_to_background':
+          return null;
         case 'remember_recent_card':
           return [String(args.card || '/Volumes/POCKET_DEV')];
         case 'mounted_cards':
@@ -147,7 +324,13 @@ export function installDevMock(): void {
         case 'run_notes_list':
           return [];
         case 'list_screenshots':
-          return [];
+          return [
+            { path: '/Volumes/POCKET_DEV/Memories/Screenshots/20261201_114847.png', filename: '20261201_114847.png', bytes: 24512, captured_at: '2026-12-01T11:48:47' },
+          ];
+        case 'read_qr_report':
+          return MOCK_PLAYER_REPORT;
+        case 'read_image_data_url':
+          return MOCK_PREVIEW_PNG;
         case 'diag_read':
           return {
             reading: { total_bytes: 64_000_000_000, free_bytes: 42_000_000_000, cores: [] },
@@ -200,6 +383,25 @@ export function installDevMock(): void {
             video_json: JSON.stringify({ video: { magic: 'APF_VER_1' } }, null, 2),
             audio_json: JSON.stringify({ audio: { magic: 'APF_VER_1' } }, null, 2),
             input_json: JSON.stringify({ input: { magic: 'APF_VER_1' } }, null, 2),
+            variants_json: JSON.stringify({ variants: { magic: 'APF_VER_1', variant_list: [] } }, null, 2),
+            updaters: {
+              license_filename: '',
+              previous: [],
+              plugins: [],
+              declare_ai: [],
+            },
+            instance_packager_json: null,
+            ecosystem: {
+              has_updaters_json: false,
+              has_instance_packager: false,
+              has_data_slot_md5: false,
+              has_alternate_filenames: false,
+              has_jotego_analogizer: false,
+              has_standard_analogizer: false,
+              has_display_modes: false,
+              has_alternatives_folder: false,
+              has_tau_compat: false,
+            },
             assets_summary: [
               { name: 'ROM', filename: '', extensions: ['gba'], required: true },
               { name: 'GBA BIOS', filename: 'gba_bios.bin', extensions: ['bin'], required: true },
@@ -207,20 +409,36 @@ export function installDevMock(): void {
             files: [
               ['Cores/developer.ExampleCore/core.json', 890],
               ['Cores/developer.ExampleCore/data.json', 320],
+              ['Cores/developer.ExampleCore/variants.json', 64],
               ['Cores/developer.ExampleCore/bitstream.rbf_r', 2_400_000],
               ['Platforms/gba.json', 140],
             ],
+            new_rbf_path: null,
+            extra_files: [],
           };
-        case 'pkg_editor_save_zip': {
-          const edits = (args.edits as { author?: string; shortname?: string }) ?? {};
+        case 'pkg_editor_save_zip':
+        case 'pkg_editor_save_to_builds': {
+          const edits = (args.edits as { author?: string; shortname?: string; version?: string; new_rbf_path?: string }) ?? {};
           const coreId = `${edits.author || 'developer'}.${edits.shortname || 'ExampleCore'}`;
+          const destZip =
+            cmd === 'pkg_editor_save_to_builds'
+              ? `${buildsDir || '/tmp/pocket-builds'}/${coreId}_${edits.version || '1.0.0'}.zip`
+              : String(args.destZip || `/tmp/${coreId}.zip`);
           return {
-            zip: String(args.destZip || `/tmp/${coreId}.zip`),
+            zip: destZip,
             core_id: coreId,
             bytes: 1_240_500,
             sha256: 'a'.repeat(64),
             lint: { core_id: coreId, findings: [], errors: 0, warnings: 0, notes: 0 },
+            raw_bitstream_sha256: edits.new_rbf_path ? 'b'.repeat(64) : null,
+            converted_bitstream_sha256: edits.new_rbf_path ? 'c'.repeat(64) : null,
           };
+        }
+        case 'builder_next_name': {
+          const field = String(args.field || 'version');
+          const txt = String(args.text || '1.0.0');
+          if (field === 'version') return { scheme: 'SemVer', next: `${txt.split('.').slice(0, 2).join('.') || '1.0'}.${(Number(txt.split('.')[2]) || 0) + 1}` };
+          return { scheme: 'Dev build', next: `${txt} 2` };
         }
         case 'pkg_editor_preview_icon':
           return { slot: 'icon', width: 36, height: 36, bin_bytes: 2592, preview_data_url: MOCK_PREVIEW_PNG };
@@ -321,6 +539,119 @@ export function installDevMock(): void {
             html_url: 'https://github.com/openfpga-library/analogue-pocket/issues/4242',
             title: `[New Core]: ${d.title || 'ExampleCore'}`,
             submitted_as: mockGhAuth.login || 'developer',
+          };
+        }
+        case 'mcp_server_status':
+          return mockMcpStatus();
+        case 'mcp_server_start':
+          mockMcpPort = Number(args.port) || 41737;
+          mockMcpExposeLan = Boolean(args.exposeLan);
+          mockMcpAutoStart = Boolean(args.autoStart);
+          mockMcpRunning = true;
+          return mockMcpStatus();
+        case 'mcp_server_stop':
+          mockMcpRunning = false;
+          return mockMcpStatus();
+        case 'mcp_server_set_autostart':
+          mockMcpAutoStart = Boolean(args.autoStart);
+          return mockMcpStatus();
+        case 'mcp_clients_list':
+          return mockMcpClients.map((c) => ({ ...c }));
+        case 'mcp_client_configure': {
+          const target = mockMcpClients.find((c) => c.id === args.clientId);
+          if (target) {
+            if (args.mode === 'http') {
+              target.status = 'connected_http';
+              target.configured_url = `http://127.0.0.1:${mockMcpPort}/mcp`;
+              target.exists = true;
+            } else if (args.mode === 'stdio') {
+              target.status = 'connected_stdio';
+              target.configured_url = null;
+              target.exists = true;
+            } else {
+              target.status = 'not_configured';
+              target.configured_url = null;
+            }
+          }
+          return mockMcpClients.map((c) => ({ ...c }));
+        }
+        case 'skill_overview':
+          return mockSkillOverviewDto();
+        case 'skill_read_doc': {
+          const target = String(args.target || 'SKILL.md');
+          return {
+            path: target === 'KB-079' ? mockSkillDocs[2].path : target,
+            content: mockSkillBodies[target] ?? `# ${target}\n\nMock skill document content.`,
+          };
+        }
+        case 'skill_search': {
+          const q = String(args.query || '').toLowerCase();
+          return mockSkillDocs
+            .filter((d) => !q || d.title.toLowerCase().includes(q) || d.path.toLowerCase().includes(q))
+            .map((d) => ({
+              path: d.path,
+              title: d.title,
+              kind: d.kind,
+              id: d.kb?.id ?? null,
+              status: d.kb?.status ?? null,
+              confidence: d.kb?.confidence ?? null,
+              tags: d.kb?.tags ?? [],
+              score: 50,
+              excerpt: 'Matched Analogue Pocket skill reference.',
+            }));
+        }
+        case 'skill_check_update':
+          mockSkillSha = 'f9e8d7c6b5a49876543210';
+          mockSkillSource = 'github';
+          return {
+            updated: true,
+            commit_sha: mockSkillSha,
+            commit_message: 'Sync latest upstream KB updates',
+            overview: mockSkillOverviewDto(),
+          };
+        case 'skill_set_auto_update':
+          mockSkillAutoUpdate = Boolean(args.enabled);
+          return mockSkillOverviewDto();
+        case 'skill_sync_target': {
+          const t = mockSkillTargets.find((x) => x.id === args.targetId);
+          if (t) t.installed = !args.remove;
+          return mockSkillTargets.map((x) => ({ ...x }));
+        }
+        case 'skill_learnings_list':
+          return [...mockLearnings];
+        case 'skill_learning_save': {
+          const draft = (args.draft as Record<string, unknown>) ?? {};
+          const id = String(draft.id || `learn-${Date.now()}`);
+          const saved = { ...draft, id, created_at: draft.created_at || 1796144000, created_by: draft.created_by || 'user' };
+          const idx = mockLearnings.findIndex((x) => x.id === id);
+          if (idx >= 0) mockLearnings[idx] = saved;
+          else mockLearnings = [saved, ...mockLearnings];
+          return saved;
+        }
+        case 'skill_learning_delete':
+          mockLearnings = mockLearnings.filter((x) => x.id !== args.id);
+          return [...mockLearnings];
+        case 'skill_learning_preview': {
+          const draft = (args.draft as { title?: string }) ?? {};
+          return {
+            filename: 'references/knowledge-base/entries/KB-261-new-learning.md',
+            markdown: `---\nid: KB-261\ntitle: ${draft.title || 'New Learning'}\n---\n\n## Claim\n\nPreview claim.`,
+            duplicates: [],
+          };
+        }
+        case 'skill_learning_submit_pr': {
+          const idx = mockLearnings.findIndex((x) => x.id === args.id);
+          const item: Record<string, unknown> = idx >= 0 ? { ...mockLearnings[idx] } : { id: String(args.id) };
+          item.pr_number = 77;
+          item.pr_url = 'https://github.com/alfatreze/analogue-pocket-dev-skill/pull/77';
+          item.assigned_kb_id = 'KB-261';
+          if (idx >= 0) mockLearnings[idx] = item;
+          return {
+            pr_number: 77,
+            html_url: 'https://github.com/alfatreze/analogue-pocket-dev-skill/pull/77',
+            branch: 'learn/kb-261-finding',
+            kb_id: 'KB-261',
+            learning: item,
           };
         }
         case 'open_external_url':
