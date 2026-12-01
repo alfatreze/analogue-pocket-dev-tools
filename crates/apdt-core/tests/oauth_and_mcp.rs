@@ -4,10 +4,7 @@
 
 use apdt_core::{
     ErrorCode,
-    github_oauth::{
-        self, AUTH_FILE, DevicePollOutcome, OAUTH_CONFIG_FILE, OAuthClientIdSource, OAuthConfig,
-        StoredGitHubAuth,
-    },
+    github_oauth::{self, DevicePollOutcome, OAuthClientIdSource, OAuthConfig, StoredGitHubAuth},
     mcp::{self, McpCallbacks},
 };
 use serde_json::{Value, json};
@@ -241,6 +238,7 @@ fn github_oauth_private_config_and_auth_persistence() {
 
     #[cfg(unix)]
     {
+        use apdt_core::github_oauth::{AUTH_FILE, OAUTH_CONFIG_FILE};
         use std::os::unix::fs::PermissionsExt;
         let cfg_mode = fs::metadata(dir.path().join(OAUTH_CONFIG_FILE))
             .unwrap()

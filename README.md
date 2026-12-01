@@ -65,6 +65,14 @@ apdt diag <card-root> [dest-dir] [--limit N] [--json]
 apdt validate-submit <owner/repo> [--title NAME] [--asset-filter REGEX] [--content-path PATH] [--json]
 ```
 
+## Installation
+
+Pre-built Desktop App installers and standalone `apdt` CLI/MCP binaries are published on [GitHub Releases](https://github.com/alfatreze/analogue-pocket-dev-tools/releases):
+
+- **Desktop App:** `.dmg` (macOS Apple Silicon & Intel), `.msi` / `-setup.exe` (Windows x64), `.AppImage` / `.deb` (Linux x64).
+- **CLI & MCP Server (`apdt`):** `apdt-macos-arm64.tar.gz`, `apdt-macos-x64.tar.gz`, `apdt-windows-x64.zip`, `apdt-linux-x64.tar.gz` — extract `apdt` (or `apdt.exe`) onto your `PATH`.
+- **Build from source:** `cargo build --release --package apdt-cli` (outputs `target/release/apdt`).
+
 ## Cross-Platform & License
 
 - Supported hosts: **macOS** (Apple Silicon & Intel), **Windows** (`x86_64`), **Linux** (`x86_64`).

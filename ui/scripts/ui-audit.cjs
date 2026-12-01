@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Automated guardrail verifying that Tau Omega views reuse @ui primitives and ui/src/lib/icons/phosphor.ts
-// instead of introducing ad-hoc SVGs, tablists, modals, or Unicode control glyphs inside buttons.
+// Automated guardrail verifying that Analogue Pocket Dev Tools views reuse @ui primitives and
+// ui/src/lib/icons/phosphor.ts instead of introducing ad-hoc SVGs, tablists, modals, or Unicode control glyphs inside buttons.
 
 const fs = require('fs');
 const path = require('path');
@@ -10,20 +10,10 @@ const SRC = path.join(ROOT, 'src');
 const PHOSPHOR_FILE = path.join(SRC, 'lib', 'icons', 'phosphor.ts');
 
 // Custom data-viz and bespoke artwork illustrations intentionally allowed to render inline <svg>.
-const SVG_ALLOWLIST = new Set([
-  'src/lib/RingProgress.svelte',
-  'src/lib/HalcyonView.svelte',
-  'src/lib/SkipSilenceSheet.svelte',
-  'src/lib/CoreScreenshotsTab.svelte',
-]);
+const SVG_ALLOWLIST = new Set([]);
 
 // Deliberate full-screen lightbox, slide-over side drawers, and hero-banner sheet outside the centered <Modal> shell.
-const MODAL_ALLOWLIST = new Set([
-  'src/lib/Lightbox.svelte',
-  'src/lib/DetailsPanel.svelte',
-  'src/lib/Workbench.svelte',
-  'src/lib/MarketplaceView.svelte',
-]);
+const MODAL_ALLOWLIST = new Set([]);
 
 function walkSvelte(dir, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {

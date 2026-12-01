@@ -31,23 +31,6 @@ fn push_if_pocket(out: &mut Vec<MountedCard>, dir: &Path) {
 
 pub fn discover_mounted_cards() -> Vec<MountedCard> {
     let mut out = Vec::new();
-    let mut scan_roots: Vec<PathBuf> = Vec::new();
-
-    #[cfg(target_os = "macos")]
-    {
-        scan_roots.push(PathBuf::from("/Volumes"));
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        scan_roots.push(PathBuf::from("/media"));
-        scan_roots.push(PathBuf::from("/run/media"));
-        scan_roots.push(PathBuf::from("/mnt"));
-        if let Ok(user) = std::env::var("USER") {
-            scan_roots.push(PathBuf::from("/media").join(&user));
-            scan_roots.push(PathBuf::from("/run/media").join(&user));
-        }
-    }
 
     #[cfg(target_os = "windows")]
     {
@@ -57,12 +40,33 @@ pub fn discover_mounted_cards() -> Vec<MountedCard> {
         }
     }
 
-    for parent in scan_roots {
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    push_if_pocket(&mut out, &p);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        let mut scan_roots: Vec<PathBuf> = Vec::new();
+
+        #[cfg(target_os = "macos")]
+        {
+            scan_roots.push(PathBuf::from("/Volumes"));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            scan_roots.push(PathBuf::from("/media"));
+            scan_roots.push(PathBuf::from("/run/media"));
+            scan_roots.push(PathBuf::from("/mnt"));
+            if let Ok(user) = std::env::var("USER") {
+                scan_roots.push(PathBuf::from("/media").join(&user));
+                scan_roots.push(PathBuf::from("/run/media").join(&user));
+            }
+        }
+
+        for parent in scan_roots {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        push_if_pocket(&mut out, &p);
+                    }
                 }
             }
         }
