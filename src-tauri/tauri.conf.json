@@ -1,0 +1,61 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Analogue Pocket Dev Tools",
+  "version": "0.1.0",
+  "identifier": "com.alfatreze.analogue-pocket-dev-tools",
+  "build": {
+    "beforeDevCommand": {
+      "script": "npm run dev",
+      "cwd": "../ui"
+    },
+    "beforeBuildCommand": {
+      "script": "npm run build",
+      "cwd": "../ui"
+    },
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Analogue Pocket Dev Tools",
+        "width": 1120,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 620
+      }
+    ]
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app",
+      "dmg",
+      "nsis",
+      "msi",
+      "appimage",
+      "deb"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "publisher": "alfatreze",
+    "category": "DeveloperTool",
+    "shortDescription": "Cross-platform developer tools, core builder, diagnostics decoder, and monochrome image converter for Analogue Pocket",
+    "longDescription": "Analogue Pocket Dev Tools provides openFPGA core building, manifest linting, build series management, QA/diagnostics decoding, and PNG/JPEG to monochrome icon.bin/platform.bin conversion across macOS, Windows, and Linux.",
+    "copyright": "MIT - Abel Santos",
+    "macOS": {
+      "minimumSystemVersion": "11.0",
+      "signingIdentity": "-"
+    },
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

@@ -1,0 +1,248 @@
+//! Standalone Pocket core package installer & older-build remover for
+//! Analogue Pocket Dev Tools (`BuildsView` / `UpdatePlanView`).
+
+use crate::{ErrorCode, TauError, core_pack, core_package::Limits, core_preview, update};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+};
+use zip::ZipArchive;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InstallPlan {
+    pub id: String,
+    pub core_id: String,
+    pub version: String,
+    pub already_installed: bool,
+    pub files: usize,
+    pub asset_files: usize,
+    pub uncompressed_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InstallReport {
+    pub core_id: String,
+    pub version: String,
+    pub files_written: u64,
+    pub bytes_written: u64,
+    pub backup_dir: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RemovePlan {
+    pub id: String,
+    pub core_id: String,
+    pub files_to_remove: usize,
+    pub bytes_to_remove: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RemoveReport {
+    pub core_id: String,
+    pub files_removed: usize,
+    pub backup_dir: String,
+}
+
+fn confirm_token(tag: &str, card: &Path, core_id: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(tag.as_bytes());
+    h.update([0]);
+    h.update(card.to_string_lossy().as_bytes());
+    h.update([0]);
+    h.update(core_id.as_bytes());
+    format!("{:x}", h.finalize())[..16].to_string()
+}
+
+pub fn plan_install(zip_path: &Path, card: &Path) -> Result<InstallPlan, TauError> {
+    if !card.is_dir() {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "Choose an existing Pocket SD card folder first.",
+        ));
+    }
+    let vetted = core_pack::vet_any(zip_path, Limits::default())?;
+    let _preview = core_preview::preview(zip_path, &vetted)?;
+    let already_installed = card.join("Cores").join(&vetted.core_id).is_dir();
+    Ok(InstallPlan {
+        id: confirm_token("install", card, &vetted.core_id),
+        core_id: vetted.core_id,
+        version: vetted.version,
+        already_installed,
+        files: vetted.files,
+        asset_files: vetted.asset_files,
+        uncompressed_bytes: vetted.uncompressed_bytes,
+    })
+}
+
+pub fn execute_install(
+    zip_path: &Path,
+    card: &Path,
+    backup_root: &Path,
+    confirmation: &str,
+    stamp: &str,
+) -> Result<InstallReport, TauError> {
+    let plan = plan_install(zip_path, card)?;
+    if plan.id != confirmation {
+        return Err(TauError::e(
+            ErrorCode::ConfirmationMismatch,
+            "Install confirmation token mismatch.",
+        ));
+    }
+    let safe_stamp: String = stamp
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let backup_dir = backup_root.join(format!("{}-{safe_stamp}", plan.core_id));
+    let existing_core = card.join("Cores").join(&plan.core_id);
+    if existing_core.is_dir() {
+        copy_dir_all(
+            &existing_core,
+            &backup_dir.join("Cores").join(&plan.core_id),
+        )?;
+    }
+
+    let file = fs::File::open(zip_path)?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| TauError::e(ErrorCode::InstallRefused, e.to_string()))?;
+    let mut files_written = 0u64;
+    let mut bytes_written = 0u64;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| TauError::e(ErrorCode::InstallRefused, e.to_string()))?;
+        let Some(rel) = safe_rel(entry.name()) else {
+            continue;
+        };
+        let dest = card.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&dest)?;
+            continue;
+        }
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf)?;
+        bytes_written += buf.len() as u64;
+        fs::write(&dest, buf)?;
+        files_written += 1;
+    }
+
+    for rel in update::CATALOG_CACHES {
+        let _ = fs::remove_file(card.join(rel));
+    }
+
+    Ok(InstallReport {
+        core_id: plan.core_id,
+        version: plan.version,
+        files_written,
+        bytes_written,
+        backup_dir: backup_dir.to_string_lossy().into_owned(),
+    })
+}
+
+pub fn plan_remove_core(card: &Path, core_id: &str) -> Result<RemovePlan, TauError> {
+    let dir = card.join("Cores").join(core_id);
+    if !dir.is_dir() {
+        return Err(TauError::e(
+            ErrorCode::NotFound,
+            format!("Core {core_id} is not installed on this card."),
+        ));
+    }
+    let (files_to_remove, bytes_to_remove) = dir_stats(&dir)?;
+    Ok(RemovePlan {
+        id: confirm_token("remove", card, core_id),
+        core_id: core_id.to_string(),
+        files_to_remove,
+        bytes_to_remove,
+    })
+}
+
+pub fn execute_remove_core(
+    card: &Path,
+    core_id: &str,
+    backup_root: &Path,
+    confirmation: &str,
+    stamp: &str,
+) -> Result<RemoveReport, TauError> {
+    let plan = plan_remove_core(card, core_id)?;
+    if plan.id != confirmation {
+        return Err(TauError::e(
+            ErrorCode::ConfirmationMismatch,
+            "Removal confirmation token mismatch.",
+        ));
+    }
+    let safe_stamp: String = stamp
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let backup_dir = backup_root.join(format!("removed-{core_id}-{safe_stamp}"));
+    let src = card.join("Cores").join(core_id);
+    let dst = backup_dir.join("Cores").join(core_id);
+    copy_dir_all(&src, &dst)?;
+    fs::remove_dir_all(&src)?;
+    for rel in update::CATALOG_CACHES {
+        let _ = fs::remove_file(card.join(rel));
+    }
+    Ok(RemoveReport {
+        core_id: core_id.to_string(),
+        files_removed: plan.files_to_remove,
+        backup_dir: backup_dir.to_string_lossy().into_owned(),
+    })
+}
+
+fn safe_rel(name: &str) -> Option<PathBuf> {
+    let clean = name.trim_start_matches("./");
+    if clean.is_empty()
+        || clean.contains(['\0', '\\', ':'])
+        || clean.starts_with('/')
+        || clean.split('/').any(|p| p == "..")
+    {
+        return None;
+    }
+    let first = clean.split('/').next()?;
+    if !matches!(first, "Cores" | "Assets" | "Platforms") {
+        return None;
+    }
+    Some(PathBuf::from(clean))
+}
+
+fn dir_stats(root: &Path) -> Result<(usize, u64), io::Error> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let meta = entry.metadata()?;
+        if meta.is_dir() {
+            let (f, b) = dir_stats(&entry.path())?;
+            files += f;
+            bytes += b;
+        } else {
+            files += 1;
+            bytes += meta.len();
+        }
+    }
+    Ok((files, bytes))
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<(), io::Error> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}

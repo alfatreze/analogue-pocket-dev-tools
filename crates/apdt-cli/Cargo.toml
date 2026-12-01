@@ -1,0 +1,18 @@
+[package]
+name = "apdt-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform CLI for Analogue Pocket developer tools, core linting, diagnostics, and monochrome .bin image conversion."
+
+[[bin]]
+name = "apdt"
+path = "src/main.rs"
+
+[dependencies]
+apdt-core = { path = "../apdt-core", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[lints]
+workspace = true
