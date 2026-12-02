@@ -13,7 +13,7 @@ use crate::{ErrorCode, TauError};
 use serde_json::Value;
 use std::{
     collections::HashSet,
-    fs, io,
+    io,
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -231,14 +231,14 @@ pub fn check_path_accessible(path: &Path, timeout: Duration) -> Result<(), TauEr
             return Ok(());
         };
         if tcc.setting_pane == "Removable Volumes"
-            && let Ok(meta) = fs::symlink_metadata(&tcc.root)
+            && let Ok(meta) = std::fs::symlink_metadata(&tcc.root)
             && meta.file_type().is_symlink()
-            && fs::read_link(&tcc.root).is_ok_and(|target| target == Path::new("/"))
+            && std::fs::read_link(&tcc.root).is_ok_and(|target| target == Path::new("/"))
         {
             return Ok(());
         }
         probe_path_with(&tcc, timeout, |root| {
-            let mut rd = fs::read_dir(root)?;
+            let mut rd = std::fs::read_dir(root)?;
             let _ = rd.next();
             Ok(())
         })

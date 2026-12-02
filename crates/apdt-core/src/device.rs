@@ -75,7 +75,7 @@ fn push_if_pocket(out: &mut Vec<MountedCard>, dir: &Path) {
 /// fast instead of stalling directory scans.
 pub fn discover_mounted_cards_report() -> MountedCardsReport {
     let mut cards = Vec::new();
-    let mut blocked_volumes = Vec::new();
+    let mut blocked_volumes: Vec<BlockedVolume> = Vec::new();
 
     #[cfg(target_os = "windows")]
     {
@@ -281,7 +281,9 @@ pub fn validate_eject_target(path: &Path) -> Result<PathBuf, TauError> {
         ));
     }
     let canon = fs::canonicalize(path)?;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     validate_eject_path_shape(&canon, home.as_deref())?;
     Ok(canon)
 }
