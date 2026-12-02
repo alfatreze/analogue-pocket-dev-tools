@@ -1,0 +1,2262 @@
+//! Disconnect-proof, `flock`-queued Quartus Prime fit orchestration over SSH
+//! for Linux VMs (including UTM) running Intel/Altera Quartus.
+
+use crate::{
+    ErrorCode, TauError, github_oauth,
+    quartus_report::{
+        self, QuartusCompareInput, QuartusCompareSummary, QuartusReportInput, QuartusReportSummary,
+    },
+    tcc_guard,
+};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const VM_CONFIG_FILE: &str = "quartus_vm.json";
+pub const DEFAULT_LOCK_FILE: &str = "/tmp/apdt-quartus-fit.lock";
+pub const DEFAULT_JOBS_DIR: &str = "/tmp/apdt-quartus-jobs";
+pub const DEFAULT_OUTPUT_SUBDIR: &str = "output_files";
+const DEFAULT_TAIL_LINES: usize = 40;
+const MAX_TAIL_LINES: usize = 500;
+
+pub fn default_sync_excludes() -> Vec<String> {
+    vec![
+        "output_files".into(),
+        "db".into(),
+        "incremental_db".into(),
+        ".git".into(),
+        "simulation".into(),
+        "*.sof".into(),
+        "*.pof".into(),
+        "*.rbf".into(),
+        "*.rbf_r".into(),
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct QuartusVmConfig {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub remote_base_dir: Option<String>,
+    pub quartus_bin_dir: Option<String>,
+    pub lock_file: Option<String>,
+    pub jobs_dir: Option<String>,
+    pub sync_excludes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConn {
+    pub host: String,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CmdOut {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub trait SshTransport {
+    fn run_ssh(&self, conn: &SshConn, remote_script: &str) -> Result<CmdOut, TauError>;
+    fn rsync_upload(
+        &self,
+        conn: &SshConn,
+        local_dir: &Path,
+        remote_dir: &str,
+        excludes: &[String],
+    ) -> Result<(), TauError>;
+    fn pull_outputs(
+        &self,
+        conn: &SshConn,
+        remote_output_dir: &str,
+        local_out_dir: &Path,
+        include_rbf: bool,
+    ) -> Result<Vec<String>, TauError>;
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemSshTransport;
+
+fn build_rsh_cmd(conn: &SshConn) -> String {
+    let mut parts = vec![
+        "ssh".to_string(),
+        "-o".into(),
+        "BatchMode=yes".into(),
+        "-o".into(),
+        "ConnectTimeout=10".into(),
+        "-o".into(),
+        "ServerAliveInterval=15".into(),
+        "-o".into(),
+        "ServerAliveCountMax=4".into(),
+    ];
+    if let Some(port) = conn.port {
+        parts.push("-p".into());
+        parts.push(port.to_string());
+    }
+    if let Some(ref id) = conn.identity_file {
+        parts.push("-i".into());
+        parts.push(shell_quote(id));
+    }
+    parts.join(" ")
+}
+
+fn push_ssh_args(cmd: &mut Command, conn: &SshConn, port_flag: &str) {
+    cmd.args([
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=4",
+    ]);
+    if let Some(port) = conn.port {
+        cmd.arg(port_flag).arg(port.to_string());
+    }
+    if let Some(ref id) = conn.identity_file {
+        cmd.arg("-i").arg(id);
+    }
+}
+
+fn collect_pulled_files(local_out_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(rd) = fs::read_dir(local_out_dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+impl SshTransport for SystemSshTransport {
+    fn run_ssh(&self, conn: &SshConn, remote_script: &str) -> Result<CmdOut, TauError> {
+        let mut cmd = Command::new("ssh");
+        push_ssh_args(&mut cmd, conn, "-p");
+        cmd.arg("--")
+            .arg(&conn.host)
+            .arg("sh")
+            .arg("-s")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| TauError::e(ErrorCode::Io, format!("failed to launch ssh: {e}")))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(remote_script.as_bytes())?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| TauError::e(ErrorCode::Io, format!("ssh execution failed: {e}")))?;
+        Ok(CmdOut {
+            status: output.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    fn rsync_upload(
+        &self,
+        conn: &SshConn,
+        local_dir: &Path,
+        remote_dir: &str,
+        excludes: &[String],
+    ) -> Result<(), TauError> {
+        let mkdir_out = self.run_ssh(conn, &format!("mkdir -p -- {}", shell_quote(remote_dir)))?;
+        if mkdir_out.status != 0 {
+            return Err(TauError::e(
+                ErrorCode::Io,
+                format!(
+                    "failed to prepare remote directory '{}': {}",
+                    remote_dir,
+                    mkdir_out.stderr.trim()
+                ),
+            ));
+        }
+
+        let rsh = build_rsh_cmd(conn);
+        let src_arg = format!("{}/", local_dir.to_string_lossy().trim_end_matches('/'));
+        let dest_arg = format!("{}:{}/", conn.host, remote_dir.trim_end_matches('/'));
+        let mut cmd = Command::new("rsync");
+        cmd.args(["-az", "--delete", "-e", &rsh]);
+        for ex in excludes {
+            let trimmed = ex.trim();
+            if !trimmed.is_empty() {
+                cmd.arg("--exclude").arg(trimmed);
+            }
+        }
+        cmd.arg(&src_arg).arg(&dest_arg);
+        let out = cmd.output().map_err(|e| {
+            TauError::e(
+                ErrorCode::Io,
+                format!("failed to invoke rsync for VM upload: {e}"),
+            )
+        })?;
+        if !out.status.success() {
+            return Err(TauError::e(
+                ErrorCode::Io,
+                format!(
+                    "rsync upload to {} failed: {}",
+                    conn.host,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn pull_outputs(
+        &self,
+        conn: &SshConn,
+        remote_output_dir: &str,
+        local_out_dir: &Path,
+        include_rbf: bool,
+    ) -> Result<Vec<String>, TauError> {
+        fs::create_dir_all(local_out_dir)?;
+        let rsh = build_rsh_cmd(conn);
+        let remote_clean = remote_output_dir.trim_end_matches('/');
+        let src_arg = format!("{}:{remote_clean}/", conn.host);
+        let mut cmd = Command::new("rsync");
+        cmd.args([
+            "-avz",
+            "-e",
+            &rsh,
+            "--include=*.map.rpt",
+            "--include=*.fit.rpt",
+            "--include=*.sta.rpt",
+        ]);
+        if include_rbf {
+            cmd.arg("--include=*.rbf");
+        }
+        cmd.args(["--exclude=*", &src_arg])
+            .arg(local_out_dir.as_os_str());
+        let rsync_ok = cmd.output().is_ok_and(|o| o.status.success());
+        if !rsync_ok {
+            // Fallback to scp per pattern in case rsync is absent on the guest VM.
+            let mut patterns = vec!["*.map.rpt", "*.fit.rpt", "*.sta.rpt"];
+            if include_rbf {
+                patterns.push("*.rbf");
+            }
+            for pat in patterns {
+                let mut scp = Command::new("scp");
+                push_ssh_args(&mut scp, conn, "-P");
+                scp.arg(format!("{}:{remote_clean}/{pat}", conn.host))
+                    .arg(local_out_dir.as_os_str());
+                let _ = scp.output();
+            }
+        }
+        Ok(collect_pulled_files(local_out_dir))
+    }
+}
+
+pub fn shell_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub fn validate_ssh_host(raw: &str) -> Result<String, TauError> {
+    let host = raw.trim();
+    if host.is_empty() {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "SSH host cannot be empty.",
+        ));
+    }
+    if host.starts_with('-') {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid SSH host '{host}': cannot start with '-'."),
+        ));
+    }
+    if host.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | '\'' | '"'
+            )
+    }) {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid SSH host '{host}': contains disallowed characters."),
+        ));
+    }
+    Ok(host.to_string())
+}
+
+pub fn validate_job_id(raw: &str) -> Result<String, TauError> {
+    let id = raw.trim();
+    if id.is_empty() || id.len() > 96 {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid job_id '{id}' (must be 1..=96 chars)."),
+        ));
+    }
+    if id.starts_with('.')
+        || id.starts_with('-')
+        || id.contains("..")
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid job_id '{id}': allowed characters are [A-Za-z0-9._-]."),
+        ));
+    }
+    Ok(id.to_string())
+}
+
+pub fn validate_remote_path(raw: &str, what: &str) -> Result<String, TauError> {
+    let p = raw.trim();
+    if p.is_empty() || p.chars().any(|c| matches!(c, '\0' | '\r' | '\n')) {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid {what} '{p}'."),
+        ));
+    }
+    Ok(p.to_string())
+}
+
+pub fn validate_project_name(raw: &str, what: &str) -> Result<String, TauError> {
+    let p = raw.trim();
+    if p.is_empty()
+        || p.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|' | '&' | '$' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | '\'' | '"'
+                )
+        })
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid {what} '{p}'."),
+        ));
+    }
+    Ok(p.to_string())
+}
+
+pub fn validate_seed(seed: u32) -> Result<u32, TauError> {
+    if seed == 0 {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "invalid seed '0': Quartus fitter seed must be >= 1.",
+        ));
+    }
+    Ok(seed)
+}
+
+pub fn validate_qsf_value(raw: &str, what: &str) -> Result<String, TauError> {
+    let val = raw.trim();
+    if val.is_empty()
+        || val.chars().any(|c| {
+            c.is_control() || matches!(c, '\r' | '\n' | ';' | '$' | '[' | ']' | '`' | '\\' | '"')
+        })
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid {what} '{val}': contains disallowed characters."),
+        ));
+    }
+    Ok(val.to_string())
+}
+
+pub fn validate_global_assignment(raw: &str) -> Result<(String, String), TauError> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid --set-global '{raw}': expected KEY=VALUE."),
+        ));
+    };
+    let key = k.trim();
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid QSF global assignment key '{key}': allowed [A-Za-z0-9_]."),
+        ));
+    }
+    let val = validate_qsf_value(v, &format!("QSF global value for '{key}'"))?;
+    Ok((key.to_string(), val))
+}
+
+pub fn validate_relative_input_path(raw: &str, what: &str) -> Result<String, TauError> {
+    let p = raw.trim();
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\r' | '\n'
+                        | ';'
+                        | '$'
+                        | '['
+                        | ']'
+                        | '`'
+                        | '"'
+                        | '\''
+                        | '|'
+                        | '&'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                )
+        })
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid relative {what} path '{p}'."),
+        ));
+    }
+    if Path::new(p).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    }) {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid {what} path '{p}': '..' and absolute roots are disallowed."),
+        ));
+    }
+    Ok(p.to_string())
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut s: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.len() > 36 {
+        s.truncate(36);
+    }
+    let trimmed = s.trim_matches(['_', '-']).to_string();
+    if trimmed.is_empty() {
+        "fit".to_string()
+    } else {
+        trimmed
+    }
+}
+
+pub fn vm_config_path(cfg_dir: &Path) -> PathBuf {
+    cfg_dir.join(VM_CONFIG_FILE)
+}
+
+pub fn read_vm_config(cfg_dir: &Path) -> Result<QuartusVmConfig, TauError> {
+    let path = vm_config_path(cfg_dir);
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| {
+            TauError::e(
+                ErrorCode::Json,
+                format!("corrupt Quartus VM config '{}': {e}", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(QuartusVmConfig::default()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn write_vm_config(cfg_dir: &Path, cfg: &QuartusVmConfig) -> Result<(), TauError> {
+    fs::create_dir_all(cfg_dir)?;
+    let path = vm_config_path(cfg_dir);
+    let body = serde_json::to_string_pretty(cfg)
+        .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+    fs::write(&path, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub fn resolve_default_config_dir() -> PathBuf {
+    github_oauth::default_config_dir()
+}
+
+pub fn build_quartus_path_snippet(quartus_bin_dir: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(dir) = quartus_bin_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("PATH={}:$PATH; export PATH", shell_quote(dir)));
+    }
+    parts.push(
+        "if ! command -v quartus_sh >/dev/null 2>&1; then \
+         for qdir in /opt/intelFPGA*/*/quartus/bin \"$HOME\"/intelFPGA*/*/quartus/bin /opt/altera*/*/quartus/bin \"$HOME\"/altera*/*/quartus/bin; do \
+           if [ -x \"$qdir/quartus_sh\" ]; then PATH=\"$qdir:$PATH\"; export PATH; break; fi; \
+         done; \
+       fi".into(),
+    );
+    parts.join("\n")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct VmConfigInput {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub remote_base_dir: Option<String>,
+    pub quartus_bin_dir: Option<String>,
+    pub lock_file: Option<String>,
+    pub jobs_dir: Option<String>,
+    pub sync_excludes: Option<Vec<String>>,
+    pub clear: bool,
+    pub test: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VmProbeResult {
+    pub reachable: bool,
+    pub uname: Option<String>,
+    pub has_flock: bool,
+    pub has_rsync: bool,
+    pub quartus_sh_path: Option<String>,
+    pub quartus_version: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VmConfigResult {
+    pub config_path: String,
+    pub config: QuartusVmConfig,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub probe: Option<VmProbeResult>,
+}
+
+fn conn_from_cfg_and_overrides(
+    cfg: &QuartusVmConfig,
+    host_override: Option<&str>,
+    port_override: Option<u16>,
+    identity_override: Option<&str>,
+) -> Result<SshConn, TauError> {
+    let raw_host = host_override
+        .or(cfg.host.as_deref())
+        .ok_or_else(|| {
+            TauError::e(
+                ErrorCode::InvalidPathReference,
+                "No Quartus VM SSH host configured. Run `apdt quartus-fit config --host user@vm` or pass `host`.",
+            )
+        })?;
+    let host = validate_ssh_host(raw_host)?;
+    let port = port_override.or(cfg.port);
+    let identity_file = identity_override
+        .or(cfg.identity_file.as_deref())
+        .map(|p| validate_remote_path(p, "identity_file"))
+        .transpose()?;
+    Ok(SshConn {
+        host,
+        port,
+        identity_file,
+    })
+}
+
+pub fn probe_vm<T: SshTransport>(
+    transport: &T,
+    conn: &SshConn,
+    quartus_bin_dir: Option<&str>,
+) -> Result<VmProbeResult, TauError> {
+    let qpath = build_quartus_path_snippet(quartus_bin_dir);
+    let script = format!(
+        "{qpath}\n\
+         echo \"UNAME=$(uname -srm 2>/dev/null || echo unknown)\"\n\
+         if command -v flock >/dev/null 2>&1; then echo \"FLOCK=1\"; else echo \"FLOCK=0\"; fi\n\
+         if command -v rsync >/dev/null 2>&1; then echo \"RSYNC=1\"; else echo \"RSYNC=0\"; fi\n\
+         QSH=$(command -v quartus_sh 2>/dev/null || true)\n\
+         echo \"QSH=$QSH\"\n\
+         if [ -n \"$QSH\" ]; then QVER=$($QSH --version 2>/dev/null | head -n 1); echo \"QVER=$QVER\"; fi\n"
+    );
+    let out = match transport.run_ssh(conn, &script) {
+        Ok(o) => o,
+        Err(e) => {
+            return Ok(VmProbeResult {
+                reachable: false,
+                error: Some(e.message),
+                ..Default::default()
+            });
+        }
+    };
+    if out.status != 0 {
+        return Ok(VmProbeResult {
+            reachable: false,
+            error: Some(format!("SSH exited {}: {}", out.status, out.stderr.trim())),
+            ..Default::default()
+        });
+    }
+    let mut res = VmProbeResult {
+        reachable: true,
+        ..Default::default()
+    };
+    for line in out.stdout.lines() {
+        if let Some(v) = line.strip_prefix("UNAME=") {
+            res.uname = Some(v.trim().to_string());
+        } else if let Some(v) = line.strip_prefix("FLOCK=") {
+            res.has_flock = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("RSYNC=") {
+            res.has_rsync = v.trim() == "1";
+        } else if let Some(v) = line.strip_prefix("QSH=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                res.quartus_sh_path = Some(t.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("QVER=") {
+            let t = v.trim();
+            if !t.is_empty() {
+                res.quartus_version = Some(t.to_string());
+            }
+        }
+    }
+    Ok(res)
+}
+
+pub fn configure_vm<T: SshTransport>(
+    transport: &T,
+    cfg_dir: &Path,
+    input: &VmConfigInput,
+) -> Result<VmConfigResult, TauError> {
+    if input.clear {
+        let p = vm_config_path(cfg_dir);
+        let _ = fs::remove_file(&p);
+        return Ok(VmConfigResult {
+            config_path: p.to_string_lossy().into_owned(),
+            config: QuartusVmConfig::default(),
+            probe: None,
+        });
+    }
+
+    let mut cfg = read_vm_config(cfg_dir)?;
+    let mut dirty = false;
+
+    if let Some(ref h) = input.host {
+        cfg.host = Some(validate_ssh_host(h)?);
+        dirty = true;
+    }
+    if let Some(p) = input.port {
+        cfg.port = Some(p);
+        dirty = true;
+    }
+    if let Some(ref id) = input.identity_file {
+        cfg.identity_file = Some(validate_remote_path(id, "identity_file")?);
+        dirty = true;
+    }
+    if let Some(ref rb) = input.remote_base_dir {
+        cfg.remote_base_dir = Some(validate_remote_path(rb, "remote_base_dir")?);
+        dirty = true;
+    }
+    if let Some(ref qb) = input.quartus_bin_dir {
+        cfg.quartus_bin_dir = Some(validate_remote_path(qb, "quartus_bin_dir")?);
+        dirty = true;
+    }
+    if let Some(ref lf) = input.lock_file {
+        cfg.lock_file = Some(validate_remote_path(lf, "lock_file")?);
+        dirty = true;
+    }
+    if let Some(ref jd) = input.jobs_dir {
+        cfg.jobs_dir = Some(validate_remote_path(jd, "jobs_dir")?);
+        dirty = true;
+    }
+    if let Some(ref ex) = input.sync_excludes {
+        cfg.sync_excludes = ex.clone();
+        dirty = true;
+    }
+
+    if dirty {
+        write_vm_config(cfg_dir, &cfg)?;
+    }
+
+    let probe = if input.test {
+        let conn = conn_from_cfg_and_overrides(&cfg, None, None, None)?;
+        Some(probe_vm(transport, &conn, cfg.quartus_bin_dir.as_deref())?)
+    } else {
+        None
+    };
+
+    Ok(VmConfigResult {
+        config_path: vm_config_path(cfg_dir).to_string_lossy().into_owned(),
+        config: cfg,
+        probe,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct StartFitInput {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub local_src: Option<String>,
+    pub remote_dir: Option<String>,
+    pub project: Option<String>,
+    pub revision: Option<String>,
+    pub command: Option<String>,
+    pub label: Option<String>,
+    pub skip_sync: bool,
+    pub extra_excludes: Vec<String>,
+    /// Behavior when VM lock or external Quartus process is active: `"queue"` (default) or `"refuse"`.
+    pub if_busy: Option<String>,
+    /// Inject `set_instance_assignment -name VIRTUAL_PIN ON -to *` into the target `.qsf` before compiling.
+    pub virtual_pins: bool,
+    /// Override `TOP_LEVEL_ENTITY` (and bootstrap Cyclone V `.qpf`/`.qsf` if absent).
+    pub top_entity: Option<String>,
+    /// Set `set_global_assignment -name SEED <seed>` before compiling.
+    pub seed: Option<u32>,
+    /// Set `set_global_assignment -name OPTIMIZATION_MODE "<mode>"` before compiling.
+    pub optimization_mode: Option<String>,
+    /// Extra `KEY=VALUE` pairs injected as `set_global_assignment -name KEY VALUE` before compiling.
+    pub global_assignments: Vec<String>,
+    /// Explicit `.v`/`.sv` source files (relative to `remote_dir`) to register in the target `.qsf`.
+    pub verilog_files: Vec<String>,
+    /// Explicit `.sdc` constraint files (relative to `remote_dir`) to register in the target `.qsf`.
+    pub sdc_files: Vec<String>,
+    /// Rename IEEE-1364 escaped identifiers (`\foo.bar `) in VM copies of `.v`/`.sv` files before compiling.
+    pub sanitize_identifiers: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StartFitResult {
+    pub job_id: String,
+    pub state: String,
+    pub detached: bool,
+    pub host: String,
+    pub remote_dir: String,
+    pub remote_job_dir: String,
+    pub lock_file: String,
+    pub command: String,
+    pub synced: bool,
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+const QUARTUS_PROC_REGEX: &str = "[q]uartus_(sh|map|fit|sta|asm|syn|eda|cdb|pow|tan)";
+
+fn format_qsf_assignment_arg(val: &str) -> String {
+    if val.chars().any(char::is_whitespace) {
+        format!("\"{val}\"")
+    } else {
+        val.to_string()
+    }
+}
+
+pub fn build_sanitize_identifiers_snippet(verilog_files: &[String]) -> String {
+    let quoted_files = verilog_files
+        .iter()
+        .map(|f| shell_quote(f))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let args_suffix = if quoted_files.is_empty() {
+        String::new()
+    } else {
+        format!(" {quoted_files}")
+    };
+    r#"if command -v python3 >/dev/null 2>&1; then
+python3 -__ARGS_SUFFIX__ <<'__APDT_SAN_PY__'
+import os, re, sys
+KW = {
+    'always','always_comb','always_ff','always_latch','and','assign','automatic','begin',
+    'bit','buf','bufif0','bufif1','byte','case','casex','casez','cell','chandle','class',
+    'clocking','cmos','config','const','constraint','context','continue','cover',
+    'covergroup','coverpoint','cross','deassign','default','defparam','design','disable',
+    'dist','do','edge','else','end','endcase','endclass','endclocking','endconfig',
+    'endfunction','endgenerate','endgroup','endinterface','endmodule','endpackage',
+    'endprimitive','endprogram','endproperty','endspecify','endsequence','endtable',
+    'endtask','enum','event','eventually','expect','export','extends','extern','final',
+    'first_match','for','force','foreach','forever','fork','forkjoin','function','generate',
+    'genvar','global','highz0','highz1','if','iff','ifnone','ignore_bins','illegal_bins',
+    'implements','implies','import','incdir','include','initial','inout','input','inside',
+    'instance','int','integer','interface','intersect','join','join_any','join_none',
+    'large','let','liblist','library','local','localparam','logic','longint','macromodule',
+    'matches','medium','modport','module','nand','negedge','new','nexttime','nmos','nor',
+    'noshowcancelled','not','notif0','notif1','null','or','output','package','packed',
+    'parameter','pmos','posedge','primitive','priority','program','property','protected',
+    'pull0','pull1','pulldown','pullup','pulsestyle_ondetect','pulsestyle_onevent',
+    'pure','rand','randc','randcase','randsequence','rcmos','real','realtime','ref','reg',
+    'reject_on','release','repeat','restrict','return','rnmos','rpmos','rtran','rtranif0',
+    'rtranif1','s_always','s_eventually','s_nexttime','s_until','s_until_with','scalared',
+    'sequence','shortint','shortreal','showcancelled','signed','small','soft','solve',
+    'specify','specparam','static','string','strong','strong0','strong1','struct',
+    'super','supply0','supply1','sync_accept_on','sync_reject_on','table','tagged','task',
+    'this','throughout','time','timeprecision','timeunit','tran','tranif0','tranif1',
+    'tri','tri0','tri1','triand','trior','trireg','type','typedef','union','unique',
+    'unique0','unsigned','until','until_with','untyped','use','uwire','var','vectored',
+    'virtual','void','wait','wait_order','wand','weak','weak0','weak1','while',
+    'wildcard','wire','with','within','wor','xnor','xor',
+}
+TOKEN_RE = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*"|\\([^\s]+)')
+def repl(m):
+    raw = m.group(1)
+    if raw is None:
+        return m.group(0)
+    s = re.sub(r'[^A-Za-z0-9_]', '_', raw)
+    if not s or s[0].isdigit() or s in KW:
+        s = 'cl_' + s
+    return s
+targets = sys.argv[1:]
+if not targets:
+    targets = []
+    skip = {'db', 'incremental_db', 'output_files'}
+    for root, dirs, files in os.walk('.'):
+        dirs[:] = sorted(d for d in dirs if d not in skip)
+        for f in sorted(files):
+            if f.endswith('.v') or f.endswith('.sv'):
+                targets.append(os.path.join(root, f))
+for p in targets:
+    if not os.path.isfile(p):
+        continue
+    with open(p, 'r', encoding='utf-8', errors='surrogateescape') as fh:
+        src = fh.read()
+    dst = TOKEN_RE.sub(repl, src)
+    if dst != src:
+        with open(p, 'w', encoding='utf-8', errors='surrogateescape') as fh:
+            fh.write(dst)
+__APDT_SAN_PY__
+elif command -v perl >/dev/null 2>&1; then
+perl -__ARGS_SUFFIX__ <<'__APDT_SAN_PL__'
+use strict;
+use warnings;
+use File::Find;
+my %kw = map { $_ => 1 } qw(
+    always always_comb always_ff always_latch and assign automatic begin
+    bit buf bufif0 bufif1 byte case casex casez cell chandle class
+    clocking cmos config const constraint context continue cover
+    covergroup coverpoint cross deassign default defparam design disable
+    dist do edge else end endcase endclass endclocking endconfig
+    endfunction endgenerate endgroup endinterface endmodule endpackage
+    endprimitive endprogram endproperty endspecify endsequence endtable
+    endtask enum event eventually expect export extends extern final
+    first_match for force foreach forever fork forkjoin function generate
+    genvar global highz0 highz1 if iff ifnone ignore_bins illegal_bins
+    implements implies import incdir include initial inout input inside
+    instance int integer interface intersect join join_any join_none
+    large let liblist library local localparam logic longint macromodule
+    matches medium modport module nand negedge new nexttime nmos nor
+    noshowcancelled not notif0 notif1 null or output package packed
+    parameter pmos posedge primitive priority program property protected
+    pull0 pull1 pulldown pullup pulsestyle_ondetect pulsestyle_onevent
+    pure rand randc randcase randsequence rcmos real realtime ref reg
+    reject_on release repeat restrict return rnmos rpmos rtran rtranif0
+    rtranif1 scalared sequence shortint shortreal showcancelled signed small
+    soft solve specify specparam static string strong strong0 strong1
+    struct super supply0 supply1 table tagged task this throughout time
+    timeprecision timeunit tran tranif0 tranif1 tri tri0 tri1 triand trior
+    trireg type typedef union unique unique0 unsigned until wait wand
+    weak weak0 weak1 while wildcard wire with within wor xnor xor
+);
+my @targets = @ARGV;
+if (!@targets) {
+    find({
+        preprocess => sub { return grep { !/^(\.|db|incremental_db|output_files)$/ } @_; },
+        wanted => sub {
+            return unless -f $_ && /\.(?:s?v)\z/;
+            push @targets, $File::Find::name;
+        },
+    }, '.');
+    @targets = sort @targets;
+}
+for my $p (@targets) {
+    next unless -f $p;
+    local $/;
+    open my $in, '<:raw', $p or die "open $p: $!";
+    my $src = <$in>;
+    close $in;
+    my $dst = $src;
+    $dst =~ s{(//[^\n]*|/\*[\s\S]*?\*/|"(?:\\.|[^"\\])*")|\\([^\s]+)}{
+        if (defined $1) { $1 }
+        else {
+            my $s = $2;
+            $s =~ s/[^A-Za-z0-9_]/_/g;
+            $s = 'cl_' . $s if $s eq '' || $s =~ /^[0-9]/ || $kw{$s};
+            $s;
+        }
+    }ge;
+    if ($dst ne $src) {
+        open my $out, '>:raw', $p or die "write $p: $!";
+        print {$out} $dst;
+        close $out;
+    }
+}
+__APDT_SAN_PL__
+else
+  echo 'apdt --sanitize-identifiers requires python3 or perl on the VM.' >&2
+  exit 1
+fi
+"#
+    .replace("__ARGS_SUFFIX__", &args_suffix)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_qsf_prep_snippet(
+    project: Option<&str>,
+    revision: Option<&str>,
+    top_entity: Option<&str>,
+    virtual_pins: bool,
+    seed: Option<u32>,
+    optimization_mode: Option<&str>,
+    globals: &[(String, String)],
+    verilog_files: &[String],
+    sdc_files: &[String],
+) -> String {
+    let needs_prep = virtual_pins
+        || top_entity.is_some()
+        || seed.is_some()
+        || optimization_mode.is_some()
+        || !globals.is_empty()
+        || !verilog_files.is_empty()
+        || !sdc_files.is_empty();
+    if !needs_prep {
+        return String::new();
+    }
+    let proj_base = project
+        .map(|p| {
+            p.trim_end_matches(".qpf")
+                .trim_end_matches(".qsf")
+                .to_string()
+        })
+        .or_else(|| top_entity.map(str::to_string));
+    let qsf_name = revision
+        .map(|r| format!("{}.qsf", r.trim_end_matches(".qsf")))
+        .or_else(|| proj_base.as_ref().map(|b| format!("{b}.qsf")));
+    let qpf_name = proj_base.as_ref().map(|b| format!("{b}.qpf"));
+
+    let mut out = String::new();
+    if let Some(ref qsf) = qsf_name {
+        out.push_str(&format!("APDT_QSF={}\n", shell_quote(qsf)));
+    } else {
+        out.push_str("APDT_QSF=$(ls -1 *.qsf 2>/dev/null | head -n 1)\n");
+    }
+    if let (Some(qpf), Some(rev)) = (
+        qpf_name.as_ref(),
+        revision
+            .map(|r| r.trim_end_matches(".qsf"))
+            .or(proj_base.as_deref()),
+    ) {
+        out.push_str(&format!(
+            "if [ ! -f {qqpf} ]; then\n\
+             printf 'PROJECT_REVISION = \"%s\"\\n' {qrev} > {qqpf}\n\
+             fi\n",
+            qqpf = shell_quote(qpf),
+            qrev = shell_quote(rev),
+        ));
+    }
+    let autodiscover_sources = if verilog_files.is_empty() {
+        "APDT_FOUND_V=0\n\
+         for vf in *.sv; do [ -f \"$vf\" ] && { printf 'set_global_assignment -name SYSTEMVERILOG_FILE \"%s\"\\n' \"$vf\" >> \"$APDT_QSF\"; APDT_FOUND_V=1; }; done\n\
+         for vf in *.v; do [ -f \"$vf\" ] && { printf 'set_global_assignment -name VERILOG_FILE \"%s\"\\n' \"$vf\" >> \"$APDT_QSF\"; APDT_FOUND_V=1; }; done\n\
+         if [ \"$APDT_FOUND_V\" -eq 0 ]; then\n\
+           find . -maxdepth 3 \\( -path './db' -o -path './incremental_db' -o -path './output_files' \\) -prune -o -type f \\( -name '*.sv' -o -name '*.v' \\) -print | sort | while IFS= read -r vf; do\n\
+             vf_clean=${vf#./}\n\
+             case \"$vf_clean\" in\n\
+               *.sv) printf 'set_global_assignment -name SYSTEMVERILOG_FILE \"%s\"\\n' \"$vf_clean\" >> \"$APDT_QSF\" ;;\n\
+               *.v) printf 'set_global_assignment -name VERILOG_FILE \"%s\"\\n' \"$vf_clean\" >> \"$APDT_QSF\" ;;\n\
+             esac\n\
+           done\n\
+         fi\n"
+    } else {
+        ""
+    };
+    let autodiscover_sdc = if sdc_files.is_empty() {
+        "for sf in *.sdc; do [ -f \"$sf\" ] && printf 'set_global_assignment -name SDC_FILE \"%s\"\\n' \"$sf\" >> \"$APDT_QSF\"; done\n"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "if [ -n \"$APDT_QSF\" ] && [ ! -f \"$APDT_QSF\" ]; then\n\
+         cat > \"$APDT_QSF\" <<'__APDT_QSF_BASE__'\n\
+         set_global_assignment -name FAMILY \"Cyclone V\"\n\
+         set_global_assignment -name DEVICE 5CEBA4F23C8\n\
+         __APDT_QSF_BASE__\n\
+         {autodiscover_sources}\
+         {autodiscover_sdc}\
+         fi\n"
+    ));
+
+    let mut override_lines = Vec::new();
+    for vf in verilog_files {
+        let kind = if vf.to_ascii_lowercase().ends_with(".sv") {
+            "SYSTEMVERILOG_FILE"
+        } else {
+            "VERILOG_FILE"
+        };
+        override_lines.push(format!("set_global_assignment -name {kind} \"{vf}\""));
+    }
+    for sf in sdc_files {
+        override_lines.push(format!("set_global_assignment -name SDC_FILE \"{sf}\""));
+    }
+    if let Some(top) = top_entity {
+        override_lines.push(format!(
+            "set_global_assignment -name TOP_LEVEL_ENTITY {top}"
+        ));
+    }
+    if virtual_pins {
+        override_lines.push("set_instance_assignment -name VIRTUAL_PIN ON -to *".to_string());
+    }
+    if let Some(s) = seed {
+        override_lines.push(format!("set_global_assignment -name SEED {s}"));
+    }
+    if let Some(mode) = optimization_mode {
+        override_lines.push(format!(
+            "set_global_assignment -name OPTIMIZATION_MODE \"{mode}\""
+        ));
+    }
+    for (k, v) in globals {
+        override_lines.push(format!(
+            "set_global_assignment -name {k} {}",
+            format_qsf_assignment_arg(v)
+        ));
+    }
+
+    if !override_lines.is_empty() {
+        let block = override_lines.join("\n");
+        out.push_str(&format!(
+            "if [ -n \"$APDT_QSF\" ]; then\n\
+             if [ -f \"$APDT_QSF\" ]; then\n\
+               awk '\n\
+                 /^# apdt:overrides:begin$/ {{ skip=1; next }}\n\
+                 /^# apdt:overrides:end$/ {{ skip=0; next }}\n\
+                 /^# apdt:top_entity$/ {{ getline; next }}\n\
+                 /^# apdt:virtual_pins$/ {{ getline; next }}\n\
+                 !skip {{ print }}\n\
+               ' \"$APDT_QSF\" > \"$APDT_QSF.apdt_tmp\" && mv \"$APDT_QSF.apdt_tmp\" \"$APDT_QSF\"\n\
+             fi\n\
+             cat >> \"$APDT_QSF\" <<'__APDT_QSF_OVR__'\n\
+             # apdt:overrides:begin\n\
+             {block}\n\
+             # apdt:overrides:end\n\
+             __APDT_QSF_OVR__\n\
+             fi\n"
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_run_script(
+    job_id: &str,
+    remote_job_dir: &str,
+    remote_dir: &str,
+    lock_file: &str,
+    holder_file: &str,
+    label: &str,
+    quartus_bin_dir: Option<&str>,
+    sanitize_snippet: &str,
+    qsf_prep: &str,
+    compile_cmd: &str,
+) -> String {
+    let qpath = build_quartus_path_snippet(quartus_bin_dir);
+    let prep_block = if sanitize_snippet.trim().is_empty() && qsf_prep.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "(\n\
+             :\n\
+             {sanitize_snippet}\n\
+             {qsf_prep}\n\
+             ) >> \"$JOB_DIR/fit.log\" 2>&1 || {{ EC=$?; rm -f \"$HOLDER_FILE\"; printf '%s\\n' \"$EC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"; FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ); write_meta failed; exit \"$EC\"; }}\n"
+        )
+    };
+
+    format!(
+        "#!/bin/sh\n\
+         trap '' HUP\n\
+         JOB_ID={qid}\n\
+         JOB_DIR={qjob_dir}\n\
+         REMOTE_DIR={qrdir}\n\
+         LOCK_FILE={qlock}\n\
+         HOLDER_FILE={qholder}\n\
+         LABEL={qlabel}\n\
+         QUEUED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+         STARTED_AT=''\n\
+         FINISHED_AT=''\n\
+         write_meta() {{\n\
+           cat > \"$JOB_DIR/meta.env.tmp\" <<EOF\n\
+         JOB_ID=$JOB_ID\n\
+         STATE=$1\n\
+         LABEL=$LABEL\n\
+         REMOTE_DIR=$REMOTE_DIR\n\
+         QUEUED_AT=$QUEUED_AT\n\
+         STARTED_AT=$STARTED_AT\n\
+         FINISHED_AT=$FINISHED_AT\n\
+         WRAPPER_PID=$$\n\
+         EOF\n\
+           mv \"$JOB_DIR/meta.env.tmp\" \"$JOB_DIR/meta.env\"\n\
+         }}\n\
+         mkdir -p \"$JOB_DIR\" \"$REMOTE_DIR\"\n\
+         write_meta queued\n\
+         exec 9>>\"$LOCK_FILE\"\n\
+         flock -x 9\n\
+         while ps -eo args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' >/dev/null 2>&1; do\n\
+           if [ -f \"$JOB_DIR/canceled\" ]; then break; fi\n\
+           sleep 5\n\
+         done\n\
+         if [ -f \"$JOB_DIR/canceled\" ]; then\n\
+           FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+           write_meta canceled\n\
+           exit 0\n\
+         fi\n\
+         STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+         echo \"$JOB_ID $LABEL $STARTED_AT $$\" > \"$HOLDER_FILE\"\n\
+         write_meta running\n\
+         {qpath}\n\
+         cd \"$REMOTE_DIR\" || exit 1\n\
+         {prep_block}\
+         set +e\n\
+         ({compile_cmd}) >> \"$JOB_DIR/fit.log\" 2>&1 &\n\
+         CPID=$!\n\
+         echo \"$CPID\" > \"$JOB_DIR/child.pid\"\n\
+         wait \"$CPID\"\n\
+         EC=$?\n\
+         rm -f \"$JOB_DIR/child.pid\" \"$HOLDER_FILE\"\n\
+         printf '%s\\n' \"$EC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"\n\
+         FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+         if [ -f \"$JOB_DIR/canceled\" ]; then\n\
+           write_meta canceled\n\
+         elif [ \"$EC\" -eq 0 ]; then\n\
+           write_meta succeeded\n\
+         else\n\
+           write_meta failed\n\
+         fi\n",
+        qid = shell_quote(job_id),
+        qjob_dir = shell_quote(remote_job_dir),
+        qrdir = shell_quote(remote_dir),
+        qlock = shell_quote(lock_file),
+        qholder = shell_quote(holder_file),
+        qlabel = shell_quote(label),
+    )
+}
+
+pub fn start_fit<T: SshTransport>(
+    transport: &T,
+    cfg_dir: &Path,
+    input: &StartFitInput,
+) -> Result<StartFitResult, TauError> {
+    let if_busy = input
+        .if_busy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("queue");
+    if !matches!(if_busy, "queue" | "refuse") {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid if_busy '{if_busy}' (expected 'queue' or 'refuse')."),
+        ));
+    }
+
+    let clean_top = input
+        .top_entity
+        .as_deref()
+        .map(|t| validate_project_name(t, "top_entity"))
+        .transpose()?;
+    let clean_seed = input.seed.map(validate_seed).transpose()?;
+    let clean_opt_mode = input
+        .optimization_mode
+        .as_deref()
+        .map(|m| validate_qsf_value(m, "optimization_mode"))
+        .transpose()?;
+    let mut clean_globals = Vec::with_capacity(input.global_assignments.len());
+    for pair in &input.global_assignments {
+        clean_globals.push(validate_global_assignment(pair)?);
+    }
+    let mut clean_verilog = Vec::with_capacity(input.verilog_files.len());
+    for vf in &input.verilog_files {
+        clean_verilog.push(validate_relative_input_path(vf, "verilog_file")?);
+    }
+    let mut clean_sdc = Vec::with_capacity(input.sdc_files.len());
+    for sf in &input.sdc_files {
+        clean_sdc.push(validate_relative_input_path(sf, "sdc_file")?);
+    }
+
+    let cfg = read_vm_config(cfg_dir)?;
+    let conn = conn_from_cfg_and_overrides(
+        &cfg,
+        input.host.as_deref(),
+        input.port,
+        input.identity_file.as_deref(),
+    )?;
+
+    let clean_proj = input
+        .project
+        .as_deref()
+        .map(|p| validate_project_name(p, "project"))
+        .transpose()?;
+    let clean_rev = input
+        .revision
+        .as_deref()
+        .map(|r| validate_project_name(r, "revision"))
+        .transpose()?;
+
+    let compile_cmd = if let Some(ref custom) = input.command {
+        let trimmed = custom.trim();
+        if trimmed.is_empty() {
+            return Err(TauError::e(
+                ErrorCode::InvalidPathReference,
+                "custom fit command cannot be empty.",
+            ));
+        }
+        trimmed.to_string()
+    } else if let Some(ref p) = clean_proj {
+        if let Some(ref r) = clean_rev {
+            format!(
+                "quartus_sh --flow compile {} -c {}",
+                shell_quote(p),
+                shell_quote(r)
+            )
+        } else {
+            format!("quartus_sh --flow compile {}", shell_quote(p))
+        }
+    } else if let Some(ref top) = clean_top {
+        let qpf = format!("{top}.qpf");
+        format!("quartus_sh --flow compile {}", shell_quote(&qpf))
+    } else {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "provide `project` (for quartus_sh --flow compile), `top_entity`, or custom `command`.",
+        ));
+    };
+
+    let local_leaf = input
+        .local_src
+        .as_deref()
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .map(sanitize_slug);
+    let proj_leaf = clean_proj
+        .as_deref()
+        .or(clean_top.as_deref())
+        .map(|p| p.trim_end_matches(".qpf"))
+        .map(sanitize_slug);
+
+    let remote_dir = if let Some(ref rd) = input.remote_dir {
+        validate_remote_path(rd, "remote_dir")?
+    } else {
+        let base = cfg
+            .remote_base_dir
+            .as_deref()
+            .unwrap_or("/tmp/apdt-quartus-builds")
+            .trim_end_matches('/');
+        let leaf = local_leaf
+            .clone()
+            .or_else(|| proj_leaf.clone())
+            .unwrap_or_else(|| "default".into());
+        format!("{base}/{leaf}")
+    };
+
+    let lock_file = validate_remote_path(
+        cfg.lock_file.as_deref().unwrap_or(DEFAULT_LOCK_FILE),
+        "lock_file",
+    )?;
+    let jobs_dir = validate_remote_path(
+        cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
+        "jobs_dir",
+    )?;
+    let holder_file = format!("{lock_file}.holder");
+
+    if if_busy == "refuse" {
+        let busy_script = format!(
+            "echo '---APDT_LOCK_START---'\n\
+             if command -v flock >/dev/null 2>&1; then\n\
+               if flock -n {qlock} -c true 2>/dev/null; then echo 'LOCK_BUSY=0'; else echo 'LOCK_BUSY=1'; fi\n\
+             else echo 'LOCK_BUSY=0'; fi\n\
+             if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
+             echo '---APDT_LOCK_END---'\n\
+             echo '---APDT_PROCS_START---'\n\
+             ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+             echo '---APDT_PROCS_END---'\n",
+            qlock = shell_quote(&lock_file),
+            qholder = shell_quote(&holder_file),
+        );
+        let probe = transport.run_ssh(&conn, &busy_script)?;
+        if probe.status != 0 {
+            return Err(TauError::e(
+                ErrorCode::Io,
+                format!("SSH VM busy pre-check failed: {}", probe.stderr.trim()),
+            ));
+        }
+        let lock_lines = extract_section(&probe.stdout, "LOCK");
+        let lock_refs: Vec<&str> = lock_lines.iter().map(String::as_str).collect();
+        let lock_kv = parse_env_kv(&lock_refs);
+        let lock_busy = lock_kv.get("LOCK_BUSY").is_some_and(|v| v == "1");
+        let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
+        let procs: Vec<String> = extract_section(&probe.stdout, "PROCS")
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if lock_busy || !procs.is_empty() {
+            let mut details = Vec::new();
+            if lock_busy {
+                details.push(match lock_holder {
+                    Some(h) => format!("flock held by '{h}'"),
+                    None => "flock held by another queued fit".into(),
+                });
+            }
+            if !procs.is_empty() {
+                details.push(format!("active Quartus process(es): {}", procs.join("; ")));
+            }
+            return Err(TauError::e(
+                ErrorCode::InstallRefused,
+                format!(
+                    "Refused: VM {} is busy ({}). Retry later or omit `if_busy: refuse` to queue cleanly.",
+                    conn.host,
+                    details.join("; ")
+                ),
+            ));
+        }
+    }
+
+    let mut synced = false;
+    if let Some(ref src_raw) = input.local_src
+        && !input.skip_sync
+    {
+        let local_path = Path::new(src_raw);
+        tcc_guard::check_path_accessible_default(local_path)?;
+        if !local_path.is_dir() {
+            return Err(TauError::e(
+                ErrorCode::NotFound,
+                format!(
+                    "local_src '{}' does not exist or is not a directory.",
+                    src_raw
+                ),
+            ));
+        }
+        let mut excludes = if cfg.sync_excludes.is_empty() {
+            default_sync_excludes()
+        } else {
+            cfg.sync_excludes.clone()
+        };
+        excludes.extend(input.extra_excludes.iter().cloned());
+        transport.rsync_upload(&conn, local_path, &remote_dir, &excludes)?;
+        synced = true;
+    }
+
+    let label = input
+        .label
+        .clone()
+        .or_else(|| proj_leaf.clone())
+        .or(local_leaf)
+        .unwrap_or_else(|| "fit".into());
+    let job_id = format!("fit-{}-{}", unix_secs(), sanitize_slug(&label));
+    let job_id = validate_job_id(&job_id)?;
+    let remote_job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
+    let sanitize_snippet = if input.sanitize_identifiers {
+        build_sanitize_identifiers_snippet(&clean_verilog)
+    } else {
+        String::new()
+    };
+    let qsf_prep = build_qsf_prep_snippet(
+        clean_proj.as_deref(),
+        clean_rev.as_deref(),
+        clean_top.as_deref(),
+        input.virtual_pins,
+        clean_seed,
+        clean_opt_mode.as_deref(),
+        &clean_globals,
+        &clean_verilog,
+        &clean_sdc,
+    );
+
+    let run_sh = render_run_script(
+        &job_id,
+        &remote_job_dir,
+        &remote_dir,
+        &lock_file,
+        &holder_file,
+        &label,
+        cfg.quartus_bin_dir.as_deref(),
+        &sanitize_snippet,
+        &qsf_prep,
+        &compile_cmd,
+    );
+
+    let launcher = format!(
+        "mkdir -p -- {qjob_dir} && cat > {qrun} <<'__APDT_RUN_SH__'\n\
+         {run_sh}\n\
+         __APDT_RUN_SH__\n\
+         chmod +x {qrun} && if command -v setsid >/dev/null 2>&1; then nohup setsid sh {qrun} </dev/null >/dev/null 2>&1 & else nohup sh {qrun} </dev/null >/dev/null 2>&1 & fi\n\
+         echo \"LAUNCHED=$!\"\n",
+        qjob_dir = shell_quote(&remote_job_dir),
+        qrun = shell_quote(&format!("{remote_job_dir}/run.sh")),
+    );
+
+    let out = transport.run_ssh(&conn, &launcher)?;
+    if out.status != 0 {
+        return Err(TauError::e(
+            ErrorCode::Io,
+            format!(
+                "failed to launch detached fit job on {}: {}",
+                conn.host,
+                out.stderr.trim()
+            ),
+        ));
+    }
+
+    Ok(StartFitResult {
+        job_id,
+        state: "queued".into(),
+        detached: true,
+        host: conn.host,
+        remote_dir,
+        remote_job_dir,
+        lock_file,
+        command: compile_cmd,
+        synced,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct FitStatusInput {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub job_id: Option<String>,
+    pub tail_lines: Option<usize>,
+    pub cancel: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FitJobSummary {
+    pub job_id: String,
+    pub state: String,
+    pub label: Option<String>,
+    pub remote_dir: Option<String>,
+    pub queued_at: Option<String>,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub exit_code: Option<i32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VmProcessInfo {
+    pub pid: u32,
+    pub user: String,
+    pub cpu_percent: f64,
+    pub mem_percent: f64,
+    pub elapsed: String,
+    pub command: String,
+    pub source: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub job_id: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub job_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VmFolderUsage {
+    pub path: String,
+    pub name: String,
+    pub size_kb: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct VmResources {
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub cpu_cores: Option<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub load_1m: Option<f64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub load_5m: Option<f64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub load_15m: Option<f64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub mem_total_mb: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub mem_used_mb: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub mem_available_mb: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub swap_total_mb: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub swap_used_mb: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub disk_mount: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub disk_path: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub disk_total_kb: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub disk_used_kb: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub disk_avail_kb: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub disk_used_percent: Option<u8>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub folders: Vec<VmFolderUsage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FitStatusResult {
+    pub host: String,
+    pub vm_busy: bool,
+    pub lock_busy: bool,
+    pub lock_holder: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub external_quartus_procs: Vec<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub active_processes: Vec<VmProcessInfo>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub resources: Option<VmResources>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub job: Option<FitJobSummary>,
+    pub log_tail: Vec<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub recent_jobs: Vec<FitJobSummary>,
+}
+
+fn shell_path_expr(p: &str) -> String {
+    let trimmed = p.trim();
+    if trimmed == "~" {
+        "\"$HOME\"".to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        format!("\"$HOME\"/{}", shell_quote(rest))
+    } else {
+        shell_quote(trimmed)
+    }
+}
+
+fn parse_ps_detail_line(line: &str) -> Option<(u32, u32, VmProcessInfo)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut fields: [&str; 6] = [""; 6];
+    let mut idx = 0usize;
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    while idx < 6 && pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if start == pos {
+            return None;
+        }
+        fields[idx] = &trimmed[start..pos];
+        idx += 1;
+    }
+    if idx < 6 {
+        return None;
+    }
+    let command = trimmed[pos..].trim();
+    if command.is_empty() {
+        return None;
+    }
+    let pid = fields[0].parse::<u32>().ok()?;
+    let ppid = fields[1].parse::<u32>().unwrap_or(0);
+    Some((
+        pid,
+        ppid,
+        VmProcessInfo {
+            pid,
+            user: fields[2].to_string(),
+            cpu_percent: fields[3].parse::<f64>().unwrap_or(0.0),
+            mem_percent: fields[4].parse::<f64>().unwrap_or(0.0),
+            elapsed: fields[5].to_string(),
+            command: command.to_string(),
+            source: "external".to_string(),
+            job_id: None,
+            job_label: None,
+        },
+    ))
+}
+
+struct ParsedJobPids {
+    job_id: String,
+    label: Option<String>,
+    wrapper_pid: Option<u32>,
+    child_pid: Option<u32>,
+}
+
+pub fn parse_status_telemetry(stdout: &str) -> (Vec<VmProcessInfo>, Option<VmResources>) {
+    let mut job_pids: Vec<ParsedJobPids> = Vec::new();
+    for line in extract_section(stdout, "JOB_PIDS") {
+        let cols: Vec<&str> = line.split('\t').collect();
+        let job_id = cols.first().map(|s| s.trim()).unwrap_or("");
+        if job_id.is_empty() {
+            continue;
+        }
+        let label = cols
+            .get(1)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let wrapper_pid = cols.get(2).and_then(|s| s.trim().parse::<u32>().ok());
+        let child_pid = cols.get(3).and_then(|s| s.trim().parse::<u32>().ok());
+        job_pids.push(ParsedJobPids {
+            job_id: job_id.to_string(),
+            label,
+            wrapper_pid,
+            child_pid,
+        });
+    }
+
+    let mut active_processes = Vec::new();
+    for line in extract_section(stdout, "PROC_DETAIL") {
+        if let Some((pid, ppid, mut info)) = parse_ps_detail_line(&line) {
+            if let Some(jp) = job_pids.iter().find(|jp| {
+                jp.wrapper_pid == Some(pid)
+                    || jp.child_pid == Some(pid)
+                    || jp.wrapper_pid == Some(ppid)
+                    || jp.child_pid == Some(ppid)
+                    || (!jp.job_id.is_empty() && info.command.contains(jp.job_id.as_str()))
+            }) {
+                info.source = "apdt".to_string();
+                info.job_id = Some(jp.job_id.clone());
+                info.job_label = jp.label.clone();
+            }
+            active_processes.push(info);
+        }
+    }
+
+    let sys_lines = extract_section(stdout, "SYS");
+    let sys_refs: Vec<&str> = sys_lines.iter().map(String::as_str).collect();
+    let sys = parse_env_kv(&sys_refs);
+
+    let mut folders = Vec::new();
+    for line in extract_section(stdout, "FOLDERS") {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let Some(sz_str) = parts.next() else {
+            continue;
+        };
+        let Some(path_str) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Ok(size_kb) = sz_str.trim().parse::<u64>() else {
+            continue;
+        };
+        let clean_path = path_str.trim_end_matches('/');
+        let name = clean_path
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(clean_path)
+            .to_string();
+        folders.push(VmFolderUsage {
+            path: path_str.to_string(),
+            name,
+            size_kb,
+        });
+    }
+    folders.sort_by(|a, b| b.size_kb.cmp(&a.size_kb).then_with(|| a.name.cmp(&b.name)));
+
+    let resources = if sys.is_empty() && folders.is_empty() {
+        None
+    } else {
+        Some(VmResources {
+            cpu_cores: sys.get("CPU_CORES").and_then(|v| v.parse::<u32>().ok()),
+            load_1m: sys.get("LOAD_1M").and_then(|v| v.parse::<f64>().ok()),
+            load_5m: sys.get("LOAD_5M").and_then(|v| v.parse::<f64>().ok()),
+            load_15m: sys.get("LOAD_15M").and_then(|v| v.parse::<f64>().ok()),
+            mem_total_mb: sys.get("MEM_TOTAL_MB").and_then(|v| v.parse::<u64>().ok()),
+            mem_used_mb: sys.get("MEM_USED_MB").and_then(|v| v.parse::<u64>().ok()),
+            mem_available_mb: sys.get("MEM_AVAIL_MB").and_then(|v| v.parse::<u64>().ok()),
+            swap_total_mb: sys.get("SWAP_TOTAL_MB").and_then(|v| v.parse::<u64>().ok()),
+            swap_used_mb: sys.get("SWAP_USED_MB").and_then(|v| v.parse::<u64>().ok()),
+            disk_mount: sys.get("DISK_MOUNT").filter(|s| !s.is_empty()).cloned(),
+            disk_path: sys.get("DISK_PATH").filter(|s| !s.is_empty()).cloned(),
+            disk_total_kb: sys.get("DISK_TOTAL_KB").and_then(|v| v.parse::<u64>().ok()),
+            disk_used_kb: sys.get("DISK_USED_KB").and_then(|v| v.parse::<u64>().ok()),
+            disk_avail_kb: sys.get("DISK_AVAIL_KB").and_then(|v| v.parse::<u64>().ok()),
+            disk_used_percent: sys.get("DISK_PCT").and_then(|v| v.parse::<u8>().ok()),
+            folders,
+        })
+    };
+
+    (active_processes, resources)
+}
+
+fn parse_env_kv(lines: &[&str]) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once('=') {
+            let kt = k.trim();
+            if !kt.is_empty() {
+                map.insert(kt.to_string(), v.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+fn extract_section(stdout: &str, tag: &str) -> Vec<String> {
+    let start = format!("---APDT_{tag}_START---");
+    let end = format!("---APDT_{tag}_END---");
+    let mut capturing = false;
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if line == start {
+            capturing = true;
+            continue;
+        }
+        if capturing {
+            if line == end {
+                break;
+            }
+            if let Some(prefix) = line.strip_suffix(&end) {
+                if !prefix.is_empty() {
+                    out.push(prefix.to_string());
+                }
+                break;
+            }
+            out.push(line.to_string());
+        }
+    }
+    out
+}
+
+pub fn check_status<T: SshTransport>(
+    transport: &T,
+    cfg_dir: &Path,
+    input: &FitStatusInput,
+) -> Result<FitStatusResult, TauError> {
+    let cfg = read_vm_config(cfg_dir)?;
+    let conn = conn_from_cfg_and_overrides(
+        &cfg,
+        input.host.as_deref(),
+        input.port,
+        input.identity_file.as_deref(),
+    )?;
+    let lock_file = validate_remote_path(
+        cfg.lock_file.as_deref().unwrap_or(DEFAULT_LOCK_FILE),
+        "lock_file",
+    )?;
+    let jobs_dir = validate_remote_path(
+        cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
+        "jobs_dir",
+    )?;
+    let holder_file = format!("{lock_file}.holder");
+    let tail_n = input
+        .tail_lines
+        .unwrap_or(DEFAULT_TAIL_LINES)
+        .min(MAX_TAIL_LINES);
+
+    if let Some(ref raw_id) = input.job_id {
+        let job_id = validate_job_id(raw_id)?;
+        let job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
+        let cancel_snippet = if input.cancel {
+            format!(
+                "touch {qcan}; \
+                 if [ -f {qcpid} ]; then CPID=$(cat {qcpid} 2>/dev/null); [ -n \"$CPID\" ] && kill -TERM \"$CPID\" 2>/dev/null || true; fi; \
+                 if [ -f {qmeta} ]; then WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null); [ -n \"$WPID\" ] && {{ kill -TERM -\"$WPID\" 2>/dev/null || kill -TERM \"$WPID\" 2>/dev/null || true; }}; fi;\n",
+                qcan = shell_quote(&format!("{job_dir}/canceled")),
+                qcpid = shell_quote(&format!("{job_dir}/child.pid")),
+                qmeta = shell_quote(&format!("{job_dir}/meta.env")),
+            )
+        } else {
+            String::new()
+        };
+
+        let script = format!(
+            "{cancel_snippet}\
+             echo '---APDT_LOCK_START---'\n\
+             if command -v flock >/dev/null 2>&1; then\n\
+               if flock -n {qlock} -c true 2>/dev/null; then echo 'LOCK_BUSY=0'; else echo 'LOCK_BUSY=1'; fi\n\
+             else echo 'LOCK_BUSY=0'; fi\n\
+             if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
+             echo '---APDT_LOCK_END---'\n\
+             echo '---APDT_PROCS_START---'\n\
+             ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+             echo '---APDT_PROCS_END---'\n\
+             echo '---APDT_META_START---'\n\
+             if [ -f {qmeta} ]; then cat {qmeta}; fi\n\
+             echo '---APDT_META_END---'\n\
+             echo '---APDT_STATUS_START---'\n\
+             if [ -f {qec} ]; then printf 'EXIT_CODE=%s\\n' \"$(cat {qec} 2>/dev/null)\"; fi\n\
+             if [ -f {qcan} ]; then echo 'CANCELED=1'; else echo 'CANCELED=0'; fi\n\
+             WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null)\n\
+             if [ -n \"$WPID\" ] && kill -0 \"$WPID\" 2>/dev/null; then echo 'ALIVE=1'; else echo 'ALIVE=0'; fi\n\
+             echo '---APDT_STATUS_END---'\n\
+             echo '---APDT_LOG_START---'\n\
+             if [ -f {qlog} ] && [ {tail_n} -gt 0 ]; then tail -n {tail_n} {qlog} | awk '{{print}}'; fi\n\
+             echo '---APDT_LOG_END---'\n",
+            qlock = shell_quote(&lock_file),
+            qholder = shell_quote(&holder_file),
+            qmeta = shell_quote(&format!("{job_dir}/meta.env")),
+            qec = shell_quote(&format!("{job_dir}/exit_code")),
+            qcan = shell_quote(&format!("{job_dir}/canceled")),
+            qlog = shell_quote(&format!("{job_dir}/fit.log")),
+        );
+
+        let out = transport.run_ssh(&conn, &script)?;
+        if out.status != 0 {
+            return Err(TauError::e(
+                ErrorCode::Io,
+                format!("SSH status check failed: {}", out.stderr.trim()),
+            ));
+        }
+
+        let lock_lines = extract_section(&out.stdout, "LOCK");
+        let lock_refs: Vec<&str> = lock_lines.iter().map(String::as_str).collect();
+        let lock_kv = parse_env_kv(&lock_refs);
+        let lock_busy = lock_kv.get("LOCK_BUSY").is_some_and(|v| v == "1");
+        let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
+        let external_quartus_procs: Vec<String> = extract_section(&out.stdout, "PROCS")
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        let vm_busy = lock_busy || !external_quartus_procs.is_empty();
+
+        let meta_lines = extract_section(&out.stdout, "META");
+        if meta_lines.is_empty() {
+            return Err(TauError::e(
+                ErrorCode::NotFound,
+                format!("fit job '{job_id}' not found on {} ({job_dir}).", conn.host),
+            ));
+        }
+        let meta_refs: Vec<&str> = meta_lines.iter().map(String::as_str).collect();
+        let meta = parse_env_kv(&meta_refs);
+
+        let st_lines = extract_section(&out.stdout, "STATUS");
+        let st_refs: Vec<&str> = st_lines.iter().map(String::as_str).collect();
+        let st = parse_env_kv(&st_refs);
+
+        let exit_code = st.get("EXIT_CODE").and_then(|s| s.parse::<i32>().ok());
+        let canceled = st.get("CANCELED").is_some_and(|v| v == "1") || input.cancel;
+        let alive = st.get("ALIVE").is_some_and(|v| v == "1");
+        let raw_state = meta.get("STATE").map(String::as_str).unwrap_or("unknown");
+
+        let state = if canceled {
+            "canceled".to_string()
+        } else if let Some(ec) = exit_code {
+            if ec == 0 {
+                "succeeded".to_string()
+            } else {
+                "failed".to_string()
+            }
+        } else if !alive {
+            "lost".to_string()
+        } else if matches!(raw_state, "queued" | "running") {
+            raw_state.to_string()
+        } else {
+            "running".to_string()
+        };
+
+        let log_tail = extract_section(&out.stdout, "LOG");
+
+        return Ok(FitStatusResult {
+            host: conn.host,
+            vm_busy,
+            lock_busy,
+            lock_holder,
+            external_quartus_procs,
+            active_processes: Vec::new(),
+            resources: None,
+            job: Some(FitJobSummary {
+                job_id,
+                state,
+                label: meta.get("LABEL").filter(|s| !s.is_empty()).cloned(),
+                remote_dir: meta.get("REMOTE_DIR").filter(|s| !s.is_empty()).cloned(),
+                queued_at: meta.get("QUEUED_AT").filter(|s| !s.is_empty()).cloned(),
+                started_at: meta.get("STARTED_AT").filter(|s| !s.is_empty()).cloned(),
+                finished_at: meta.get("FINISHED_AT").filter(|s| !s.is_empty()).cloned(),
+                exit_code,
+            }),
+            log_tail,
+            recent_jobs: Vec::new(),
+        });
+    }
+
+    let remote_base = validate_remote_path(
+        cfg.remote_base_dir
+            .as_deref()
+            .unwrap_or("/tmp/apdt-quartus-builds"),
+        "remote_base_dir",
+    )?;
+
+    // List recent jobs, lock state, active process owners & VM resources when no job_id is given.
+    let list_script = format!(
+        "echo '---APDT_LOCK_START---'\n\
+         if command -v flock >/dev/null 2>&1; then\n\
+           if flock -n {qlock} -c true 2>/dev/null; then echo 'LOCK_BUSY=0'; else echo 'LOCK_BUSY=1'; fi\n\
+         else echo 'LOCK_BUSY=0'; fi\n\
+         if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
+         echo '---APDT_LOCK_END---'\n\
+         echo '---APDT_PROCS_START---'\n\
+         ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+         echo '---APDT_PROCS_END---'\n\
+         echo '---APDT_JOBS_START---'\n\
+         if [ -d {qjobs} ]; then\n\
+           for d in $(ls -1t {qjobs} 2>/dev/null | head -n 20); do\n\
+             m={qjobs}/\"$d\"/meta.env\n\
+             [ -f \"$m\" ] || continue\n\
+             st=$(awk -F= '/^STATE=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             lb=$(awk -F= '/^LABEL=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             rd=$(awk -F= '/^REMOTE_DIR=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             qa=$(awk -F= '/^QUEUED_AT=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             ec=''\n\
+             [ -f {qjobs}/\"$d\"/exit_code ] && ec=$(cat {qjobs}/\"$d\"/exit_code 2>/dev/null)\n\
+             wp=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             al=0; [ -n \"$wp\" ] && kill -0 \"$wp\" 2>/dev/null && al=1\n\
+             if [ -z \"$ec\" ] && [ \"$al\" = \"0\" ] && [ \"$st\" != \"canceled\" ]; then st='lost'; fi\n\
+             printf '%s|%s|%s|%s|%s|%s\\n' \"$d\" \"$st\" \"$lb\" \"$rd\" \"$qa\" \"$ec\"\n\
+           done\n\
+         fi\n\
+         echo '---APDT_JOBS_END---'\n\
+         echo '---APDT_JOB_PIDS_START---'\n\
+         if [ -d {qjobs} ]; then\n\
+           for d in $(ls -1t {qjobs} 2>/dev/null | head -n 20); do\n\
+             m={qjobs}/\"$d\"/meta.env\n\
+             [ -f \"$m\" ] || continue\n\
+             [ -f {qjobs}/\"$d\"/exit_code ] && continue\n\
+             lb=$(awk -F= '/^LABEL=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             wp=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             cp=''\n\
+             [ -f {qjobs}/\"$d\"/child.pid ] && cp=$(cat {qjobs}/\"$d\"/child.pid 2>/dev/null)\n\
+             printf '%s\\t%s\\t%s\\t%s\\n' \"$d\" \"$lb\" \"$wp\" \"$cp\"\n\
+           done\n\
+         fi\n\
+         echo '---APDT_JOB_PIDS_END---'\n\
+         echo '---APDT_PROC_DETAIL_START---'\n\
+         LC_ALL=C ps -eo pid=,ppid=,user=,pcpu=,pmem=,etime=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+         echo '---APDT_PROC_DETAIL_END---'\n\
+         echo '---APDT_SYS_START---'\n\
+         CORES=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)\n\
+         [ -n \"$CORES\" ] && echo \"CPU_CORES=$CORES\"\n\
+         if [ -r /proc/loadavg ]; then read -r L1 L5 L15 _ < /proc/loadavg; echo \"LOAD_1M=$L1\"; echo \"LOAD_5M=$L5\"; echo \"LOAD_15M=$L15\"; fi\n\
+         if command -v free >/dev/null 2>&1; then\n\
+           LC_ALL=C free -m 2>/dev/null | awk '/^Mem:/ {{ printf \"MEM_TOTAL_MB=%s\\nMEM_USED_MB=%s\\nMEM_AVAIL_MB=%s\\n\", $2, $3, ($7 != \"\" ? $7 : $4) }} /^Swap:/ {{ printf \"SWAP_TOTAL_MB=%s\\nSWAP_USED_MB=%s\\n\", $2, $3 }}'\n\
+         fi\n\
+         BASE_DIR_P={qbase}\n\
+         JOBS_DIR_P={qjobs_expr}\n\
+         if [ -d \"$BASE_DIR_P\" ]; then TARGET_DIR=\"$BASE_DIR_P\"; else TARGET_DIR=\"$HOME\"; fi\n\
+         echo \"DISK_PATH=$TARGET_DIR\"\n\
+         LC_ALL=C df -Pk \"$TARGET_DIR\" 2>/dev/null | awk 'NR==2 {{ pct=$5; gsub(/%/, \"\", pct); printf \"DISK_TOTAL_KB=%s\\nDISK_USED_KB=%s\\nDISK_AVAIL_KB=%s\\nDISK_PCT=%s\\nDISK_MOUNT=%s\\n\", $2, $3, $4, pct, $6 }}'\n\
+         echo '---APDT_SYS_END---'\n\
+         echo '---APDT_FOLDERS_START---'\n\
+         if [ -d \"$TARGET_DIR\" ]; then\n\
+           {{ for d in \"$TARGET_DIR\"/*; do [ -d \"$d\" ] && du -sk \"$d\" 2>/dev/null; done; if [ -d \"$JOBS_DIR_P\" ] && [ \"$JOBS_DIR_P\" != \"$TARGET_DIR\" ]; then du -sk \"$JOBS_DIR_P\" 2>/dev/null; fi; }} | LC_ALL=C sort -rn | head -n 12\n\
+         elif [ -d \"$JOBS_DIR_P\" ]; then\n\
+           du -sk \"$JOBS_DIR_P\" 2>/dev/null\n\
+         fi\n\
+         echo '---APDT_FOLDERS_END---'\n",
+        qlock = shell_quote(&lock_file),
+        qholder = shell_quote(&holder_file),
+        qjobs = shell_quote(&jobs_dir),
+        qbase = shell_path_expr(&remote_base),
+        qjobs_expr = shell_path_expr(&jobs_dir),
+    );
+    let out = transport.run_ssh(&conn, &list_script)?;
+    if out.status != 0 {
+        return Err(TauError::e(
+            ErrorCode::Io,
+            format!("SSH job list failed: {}", out.stderr.trim()),
+        ));
+    }
+
+    let lock_lines = extract_section(&out.stdout, "LOCK");
+    let lock_refs: Vec<&str> = lock_lines.iter().map(String::as_str).collect();
+    let lock_kv = parse_env_kv(&lock_refs);
+    let lock_busy = lock_kv.get("LOCK_BUSY").is_some_and(|v| v == "1");
+    let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
+    let external_quartus_procs: Vec<String> = extract_section(&out.stdout, "PROCS")
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let (active_processes, resources) = parse_status_telemetry(&out.stdout);
+    let vm_busy = lock_busy || !external_quartus_procs.is_empty() || !active_processes.is_empty();
+
+    let mut recent_jobs = Vec::new();
+    for line in extract_section(&out.stdout, "JOBS") {
+        let parts: Vec<&str> = line.splitn(6, '|').collect();
+        if parts.len() >= 2 && !parts[0].trim().is_empty() {
+            recent_jobs.push(FitJobSummary {
+                job_id: parts[0].trim().to_string(),
+                state: parts[1].trim().to_string(),
+                label: parts
+                    .get(2)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                remote_dir: parts
+                    .get(3)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                queued_at: parts
+                    .get(4)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                started_at: None,
+                finished_at: None,
+                exit_code: parts.get(5).and_then(|s| s.trim().parse::<i32>().ok()),
+            });
+        }
+    }
+
+    Ok(FitStatusResult {
+        host: conn.host,
+        vm_busy,
+        lock_busy,
+        lock_holder,
+        external_quartus_procs,
+        active_processes,
+        resources,
+        job: None,
+        log_tail: Vec::new(),
+        recent_jobs,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct PullFitInput {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    pub job_id: Option<String>,
+    pub remote_dir: Option<String>,
+    pub remote_output_subdir: Option<String>,
+    pub local_out_dir: String,
+    pub include_rbf: bool,
+    pub baseline_dir: Option<String>,
+    pub summary: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PullFitResult {
+    pub host: String,
+    pub remote_output_dir: String,
+    pub local_out_dir: String,
+    pub pulled_files: Vec<String>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub report: Option<QuartusReportSummary>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub compare: Option<QuartusCompareSummary>,
+}
+
+pub fn pull_fit<T: SshTransport>(
+    transport: &T,
+    cfg_dir: &Path,
+    input: &PullFitInput,
+) -> Result<PullFitResult, TauError> {
+    let cfg = read_vm_config(cfg_dir)?;
+    let conn = conn_from_cfg_and_overrides(
+        &cfg,
+        input.host.as_deref(),
+        input.port,
+        input.identity_file.as_deref(),
+    )?;
+
+    let local_out = Path::new(input.local_out_dir.trim());
+    if local_out.as_os_str().is_empty() {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "local_out_dir cannot be empty.",
+        ));
+    }
+    tcc_guard::check_path_accessible_default(local_out)?;
+
+    let remote_dir = if let Some(ref rd) = input.remote_dir {
+        validate_remote_path(rd, "remote_dir")?
+    } else if let Some(ref raw_id) = input.job_id {
+        let job_id = validate_job_id(raw_id)?;
+        let jobs_dir = validate_remote_path(
+            cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
+            "jobs_dir",
+        )?;
+        let meta_path = format!("{}/{job_id}/meta.env", jobs_dir.trim_end_matches('/'));
+        let out = transport.run_ssh(
+            &conn,
+            &format!(
+                "awk -F= '/^REMOTE_DIR=/{{print $2}}' {} 2>/dev/null",
+                shell_quote(&meta_path)
+            ),
+        )?;
+        let resolved = out.stdout.trim();
+        if out.status != 0 || resolved.is_empty() {
+            return Err(TauError::e(
+                ErrorCode::NotFound,
+                format!(
+                    "could not resolve remote_dir for job '{job_id}' on {}.",
+                    conn.host
+                ),
+            ));
+        }
+        validate_remote_path(resolved, "remote_dir")?
+    } else {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "provide either `job_id` or `remote_dir` to pull Quartus outputs.",
+        ));
+    };
+
+    let subdir = input
+        .remote_output_subdir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_OUTPUT_SUBDIR)
+        .trim_matches('/');
+    let remote_output_dir = if subdir.is_empty() {
+        remote_dir
+    } else {
+        format!("{}/{subdir}", remote_dir.trim_end_matches('/'))
+    };
+
+    let pulled_files =
+        transport.pull_outputs(&conn, &remote_output_dir, local_out, input.include_rbf)?;
+
+    let has_rpt = pulled_files.iter().any(|p| p.ends_with(".rpt"));
+    let report = if has_rpt {
+        Some(quartus_report::analyze(&QuartusReportInput {
+            dir: Some(local_out.to_string_lossy().into_owned()),
+            summary: input.summary.unwrap_or(true),
+            include_ram_warnings: Some(true),
+            ..Default::default()
+        })?)
+    } else {
+        None
+    };
+
+    let compare = if let Some(ref base) = input.baseline_dir
+        && has_rpt
+    {
+        tcc_guard::check_path_accessible_default(Path::new(base))?;
+        Some(quartus_report::compare(&QuartusCompareInput {
+            baseline: QuartusReportInput {
+                dir: Some(base.clone()),
+                ..Default::default()
+            },
+            candidate: QuartusReportInput {
+                dir: Some(local_out.to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })?)
+    } else {
+        None
+    };
+
+    Ok(PullFitResult {
+        host: conn.host,
+        remote_output_dir,
+        local_out_dir: local_out.to_string_lossy().into_owned(),
+        pulled_files,
+        report,
+        compare,
+    })
+}

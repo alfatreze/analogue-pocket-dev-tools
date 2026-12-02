@@ -27,6 +27,10 @@ use std::{
 /// Default timeout before treating an unresponsive TCC folder probe as blocked.
 pub const DEFAULT_TCC_PROBE_TIMEOUT: Duration = Duration::from_millis(2500);
 
+/// Longer timeout for `/Volumes/*` because FSKit/exFAT SD cards and USB readers
+/// can take several seconds to spin up or wake before answering `read_dir`.
+pub const REMOVABLE_VOLUME_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 static STALLED_TCC_ROOTS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
 fn stalled_roots() -> &'static Mutex<HashSet<PathBuf>> {
@@ -38,6 +42,17 @@ pub struct TccRoot {
     pub label: String,
     pub setting_pane: &'static str,
     pub root: PathBuf,
+}
+
+impl TccRoot {
+    /// Returns the appropriate probe timeout for this protected root.
+    pub fn default_timeout(&self) -> Duration {
+        if self.setting_pane == "Removable Volumes" {
+            REMOVABLE_VOLUME_PROBE_TIMEOUT
+        } else {
+            DEFAULT_TCC_PROBE_TIMEOUT
+        }
+    }
 }
 
 fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
@@ -138,7 +153,9 @@ pub fn tcc_protected_root(path: &Path, home: Option<&Path>) -> Option<TccRoot> {
 
 /// Formats an actionable macOS System Settings error for a blocked or timed-out TCC folder.
 pub fn format_tcc_error(tcc: &TccRoot, timed_out: bool) -> TauError {
-    let reason = if timed_out {
+    let reason = if timed_out && tcc.setting_pane == "Removable Volumes" {
+        "timed out waiting for macOS Removable Volumes permission prompt or slow SD card/USB wake"
+    } else if timed_out {
         "timed out waiting for macOS folder permission prompt"
     } else {
         "permission denied"
@@ -245,6 +262,26 @@ pub fn check_path_accessible(path: &Path, timeout: Duration) -> Result<(), TauEr
     }
 }
 
+/// Checks whether `path` is accessible on macOS using the default timeout for its TCC root.
+///
+/// No-op (`Ok(())`) on non-macOS platforms and for paths outside TCC-protected roots.
+pub fn check_path_accessible_default(path: &Path) -> Result<(), TauError> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let Some(tcc) = tcc_protected_root(path, home.as_deref()) else {
+            return Ok(());
+        };
+        check_path_accessible(path, tcc.default_timeout())
+    }
+}
+
 /// Walks a JSON value recursively and collects string values that look like filesystem paths.
 pub fn collect_candidate_paths(val: &Value, out: &mut Vec<PathBuf>) {
     match val {
@@ -286,7 +323,7 @@ pub fn check_mcp_args_tcc(args: &Value) -> Result<(), TauError> {
             if let Some(tcc) = tcc_protected_root(&cand, home.as_deref())
                 && seen_roots.insert(tcc.root.clone())
             {
-                check_path_accessible(&cand, DEFAULT_TCC_PROBE_TIMEOUT)?;
+                check_path_accessible(&cand, tcc.default_timeout())?;
             }
         }
         Ok(())

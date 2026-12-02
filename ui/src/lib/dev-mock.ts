@@ -198,6 +198,8 @@ export function installDevMock(): void {
   w.__TAURI_INTERNALS__ = {
     invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
       switch (cmd) {
+        case 'ui_painted':
+          return null;
         case 'get_prefs':
           return {
             builds_dir: buildsDir,
@@ -564,6 +566,186 @@ export function installDevMock(): void {
           return mockMcpClients.map((c) => ({ ...c }));
         case 'open_macos_folder_permissions':
           return null;
+        case 'quartus_vm_config_get':
+          return {
+            config_path: '~/.config/analogue-pocket-dev-tools/quartus_vm.json',
+            config: {
+              host: 'taualpha@127.0.0.1',
+              port: 2222,
+              identity_file: '~/.ssh/id_ed25519',
+              remote_base_dir: '/home/taualpha/fpga-builds',
+              quartus_bin_dir: null,
+              lock_file: '/tmp/apdt-quartus-fit.lock',
+              jobs_dir: '/tmp/apdt-quartus-jobs',
+              sync_excludes: [],
+            },
+            probe: null,
+          };
+        case 'quartus_vm_config_save': {
+          const inp = (args.input as Record<string, unknown>) ?? {};
+          const clear = Boolean(inp.clear);
+          const test = Boolean(inp.test);
+          const cfg = clear
+            ? {
+                host: null,
+                port: null,
+                identity_file: null,
+                remote_base_dir: null,
+                quartus_bin_dir: null,
+                lock_file: null,
+                jobs_dir: null,
+                sync_excludes: [],
+              }
+            : (inp.config as Record<string, unknown>);
+          return {
+            config_path: '~/.config/analogue-pocket-dev-tools/quartus_vm.json',
+            config: cfg,
+            probe: test
+              ? {
+                  reachable: true,
+                  uname: 'Linux 6.8 aarch64',
+                  has_flock: true,
+                  has_rsync: true,
+                  quartus_sh_path: '/opt/intelFPGA/quartus/bin/quartus_sh',
+                  quartus_version: '22.1std',
+                  error: null,
+                }
+              : null,
+          };
+        }
+        case 'quartus_vm_status':
+          return {
+            host: 'taualpha@127.0.0.1',
+            vm_busy: true,
+            lock_busy: true,
+            lock_holder: 'fit-1796220100-gpu_int5n gpu_int5n 2026-12-02T16:40:00Z 4120',
+            external_quartus_procs: [
+              '4135 quartus_fit --64bit gpu_int5n',
+              '5012 quartus_map spectrumdeck-m0-map',
+            ],
+            active_processes: [
+              {
+                pid: 4135,
+                user: 'taualpha',
+                cpu_percent: 196.4,
+                mem_percent: 38.2,
+                elapsed: '04:18',
+                command: 'quartus_fit --64bit gpu_int5n',
+                source: 'apdt',
+                job_id: 'fit-1796220100-gpu_int5n',
+                job_label: 'gpu_int5n',
+              },
+              {
+                pid: 5012,
+                user: 'otherdev',
+                cpu_percent: 98.1,
+                mem_percent: 14.5,
+                elapsed: '18:02',
+                command: 'quartus_map spectrumdeck-m0-map',
+                source: 'external',
+                job_id: null,
+                job_label: null,
+              },
+            ],
+            resources: {
+              cpu_cores: 4,
+              load_1m: 3.12,
+              load_5m: 2.65,
+              load_15m: 1.98,
+              mem_total_mb: 16384,
+              mem_used_mb: 10840,
+              mem_available_mb: 5544,
+              swap_total_mb: 2048,
+              swap_used_mb: 192,
+              disk_mount: '/',
+              disk_path: '/home/taualpha/fpga-builds',
+              disk_total_kb: 67108864,
+              disk_used_kb: 50987008,
+              disk_avail_kb: 16121856,
+              disk_used_percent: 76,
+              folders: [
+                { path: '/home/taualpha/fpga-builds/gpu_int5n', name: 'gpu_int5n', size_kb: 4403200 },
+                { path: '/home/taualpha/fpga-builds/spectrumdeck-m0', name: 'spectrumdeck-m0', size_kb: 3125000 },
+                { path: '/home/taualpha/fpga-builds/gpu_int4', name: 'gpu_int4', size_kb: 1840000 },
+                { path: '/tmp/apdt-quartus-jobs', name: 'apdt-quartus-jobs', size_kb: 148000 },
+              ],
+            },
+            log_tail: [],
+            recent_jobs: [
+              {
+                job_id: 'fit-1796220100-gpu_int5n',
+                state: 'running',
+                label: 'gpu_int5n',
+                remote_dir: '/home/taualpha/fpga-builds/gpu_int5n',
+                queued_at: '2026-12-02T16:40:00Z',
+                started_at: null,
+                finished_at: null,
+                exit_code: null,
+              },
+              {
+                job_id: 'fit-1796215200-gpu_int5m',
+                state: 'succeeded',
+                label: 'gpu_int5m',
+                remote_dir: '/home/taualpha/fpga-builds/gpu_int5m',
+                queued_at: '2026-12-02T15:20:00Z',
+                started_at: null,
+                finished_at: null,
+                exit_code: 0,
+              },
+              {
+                job_id: 'fit-1796210000-gpu_int5_trial',
+                state: 'lost',
+                label: 'gpu_int5_trial',
+                remote_dir: '/home/taualpha/fpga-builds/gpu_int5_trial',
+                queued_at: '2026-12-02T14:00:00Z',
+                started_at: null,
+                finished_at: null,
+                exit_code: null,
+              },
+            ],
+          };
+        case 'quartus_vm_cancel_job':
+          return {
+            host: 'taualpha@127.0.0.1',
+            vm_busy: false,
+            lock_busy: false,
+            lock_holder: null,
+            external_quartus_procs: [],
+            active_processes: [],
+            resources: {
+              cpu_cores: 4,
+              load_1m: 0.42,
+              load_5m: 1.15,
+              load_15m: 1.48,
+              mem_total_mb: 16384,
+              mem_used_mb: 2450,
+              mem_available_mb: 13934,
+              swap_total_mb: 2048,
+              swap_used_mb: 0,
+              disk_mount: '/',
+              disk_path: '/home/taualpha/fpga-builds',
+              disk_total_kb: 67108864,
+              disk_used_kb: 50987008,
+              disk_avail_kb: 16121856,
+              disk_used_percent: 76,
+              folders: [
+                { path: '/home/taualpha/fpga-builds/gpu_int5n', name: 'gpu_int5n', size_kb: 4403200 },
+              ],
+            },
+            log_tail: [],
+            recent_jobs: [
+              {
+                job_id: String(args.jobId || 'fit-1796220100-gpu_int5n'),
+                state: 'canceled',
+                label: 'gpu_int5n',
+                remote_dir: '/home/taualpha/fpga-builds/gpu_int5n',
+                queued_at: '2026-12-02T16:40:00Z',
+                started_at: null,
+                finished_at: null,
+                exit_code: null,
+              },
+            ],
+          };
         case 'mcp_client_configure': {
           const target = mockMcpClients.find((c) => c.id === args.clientId);
           if (target) {
@@ -688,38 +870,38 @@ export function installDevMock(): void {
           const checkedAt = cmd === 'app_update_status' ? 1796144000 : 1796144100;
           if (mockAvailable) {
             return {
-              current_version: '0.2.2',
-              latest_version: '0.2.3',
+              current_version: '0.2.3',
+              latest_version: '0.3.0',
               update_available: true,
               auto_check: mockAppAutoUpdate,
-              release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.3',
-              release_title: 'Analogue Pocket Dev Tools v0.2.3',
+              release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.3.0',
+              release_title: 'Analogue Pocket Dev Tools v0.3.0',
               release_notes:
-                'Highlights on top of **v0.2.2**:\n\n### What\'s New in v0.2.3\n- **Quartus Compare & RAM Summary:** Added `pocket_quartus_compare` and compact `summary: true` mode on `pocket_quartus_report`.\n- **Redesigned App Updates UI:** Crisp layout with formatted release notes and truncated package labels.\n- **macOS Folder Access Shortcut:** One-click *Open Files & Folders Settings* button in MCP & Skill.',
-              published_at: '2026-12-02T13:00:00Z',
-              asset_name: 'Analogue.Pocket.Dev.Tools_0.2.3_aarch64.dmg',
-              asset_size: 18_500_000,
+                'Highlights on top of **v0.2.3**:\n\n### What\'s New in v0.3.0\n- **Isolated Quartus VM View & Live Monitor:** Dedicated sidebar view with CPU/RAM/disk meters, folder space breakdown, active process owner attribution (`apdt` vs External), alerts, and job cancel controls.\n- **Remote Quartus Fit Queue (`apdt quartus-fit`):** Disconnect-proof SSH/flock builds with `--virtual-pins`, `--top`, `--seed`, `--optimization-mode`, `--set-global`, `--sanitize-identifiers`, and `--if-busy queue|refuse`.\n- **Actionable Quartus Reports & Renamed RAM Diffs:** Noise-suppressed RAM warnings, Registers + MLAB highlights, `--entries`, and Clash renumbered RAM rename detection.',
+              published_at: '2026-12-02T17:00:00Z',
+              asset_name: 'Analogue.Pocket.Dev.Tools_0.3.0_aarch64.dmg',
+              asset_size: 18_700_000,
               can_install_in_place: true,
               checked_at: checkedAt,
               error: null,
             };
           }
           return {
-            current_version: '0.2.3',
-            latest_version: '0.2.3',
+            current_version: '0.3.0',
+            latest_version: '0.3.0',
             update_available: false,
             auto_check: mockAppAutoUpdate,
             release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.3',
+            release_title: 'Analogue Pocket Dev Tools v0.3.0',
             release_notes:
               cmd === 'app_update_check'
                 ? 'You are on the latest available release.'
                 : cmd === 'app_update_status'
                   ? 'Running the latest release.'
                   : '',
-            published_at: cmd === 'app_update_check' ? '2026-12-02T13:00:00Z' : '',
-            asset_name: cmd === 'app_update_set_auto_check' ? null : 'Analogue Pocket Dev Tools_0.2.3_aarch64.dmg',
-            asset_size: cmd === 'app_update_set_auto_check' ? null : 18_500_000,
+            published_at: cmd === 'app_update_check' ? '2026-12-02T17:00:00Z' : '',
+            asset_name: cmd === 'app_update_set_auto_check' ? null : 'Analogue Pocket Dev Tools_0.3.0_aarch64.dmg',
+            asset_size: cmd === 'app_update_set_auto_check' ? null : 18_700_000,
             can_install_in_place: true,
             checked_at: checkedAt,
             error: null,
@@ -727,6 +909,18 @@ export function installDevMock(): void {
         }
         case 'app_update_history':
           return [
+            {
+              tag_name: 'v0.3.0',
+              version: '0.3.0',
+              title: 'Analogue Pocket Dev Tools v0.3.0',
+              notes:
+                '### Highlights\n- Dedicated **Quartus VM** monitor view (CPU/RAM/disk meters, folder usage, process owner attribution, alerts, job cancellation)\n- Disconnect-proof remote SSH/flock Quartus fit orchestrator (`apdt quartus-fit` & `pocket_quartus_fit_*` MCP tools)\n- Grouped actionable `.map.rpt` RAM diagnostics, `--entries` per-RAM table, and Clash renumbered RAM rename detection',
+              html_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.3.0',
+              published_at: '2026-12-02T17:00:00Z',
+              prerelease: false,
+              is_current: true,
+              is_newer: false,
+            },
             {
               tag_name: 'v0.2.3',
               version: '0.2.3',
@@ -736,7 +930,7 @@ export function installDevMock(): void {
               html_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.3',
               published_at: '2026-12-02T13:00:00Z',
               prerelease: false,
-              is_current: true,
+              is_current: false,
               is_newer: false,
             },
             {
@@ -768,7 +962,7 @@ export function installDevMock(): void {
             installed_in_place: false,
             relaunching: false,
             downloaded_path: null,
-            message: 'Already on latest version v0.2.3.',
+            message: 'Already on latest version v0.3.0.',
           };
         default:
           return null;

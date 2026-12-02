@@ -8,7 +8,9 @@
   import BuildsView from './lib/BuildsView.svelte';
   import CheckView from './lib/CheckView.svelte';
   import DiagnosticsView from './lib/DiagnosticsView.svelte';
+  import QuartusView from './lib/QuartusView.svelte';
   import McpServerView from './lib/McpServerView.svelte';
+  import SkillView from './lib/SkillView.svelte';
   import AppToasts from './lib/AppToasts.svelte';
   import ChangelogModal from './lib/ChangelogModal.svelte';
   import UpdatePopover from './lib/UpdatePopover.svelte';
@@ -40,7 +42,7 @@
   import { setThemePreference, themePreference, type ThemePreference } from './lib/themeStore';
   import type { AppUpdateProgress, AppUpdateStatus, MountedCard } from './lib/types';
 
-  type Page = 'package-editor' | 'converter' | 'builds' | 'check' | 'diagnostics' | 'mcp';
+  type Page = 'package-editor' | 'converter' | 'builds' | 'check' | 'diagnostics' | 'quartus' | 'mcp' | 'skill';
   let page: Page = 'package-editor';
   let card = '';
   let mounted: MountedCard[] = [];
@@ -48,6 +50,7 @@
   let navOpen = false;
   let showSwitcher = false;
   let mcpRunning = false;
+  let quartusBadge: 'idle' | 'busy' | 'warn' | 'err' | null = null;
   let runInBackground = true;
   let roleError = '';
   let updateStatus: AppUpdateStatus | null = null;
@@ -66,7 +69,9 @@
     { id: 'builds', label: 'Builds', icon: 'file-zip' },
     { id: 'check', label: 'Check', icon: 'magnifying-glass' },
     { id: 'diagnostics', label: 'Diagnostics', icon: 'warning' },
-    { id: 'mcp', label: 'MCP & Skill', icon: 'cpu' },
+    { id: 'quartus', label: 'Quartus VM', icon: 'desktop-tower' },
+    { id: 'mcp', label: 'MCP Server', icon: 'cpu' },
+    { id: 'skill', label: 'Skill & KB', icon: 'info' },
   ];
 
   onMount(async () => {
@@ -293,6 +298,19 @@
           {#if item.id === 'package-editor' && $packageEditorDirty}
             <span class="nav-dirty-dot" title="Unsaved package edits" aria-hidden="true"></span>
           {/if}
+          {#if item.id === 'quartus' && quartusBadge}
+            <span
+              class={`nav-q-dot state-${quartusBadge}`}
+              title={quartusBadge === 'err'
+                ? 'Quartus VM critical alert or connection error'
+                : quartusBadge === 'warn'
+                  ? 'Quartus VM warning (resource pressure or external job)'
+                  : quartusBadge === 'busy'
+                    ? 'Quartus fit active on VM'
+                    : 'Quartus VM idle & healthy'}
+              aria-hidden="true"
+            ></span>
+          {/if}
           {#if item.id === 'mcp' && mcpRunning}
             <span class="nav-live-dot" title="Exposed MCP HTTP server running" aria-hidden="true"></span>
           {/if}
@@ -313,7 +331,7 @@
           <span class="upd-dot" aria-hidden="true"></span>
           Update v{updateStatus.latest_version}
         {:else}
-          v{updateStatus?.current_version ?? '0.2.3'} · Updates
+          v{updateStatus?.current_version ?? '0.3.0'} · Updates
         {/if}
       </Button>
       <Button variant="ghost" size="sm" on:click={() => toggleBackground(!runInBackground)}>
@@ -355,12 +373,16 @@
       <CheckView {card} />
     {:else if page === 'diagnostics'}
       <DiagnosticsView {card} />
+    {:else if page === 'quartus'}
+      <QuartusView onStatusChange={(s) => (quartusBadge = s)} />
     {:else if page === 'mcp'}
       <McpServerView
         {runInBackground}
         onToggleBackground={toggleBackground}
         onStatusChange={(running) => (mcpRunning = running)}
       />
+    {:else if page === 'skill'}
+      <SkillView />
     {/if}
   </div>
 </main>
@@ -369,7 +391,7 @@
 
 {#if showChangelogModal}
   <ChangelogModal
-    currentVersion={updateStatus?.current_version ?? '0.2.3'}
+    currentVersion={updateStatus?.current_version ?? '0.3.0'}
     {updateStatus}
     {updateProgress}
     {updateBusy}
@@ -384,6 +406,11 @@
   .nav-ic{display:inline-flex;align-items:center;opacity:.85}
   .nav-live-dot{width:7px;height:7px;border-radius:999px;background:var(--accent-solid);margin-left:auto}
   .nav-dirty-dot{width:7px;height:7px;border-radius:999px;background:var(--warn-text);margin-left:auto}
+  .nav-q-dot{width:7px;height:7px;border-radius:999px;margin-left:auto}
+  .nav-q-dot.state-idle{background:var(--accent-solid)}
+  .nav-q-dot.state-busy{background:var(--info-text)}
+  .nav-q-dot.state-warn{background:var(--warn-text)}
+  .nav-q-dot.state-err{background:var(--danger-text)}
   .sb-foot{margin-top:auto;padding-top:14px;border-top:1px solid var(--border-subtle);display:grid;gap:6px}
   .switcher-role{margin-top:8px;padding-top:8px;border-top:1px solid var(--border-subtle);display:grid;gap:7px}
   .role-pills{display:flex;gap:6px}

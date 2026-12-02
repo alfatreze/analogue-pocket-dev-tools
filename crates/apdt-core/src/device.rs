@@ -116,10 +116,7 @@ pub fn discover_mounted_cards_report() -> MountedCardsReport {
                         {
                             continue;
                         }
-                        if let Err(err) = tcc_guard::check_path_accessible(
-                            &p,
-                            tcc_guard::DEFAULT_TCC_PROBE_TIMEOUT,
-                        ) {
+                        if let Err(err) = tcc_guard::check_path_accessible_default(&p) {
                             blocked_volumes.push(BlockedVolume {
                                 path: p.to_string_lossy().into_owned(),
                                 name: volume_name(&p),
@@ -290,7 +287,7 @@ pub fn validate_eject_target(path: &Path) -> Result<PathBuf, TauError> {
 
 /// Safely ejects a mounted Pocket SD card volume after verifying path safety and TCC access.
 pub fn eject_mounted_card(path: &Path) -> Result<EjectReport, TauError> {
-    tcc_guard::check_path_accessible(path, tcc_guard::DEFAULT_TCC_PROBE_TIMEOUT)?;
+    tcc_guard::check_path_accessible_default(path)?;
     let canon = validate_eject_target(path)?;
     let card_root = canon.to_string_lossy().into_owned();
 

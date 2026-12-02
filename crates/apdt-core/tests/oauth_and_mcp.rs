@@ -340,7 +340,7 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 35);
+    assert_eq!(tools.len(), 39);
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "pocket_list_mounted_cards",
@@ -2101,7 +2101,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     assert_eq!(health["protocolVersion"], PROTOCOL_VERSION);
     assert_eq!(health["originPolicy"], "localhost-only");
     assert_eq!(health["authRequired"], false);
-    assert_eq!(health["tools"], 35);
+    assert_eq!(health["tools"], 39);
     assert_eq!(health["resources"], 5);
     assert_eq!(health["resourceTemplates"], 2);
     assert_eq!(health["prompts"], 5);
@@ -2186,7 +2186,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
         Some(sid1.as_str())
     );
     let list_resp: Value = serde_json::from_slice(&body).expect("tools/list json");
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 35);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 39);
 
     // 8. POST /mcp tools/call pocket_skill_search
     let call_req = serde_json::to_string(&json!({
@@ -2277,7 +2277,7 @@ fn assert_no_disallowed_schema_constructs(val: &Value, path: &str) {
 #[test]
 fn mcp_tool_schemas_are_flat_and_typed_for_all_sdk_clients() {
     let tools = mcp::list_tools();
-    assert_eq!(tools.len(), 35);
+    assert_eq!(tools.len(), 39);
     for tool in &tools {
         let name = tool["name"].as_str().unwrap_or("<unnamed>");
         assert_no_disallowed_schema_constructs(&tool["inputSchema"], name);
@@ -2901,7 +2901,8 @@ fn app_update_semver_assets_checksums_and_url_allowlist() {
 #[test]
 fn tcc_guard_classifies_paths_and_fails_fast_on_stalled_or_denied_roots() {
     use apdt_core::tcc_guard::{
-        TccRoot, collect_candidate_paths, format_tcc_error, probe_path_with, tcc_protected_root,
+        DEFAULT_TCC_PROBE_TIMEOUT, REMOVABLE_VOLUME_PROBE_TIMEOUT, TccRoot,
+        collect_candidate_paths, format_tcc_error, probe_path_with, tcc_protected_root,
     };
 
     let home = Path::new("/Users/alice");
@@ -2966,6 +2967,13 @@ fn tcc_guard_classifies_paths_and_fails_fast_on_stalled_or_denied_roots() {
             .message
             .contains("System Settings > Privacy & Security > Files & Folders")
     );
+
+    assert_eq!(dl.default_timeout(), DEFAULT_TCC_PROBE_TIMEOUT);
+    assert_eq!(vol.default_timeout(), REMOVABLE_VOLUME_PROBE_TIMEOUT);
+    assert!(REMOVABLE_VOLUME_PROBE_TIMEOUT > DEFAULT_TCC_PROBE_TIMEOUT);
+    let vol_timeout = format_tcc_error(&vol, true);
+    assert!(vol_timeout.message.contains("Removable Volumes"));
+    assert!(vol_timeout.message.contains("slow SD card/USB wake"));
 
     let pid = std::process::id();
     let ok_root = TccRoot {
@@ -3741,4 +3749,1167 @@ fn mcp_skill_read_accepts_path_alias() {
 
     let missing = tool_call(3, "pocket_skill_read", json!({}), Some(&callbacks));
     assert_eq!(missing["isError"], true);
+}
+
+#[test]
+fn quartus_normalizes_hashed_ram_names_reports_worst_corner_and_ram_warnings() {
+    use apdt_core::quartus_report::normalize_ram_name;
+
+    assert_eq!(
+        normalize_ram_name(
+            "|top|u_gpu|altsyncram:d1_1_RAM_rtl_0|altsyncram_8f31:auto_generated|ALTSYNCRAM"
+        ),
+        "|top|u_gpu|altsyncram:d1_1_RAM_rtl_0|altsyncram:auto_generated|ALTSYNCRAM"
+    );
+    assert_eq!(
+        normalize_ram_name(
+            "|top|u_gpu|altsyncram:d1_1_RAM_rtl_0|altsyncram_a912:auto_generated|ALTSYNCRAM"
+        ),
+        "|top|u_gpu|altsyncram:d1_1_RAM_rtl_0|altsyncram:auto_generated|ALTSYNCRAM"
+    );
+    assert_eq!(
+        normalize_ram_name("|top|u_gpu|d1_1_RAM_rtl_0~1"),
+        "|top|u_gpu|d1_1_RAM_rtl_0"
+    );
+
+    let base = ScratchDir::new("apdt-q-hash-base");
+    let cand = ScratchDir::new("apdt-q-hash-cand");
+    fs::create_dir_all(base.path().join("output_files")).unwrap();
+    fs::create_dir_all(cand.path().join("output_files")).unwrap();
+
+    fs::write(
+        base.path().join("output_files/core.map.rpt"),
+        "\
+Info (276014): Found 1 instances of uninferred RAM logic
+    Info (276007): RAM logic \"u_gpu:u_line\" is uninferred due to asynchronous read logic
+",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------------------------------+
+; Fitter Summary                                          ;
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; Logic utilization (in ALMs)     ; 9,100 / 18,480 ( 49 % ) ;
+; M10K blocks                     ; 8 / 176 ( 5 % )       ;
++---------------------------------+-----------------------+
+
++-----------------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                          ;
++--------------------------------------------------------------------------+------+------------------+------+-------+-----------+
+; Name                                                                     ; Type ; Mode             ; M10K ; MLABs ; Size      ;
++--------------------------------------------------------------------------+------+------------------+------+-------+-----------+
+; |top|u_gpu|altsyncram:d1_1_RAM_rtl_0|altsyncram_8f31:auto_generated|ALTSYNCRAM ; M10K ; Simple Dual Port ; 4    ; 0     ; 32768     ;
+; |top|u_gpu|altsyncram:vram_rtl_0|altsyncram_11ab:auto_generated|ALTSYNCRAM     ; M10K ; Dual Port        ; 4    ; 0     ; 32768     ;
++--------------------------------------------------------------------------+------+------------------+------+-------+-----------+
+",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("output_files/core.sta.rpt"),
+        "\
++---------------------------------------------------------+
+; Slow 1100mV 85C Model Setup Summary                     ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; -0.420  ; -1.200        ;
++---------------+---------+---------------+
+
++---------------------------------------------------------+
+; Fast 1100mV 0C Model Setup Summary                      ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 1.100   ; 0.000         ;
++---------------+---------+---------------+
+",
+    )
+    .unwrap();
+
+    // Candidate changes hashes cleanly without renaming instances; vram grows from 4 to 10 M10Ks
+    fs::write(
+        cand.path().join("output_files/core.map.rpt"),
+        "\
+Info (276014): Found 1 instances of uninferred RAM logic
+    Info (276007): RAM logic \"u_gpu:u_line\" is uninferred due to asynchronous read logic
+Warning (276020): Inferred RAM node \"u_gpu:lut\" uses MLAB instead of M10K
+",
+    )
+    .unwrap();
+    fs::write(
+        cand.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------------------------------+
+; Fitter Summary                                          ;
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; Logic utilization (in ALMs)     ; 9,150 / 18,480 ( 50 % ) ;
+; M10K blocks                     ; 14 / 176 ( 8 % )      ;
++---------------------------------+-----------------------+
+
++-----------------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                          ;
++--------------------------------------------------------------------------+------+------------------+------+-------+-----------+
+; Name                                                                     ; Type ; Mode             ; M10K ; MLABs ; Size      ;
++--------------------------------------------------------------------------+------+------------------+------+-------+-----------+
+; |top|u_gpu|altsyncram:d1_1_RAM_rtl_0|altsyncram_a912:auto_generated|ALTSYNCRAM ; M10K ; Simple Dual Port ; 4    ; 0     ; 32768     ;
+; |top|u_gpu|altsyncram:vram_rtl_0|altsyncram_f409:auto_generated|ALTSYNCRAM     ; M10K ; Dual Port        ; 10   ; 0     ; 65536     ;
++--------------------------------------------------------------------------+------+------------------+------+-------+-----------+
+",
+    )
+    .unwrap();
+    fs::write(
+        cand.path().join("output_files/core.sta.rpt"),
+        "\
++---------------------------------------------------------+
+; Slow 1100mV 85C Model Setup Summary                     ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 0.250   ; 0.000         ;
++---------------+---------+---------------+
+
++---------------------------------------------------------+
+; Fast 1100mV 0C Model Setup Summary                      ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 0.120   ; 0.000         ;
++---------------+---------+---------------+
+",
+    )
+    .unwrap();
+
+    // 1. Default summary=true omits ram_blocks unless include_ram_warnings=true requests RAM warnings
+    let sum_compact = tool_call(
+        1,
+        "pocket_quartus_report",
+        json!({ "dir": cand.path(), "summary": true }),
+        None,
+    );
+    assert_eq!(sum_compact["isError"], false);
+    let sc = &sum_compact["structuredContent"];
+    assert_eq!(sc["ram_blocks"].as_array().unwrap().len(), 0);
+    assert_eq!(sc["ram_blocks_total"], 2);
+    assert_eq!(sc["ram_warnings"].as_array().unwrap().len(), 0);
+    assert_eq!(sc["ram_warnings_total"], 3);
+    assert_eq!(sc["timing"]["worst_setup_corner"], "Fast 1100mV 0C Model");
+    assert_eq!(sc["timing"]["worst_setup_clock"], "clk_sys");
+
+    let sum_with_warns = tool_call(
+        2,
+        "pocket_quartus_report",
+        json!({ "dir": cand.path(), "summary": true, "include_ram_warnings": true }),
+        None,
+    );
+    assert_eq!(sum_with_warns["isError"], false);
+    let sw = &sum_with_warns["structuredContent"];
+    assert_eq!(sw["ram_blocks"].as_array().unwrap().len(), 0);
+    assert_eq!(sw["ram_warnings"].as_array().unwrap().len(), 3);
+
+    // 2. Hash-normalized RAM comparison matches d1_1_RAM_rtl_0 cleanly and avoids +2/-2 noise
+    let cmp = tool_call(
+        3,
+        "pocket_quartus_compare",
+        json!({
+            "baseline_dir": base.path(),
+            "candidate_dir": cand.path(),
+        }),
+        None,
+    );
+    assert_eq!(cmp["isError"], false);
+    let cc = &cmp["structuredContent"];
+    assert_eq!(cc["ram_diffs"]["added_count"], 0);
+    assert_eq!(cc["ram_diffs"]["removed_count"], 0);
+    assert_eq!(cc["ram_diffs"]["changed_count"], 1);
+    assert_eq!(cc["ram_diffs"]["unchanged_count"], 1);
+    assert_eq!(cc["ram_diffs"]["net_m10k_delta"], 6);
+    assert_eq!(
+        cc["ram_diffs"]["entries"][0]["name"],
+        "|top|u_gpu|altsyncram:vram_rtl_0|altsyncram:auto_generated|ALTSYNCRAM"
+    );
+    assert_eq!(
+        cc["timing"]["candidate_worst_setup_corner"],
+        "Fast 1100mV 0C Model"
+    );
+    assert_eq!(cc["warnings"]["ram_warnings_baseline"], 2);
+    assert_eq!(cc["warnings"]["ram_warnings_candidate"], 3);
+    assert_eq!(cc["warnings"]["ram_warnings_delta"], 1);
+}
+
+#[test]
+fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
+    use apdt_core::{
+        TauError,
+        quartus_fit::{
+            CmdOut, FitStatusInput, PullFitInput, SshConn, SshTransport, StartFitInput,
+            VmConfigInput, check_status, configure_vm, pull_fit, read_vm_config, shell_quote,
+            start_fit, validate_job_id, validate_ssh_host,
+        },
+    };
+    use std::cell::RefCell;
+
+    assert_eq!(shell_quote("a'b c"), "'a'\\''b c'");
+    assert!(validate_ssh_host("abel@utm-quartus").is_ok());
+    assert!(validate_ssh_host("-oProxyCommand=evil").is_err());
+    assert!(validate_ssh_host("host;rm -rf /").is_err());
+    assert!(validate_job_id("fit-123-core").is_ok());
+    assert!(validate_job_id("../escape").is_err());
+
+    let cfg_dir = ScratchDir::new("apdt-qfit-cfg");
+    let local_proj = ScratchDir::new("apdt-qfit-proj");
+    let pulled_out = ScratchDir::new("apdt-qfit-out");
+
+    struct MockTransport {
+        scripts: RefCell<Vec<String>>,
+        uploads: RefCell<Vec<(String, Vec<String>)>>,
+        pull_calls: RefCell<Vec<(String, bool)>>,
+        next_ssh_stdout: RefCell<String>,
+        write_pulled_rpts: RefCell<bool>,
+    }
+
+    impl SshTransport for MockTransport {
+        fn run_ssh(&self, _conn: &SshConn, remote_script: &str) -> Result<CmdOut, TauError> {
+            self.scripts.borrow_mut().push(remote_script.to_string());
+            let out = self.next_ssh_stdout.borrow().clone();
+            Ok(CmdOut {
+                status: 0,
+                stdout: out,
+                stderr: String::new(),
+            })
+        }
+
+        fn rsync_upload(
+            &self,
+            _conn: &SshConn,
+            _local_dir: &Path,
+            remote_dir: &str,
+            excludes: &[String],
+        ) -> Result<(), TauError> {
+            self.uploads
+                .borrow_mut()
+                .push((remote_dir.to_string(), excludes.to_vec()));
+            Ok(())
+        }
+
+        fn pull_outputs(
+            &self,
+            _conn: &SshConn,
+            remote_output_dir: &str,
+            local_out_dir: &Path,
+            include_rbf: bool,
+        ) -> Result<Vec<String>, TauError> {
+            self.pull_calls
+                .borrow_mut()
+                .push((remote_output_dir.to_string(), include_rbf));
+            fs::create_dir_all(local_out_dir).unwrap();
+            let mut pulled = Vec::new();
+            if *self.write_pulled_rpts.borrow() {
+                let map_p = local_out_dir.join("core.map.rpt");
+                let fit_p = local_out_dir.join("core.fit.rpt");
+                let sta_p = local_out_dir.join("core.sta.rpt");
+                fs::write(
+                    &map_p,
+                    "Info (276014): Found 1 instances of uninferred RAM logic\n",
+                )
+                .unwrap();
+                fs::write(
+                    &fit_p,
+                    "\
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; Logic utilization (in ALMs)     ; 1200 / 18,480 ( 6 % ) ;
+; M10K blocks                     ; 16 / 176 ( 9 % )      ;
++---------------------------------+-----------------------+
+",
+                )
+                .unwrap();
+                fs::write(
+                    &sta_p,
+                    "\
++---------------------------------------------------------+
+; Slow 1100mV 85C Model Setup Summary                     ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 0.850   ; 0.000         ;
++---------------+---------+---------------+
+",
+                )
+                .unwrap();
+                pulled.push(fit_p.to_string_lossy().into_owned());
+                pulled.push(map_p.to_string_lossy().into_owned());
+                pulled.push(sta_p.to_string_lossy().into_owned());
+            }
+            Ok(pulled)
+        }
+    }
+
+    let transport = MockTransport {
+        scripts: RefCell::new(Vec::new()),
+        uploads: RefCell::new(Vec::new()),
+        pull_calls: RefCell::new(Vec::new()),
+        next_ssh_stdout: RefCell::new(
+            "UNAME=Linux aarch64\nFLOCK=1\nRSYNC=1\nQSH=/opt/intelFPGA/quartus/bin/quartus_sh\nQVER=22.1std\n"
+                .into(),
+        ),
+        write_pulled_rpts: RefCell::new(true),
+    };
+
+    // 1. Configure + probe VM
+    let cfg_res = configure_vm(
+        &transport,
+        cfg_dir.path(),
+        &VmConfigInput {
+            host: Some("abel@utm-linux".into()),
+            port: Some(2222),
+            remote_base_dir: Some("/home/abel/fpga".into()),
+            test: true,
+            ..Default::default()
+        },
+    )
+    .expect("configure vm");
+    assert_eq!(cfg_res.config.host.as_deref(), Some("abel@utm-linux"));
+    assert_eq!(cfg_res.config.port, Some(2222));
+    assert!(cfg_res.probe.as_ref().unwrap().has_flock);
+    assert!(cfg_res.probe.as_ref().unwrap().has_rsync);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(cfg_dir.path().join("quartus_vm.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    assert_eq!(read_vm_config(cfg_dir.path()).unwrap().port, Some(2222));
+
+    // 2. Start detached flock-queued fit
+    let started = start_fit(
+        &transport,
+        cfg_dir.path(),
+        &StartFitInput {
+            local_src: Some(local_proj.path().to_string_lossy().into_owned()),
+            project: Some("core.qpf".into()),
+            revision: Some("pocket".into()),
+            label: Some("int5m".into()),
+            ..Default::default()
+        },
+    )
+    .expect("start fit");
+    assert_eq!(started.state, "queued");
+    assert_eq!(transport.uploads.borrow().len(), 1);
+    let last_script = transport.scripts.borrow().last().unwrap().clone();
+    assert!(last_script.contains("flock -x 9"));
+    assert!(last_script.contains("nohup sh"));
+    assert!(last_script.contains("quartus_sh --flow compile 'core.qpf' -c 'pocket'"));
+
+    // 3. Dead PID without exit_code must classify as "lost" instead of hanging forever
+    *transport.next_ssh_stdout.borrow_mut() = format!(
+        "---APDT_LOCK_START---\nLOCK_BUSY=0\n---APDT_LOCK_END---\n\
+         ---APDT_META_START---\nJOB_ID={}\nSTATE=running\nLABEL=int5m\nREMOTE_DIR={}\nQUEUED_AT=2026-12-02T14:50:00Z\nWRAPPER_PID=99999\n---APDT_META_END---\n\
+         ---APDT_STATUS_START---\nCANCELED=0\nALIVE=0\n---APDT_STATUS_END---\n\
+         ---APDT_LOG_START---\nOOM killed\n---APDT_LOG_END---\n",
+        started.job_id, started.remote_dir
+    );
+    let lost_st = check_status(
+        &transport,
+        cfg_dir.path(),
+        &FitStatusInput {
+            job_id: Some(started.job_id.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("check lost status");
+    assert_eq!(lost_st.job.as_ref().unwrap().state, "lost");
+    assert_eq!(lost_st.log_tail, vec!["OOM killed"]);
+
+    // 4. Succeeded status + cancel script check
+    *transport.next_ssh_stdout.borrow_mut() = format!(
+        "---APDT_LOCK_START---\nLOCK_BUSY=0\n---APDT_LOCK_END---\n\
+         ---APDT_META_START---\nJOB_ID={}\nSTATE=succeeded\nREMOTE_DIR={}\n---APDT_META_END---\n\
+         ---APDT_STATUS_START---\nEXIT_CODE=0\nCANCELED=0\nALIVE=0\n---APDT_STATUS_END---\n\
+         ---APDT_LOG_START---\nDone\n---APDT_LOG_END---\n",
+        started.job_id, started.remote_dir
+    );
+    let ok_st = check_status(
+        &transport,
+        cfg_dir.path(),
+        &FitStatusInput {
+            job_id: Some(started.job_id.clone()),
+            ..Default::default()
+        },
+    )
+    .expect("check ok status");
+    assert_eq!(ok_st.job.as_ref().unwrap().state, "succeeded");
+
+    // 5. Pull outputs resolves remote_dir via meta.env, pulls reports, and auto-analyzes
+    *transport.next_ssh_stdout.borrow_mut() = format!("{}\n", started.remote_dir);
+    let pulled = pull_fit(
+        &transport,
+        cfg_dir.path(),
+        &PullFitInput {
+            job_id: Some(started.job_id),
+            local_out_dir: pulled_out.path().to_string_lossy().into_owned(),
+            include_rbf: true,
+            ..Default::default()
+        },
+    )
+    .expect("pull fit");
+    assert_eq!(pulled.pulled_files.len(), 3);
+    assert_eq!(
+        transport.pull_calls.borrow()[0].0,
+        format!("{}/output_files", started.remote_dir)
+    );
+    assert!(transport.pull_calls.borrow()[0].1);
+    let rep = pulled.report.expect("auto parsed report");
+    assert_eq!(rep.resources.m10k_used, Some(16));
+    assert_eq!(rep.ram_warnings_total, 1);
+    assert_eq!(
+        rep.timing.worst_setup_corner.as_deref(),
+        Some("Slow 1100mV 85C Model")
+    );
+
+    // 6. if_busy="refuse" rejects active external Quartus processes; queue mode waits; virtual_pins + top_entity inject QSF assignments
+    *transport.next_ssh_stdout.borrow_mut() =
+        "---APDT_LOCK_START---\nLOCK_BUSY=0\n---APDT_LOCK_END---\n\
+         ---APDT_PROCS_START---\n1234 quartus_fit gpu_int5\n---APDT_PROCS_END---\n"
+            .into();
+    let refused = start_fit(
+        &transport,
+        cfg_dir.path(),
+        &StartFitInput {
+            project: Some("core.qpf".into()),
+            if_busy: Some("refuse".into()),
+            ..Default::default()
+        },
+    )
+    .expect_err("external quartus_fit must cause if_busy=refuse to reject");
+    assert_eq!(refused.code(), ErrorCode::InstallRefused);
+    assert!(refused.message.contains("quartus_fit"));
+
+    let st_busy = check_status(&transport, cfg_dir.path(), &FitStatusInput::default())
+        .expect("check vm_busy status");
+    assert!(st_busy.vm_busy);
+    assert_eq!(
+        st_busy.external_quartus_procs,
+        vec!["1234 quartus_fit gpu_int5"]
+    );
+
+    let started_vpin = start_fit(
+        &transport,
+        cfg_dir.path(),
+        &StartFitInput {
+            top_entity: Some("gpu_int5".into()),
+            virtual_pins: true,
+            seed: Some(7),
+            optimization_mode: Some("HIGH PERFORMANCE EFFORT".into()),
+            global_assignments: vec!["NUM_PARALLEL_PROCESSORS=ALL".into()],
+            verilog_files: vec!["rtl/top.v".into()],
+            sdc_files: vec!["rtl/timing.sdc".into()],
+            sanitize_identifiers: true,
+            ..Default::default()
+        },
+    )
+    .expect("start fit with top_entity, virtual_pins, seed, and sanitizer");
+    assert!(started_vpin.detached);
+    assert_eq!(
+        started_vpin.command,
+        "quartus_sh --flow compile 'gpu_int5.qpf'"
+    );
+    let vpin_script = transport.scripts.borrow().last().unwrap().clone();
+    assert!(vpin_script.contains("trap '' HUP"));
+    assert!(vpin_script.contains("setsid"));
+    assert!(vpin_script.contains("TOP_LEVEL_ENTITY gpu_int5"));
+    assert!(vpin_script.contains("VIRTUAL_PIN ON -to *"));
+    assert!(vpin_script.contains("SEED 7"));
+    assert!(vpin_script.contains("OPTIMIZATION_MODE \"HIGH PERFORMANCE EFFORT\""));
+    assert!(vpin_script.contains("NUM_PARALLEL_PROCESSORS ALL"));
+    assert!(vpin_script.contains("VERILOG_FILE \"rtl/top.v\""));
+    assert!(vpin_script.contains("SDC_FILE \"rtl/timing.sdc\""));
+    assert!(vpin_script.contains("__APDT_SAN_PY__"));
+    assert!(vpin_script.contains("while ps -eo args="));
+
+    // Validate seed / global / relative path guards reject bad inputs before SSH
+    assert!(
+        start_fit(
+            &transport,
+            cfg_dir.path(),
+            &StartFitInput {
+                project: Some("core.qpf".into()),
+                seed: Some(0),
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        start_fit(
+            &transport,
+            cfg_dir.path(),
+            &StartFitInput {
+                project: Some("core.qpf".into()),
+                global_assignments: vec!["BAD=val;evil".into()],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        start_fit(
+            &transport,
+            cfg_dir.path(),
+            &StartFitInput {
+                project: Some("core.qpf".into()),
+                verilog_files: vec!["../escape.v".into()],
+                ..Default::default()
+            }
+        )
+        .is_err()
+    );
+
+    // Execute generated Clash identifier sanitizer against a real Verilog file on Unix
+    #[cfg(unix)]
+    {
+        use apdt_core::quartus_fit::build_sanitize_identifiers_snippet;
+        use std::process::Command;
+        let san_dir = ScratchDir::new("apdt-clash-san");
+        let sample_v = "\
+// Keep \\comment.escaped.id untouched
+module \\GPU.Top.gpu_int5 (input \\$c$app , input \\7seg , input \\module , output wire out);\n\
+  localparam MSG = \"Keep \\quoted.escaped.id \\\"ok\\\"\";\n\
+  assign out = \\$c$app & \\7seg & \\module ;\n\
+endmodule\n";
+        fs::write(san_dir.path().join("gpu.v"), sample_v).unwrap();
+        let snip = build_sanitize_identifiers_snippet(&[]);
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(&snip)
+            .current_dir(san_dir.path())
+            .output()
+            .expect("run sanitizer snippet");
+        assert!(
+            out.status.success(),
+            "sanitizer stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rewritten = fs::read_to_string(san_dir.path().join("gpu.v")).unwrap();
+        assert!(
+            rewritten.contains("module GPU_Top_gpu_int5 ("),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("input _c_app ,"), "{rewritten}");
+        assert!(rewritten.contains("input cl_7seg ,"), "{rewritten}");
+        assert!(rewritten.contains("input cl_module ,"), "{rewritten}");
+        assert!(
+            rewritten.contains("// Keep \\comment.escaped.id untouched"),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains("localparam MSG = \"Keep \\quoted.escaped.id \\\"ok\\\"\";"),
+            "{rewritten}"
+        );
+    }
+}
+
+#[test]
+fn quartus_groups_ram_warnings_suppresses_synthesized_away_and_normalizes_alpha_hashes() {
+    use apdt_core::quartus_report::normalize_ram_name;
+
+    // Letter-only & embedded altsyncram_xxxx hashes must normalize cleanly
+    assert_eq!(
+        normalize_ram_name("|top|u_gpu|altsyncram_ukbm:auto_generated|ALTSYNCRAM"),
+        "|top|u_gpu|altsyncram:auto_generated|ALTSYNCRAM"
+    );
+    assert_eq!(
+        normalize_ram_name("|top|u_gpu|d1_1_RAM_rtl_0_altsyncram_ukbm|ram_block"),
+        "|top|u_gpu|d1_1_RAM_rtl_0_altsyncram|ram_block"
+    );
+    assert_eq!(
+        normalize_ram_name(
+            "|top|u_gpu|d1_1_RAM_rtl_0:altsyncram_abcd|altsyncram_wxyz:auto_generated"
+        ),
+        "|top|u_gpu|d1_1_RAM_rtl_0:altsyncram|altsyncram:auto_generated"
+    );
+    // Preserve literal `_component` megafunction wrapper names
+    assert_eq!(
+        normalize_ram_name("|top|u_cpu|altsyncram_component|ram_block"),
+        "|top|u_cpu|altsyncram_component|ram_block"
+    );
+    // Strip sequential inferred suffixes like altsyncram1 and primitive index ram_block3a0
+    assert_eq!(
+        normalize_ram_name("|top|u_gpu|altsyncram1:auto_generated|ram_block3a0"),
+        "|top|u_gpu|altsyncram:auto_generated|ram_block"
+    );
+
+    let base = ScratchDir::new("apdt-q-noise-base");
+    let cand = ScratchDir::new("apdt-q-noise-cand");
+    fs::create_dir_all(base.path().join("output_files")).unwrap();
+    fs::create_dir_all(cand.path().join("output_files")).unwrap();
+
+    fs::write(
+        base.path().join("output_files/core.map.rpt"),
+        "\
+Info (276014): Found 2 instances of uninferred RAM logic
+    Info (276009): RAM logic \"gpu|RAM\" is uninferred due to unsupported read-during-write behavior
+    Info (276009): RAM logic \"gpu|RAM_0\" is uninferred due to unsupported read-during-write behavior
+Info (276029): Inferred altsyncram megafunction from the following design logic: \"gpu|tile_ram\"
+Info (276031): Inferred altdpram megafunction from the following design logic: \"gpu|line_buf\"
+Warning (14284): Synthesized away the following node(s):
+    Warning (14320): Synthesized away node \"gpu|u_ram_unused_0\"
+    Warning (14320): Synthesized away node \"gpu|u_ram_unused_1\"
+    Warning (14320): Synthesized away node \"gpu|u_ram_unused_2\"
+",
+    )
+    .unwrap();
+    fs::write(
+        base.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; M10K blocks                     ; 20 / 176 ( 11 % )     ;
++---------------------------------+-----------------------+
++---------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                ;
++------------------------------------------------------+------+------------------+------+-----------+
+; Name                                                 ; Type ; Mode             ; M10K ; Size      ;
++------------------------------------------------------+------+------------------+------+-----------+
+; |top|gpu|d1_1_RAM_rtl_0|altsyncram_ukbm:auto_generated ; M10K ; Simple Dual Port ; 8    ; 65536     ;
+; |top|gpu|shared_ram|altsyncram_aa11:auto_generated   ; M10K ; Simple Dual Port ; 4    ; 32768     ;
+; |top|gpu|shared_ram|altsyncram_bb22:auto_generated   ; M10K ; Dual Port        ; 8    ; 65536     ;
++------------------------------------------------------+------+------------------+------+-----------+
+",
+    )
+    .unwrap();
+    fs::write(
+        cand.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; M10K blocks                     ; 20 / 176 ( 11 % )     ;
++---------------------------------+-----------------------+
++---------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                ;
++------------------------------------------------------+------+------------------+------+-----------+
+; Name                                                 ; Type ; Mode             ; M10K ; Size      ;
++------------------------------------------------------+------+------------------+------+-----------+
+; |top|gpu|d1_1_RAM_rtl_0|altsyncram_qrst:auto_generated ; M10K ; Simple Dual Port ; 8    ; 65536     ;
+; |top|gpu|shared_ram|altsyncram_cc33:auto_generated   ; M10K ; Simple Dual Port ; 4    ; 32768     ;
+; |top|gpu|shared_ram|altsyncram_dd44:auto_generated   ; M10K ; Dual Port        ; 8    ; 65536     ;
++------------------------------------------------------+------+------------------+------+-----------+
+",
+    )
+    .unwrap();
+
+    // Default `--ram-warnings` suppresses both benign 276029/276031 Inferred Info AND 14284/14320 synthesized-away noise
+    let filtered = tool_call(
+        1,
+        "pocket_quartus_report",
+        json!({ "dir": base.path(), "summary": true, "include_ram_warnings": true }),
+        None,
+    );
+    assert_eq!(filtered["isError"], false);
+    let sc = &filtered["structuredContent"];
+    assert_eq!(sc["ram_noise_suppressed"], 6);
+    assert_eq!(sc["ram_warnings_total"], 3);
+    let groups = sc["ram_warning_groups"].as_array().unwrap();
+    assert_eq!(groups[0]["message_id"], "Info (276014)");
+    assert_eq!(groups[1]["message_id"], "Info (276009)");
+    assert_eq!(groups[1]["count"], 2);
+    assert!(sc["ram_warnings"].as_array().unwrap().iter().all(|v| {
+        let s = v.as_str().unwrap_or("");
+        !s.contains("Synthesized away") && !s.contains("Inferred altsyncram")
+    }));
+
+    // `include_all_ram_warnings: true` includes benign Inferred Info + synthesized-away warnings, keeping 276014/276009 first
+    let expanded = tool_call(
+        2,
+        "pocket_quartus_report",
+        json!({ "dir": base.path(), "summary": true, "include_all_ram_warnings": true }),
+        None,
+    );
+    let ec = &expanded["structuredContent"];
+    assert_eq!(ec["ram_noise_suppressed"], 0);
+    assert_eq!(ec["ram_warnings_total"], 9);
+    let exp_groups = ec["ram_warning_groups"].as_array().unwrap();
+    assert_eq!(exp_groups[0]["message_id"], "Info (276014)");
+    assert_eq!(exp_groups[1]["message_id"], "Info (276009)");
+    assert!(
+        exp_groups
+            .iter()
+            .any(|g| g["message_id"] == "Warning (14320)" && g["count"] == 3)
+    );
+    assert!(
+        exp_groups
+            .iter()
+            .any(|g| g["message_id"] == "Info (276029)" && g["count"] == 1)
+    );
+
+    // Both 1:1 hashed entries and multi-entry shared normalized buckets match with 0 added / 0 removed
+    let cmp = tool_call(
+        3,
+        "pocket_quartus_compare",
+        json!({ "baseline_dir": base.path(), "candidate_dir": cand.path() }),
+        None,
+    );
+    assert_eq!(cmp["isError"], false);
+    assert_eq!(cmp["structuredContent"]["ram_diffs"]["added_count"], 0);
+    assert_eq!(cmp["structuredContent"]["ram_diffs"]["removed_count"], 0);
+    assert_eq!(cmp["structuredContent"]["ram_diffs"]["unchanged_count"], 3);
+
+    // Tier 2 / Tier 3 matching across renamed module prefixes (gpu_int4 vs gpu_int5n)
+    // AND listing all <= 6 new RAM inference messages directly in highlights
+    let base_top = ScratchDir::new("apdt-q-tier-base");
+    let cand_top = ScratchDir::new("apdt-q-tier-cand");
+    fs::create_dir_all(base_top.path().join("output_files")).unwrap();
+    fs::create_dir_all(cand_top.path().join("output_files")).unwrap();
+    fs::write(
+        base_top.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; M10K blocks                     ; 24 / 176 ( 14 % )     ;
++---------------------------------+-----------------------+
++----------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                   ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+; Name                                                                    ; Type ; Mode             ; M10K ; Size      ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+; |gpu_int4:top|u_gpu|d1_1_RAM_rtl_0|altsyncram_ukbm:auto_generated|ALTSYNCRAM ; M10K ; Simple Dual Port ; 8    ; 65536     ;
+; |gpu_int4|u_gpu|d2_RAM_rtl_0|altsyncram_abcd:auto_generated|ram_block   ; M10K ; Simple Dual Port ; 8    ; 65536     ;
+; |gpu_int4|u_gpu|removed_ram|altsyncram_ef01:auto_generated|ram_block    ; M10K ; Single Port      ; 8    ; 32768     ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+",
+    )
+    .unwrap();
+    fs::write(
+        cand_top.path().join("output_files/core.map.rpt"),
+        "\
+Info (276014): Found 3 instances of uninferred RAM logic
+    Info (276009): RAM logic \"gpu|RAM\" is uninferred due to unsupported read-during-write behavior
+    Info (276009): RAM logic \"gpu|RAM_0\" is uninferred due to unsupported read-during-write behavior
+    Info (276009): RAM logic \"gpu|RAM_1\" is uninferred due to unsupported read-during-write behavior
+",
+    )
+    .unwrap();
+    fs::write(
+        cand_top.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; M10K blocks                     ; 16 / 176 ( 9 % )      ;
++---------------------------------+-----------------------+
++-----------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                    ;
++--------------------------------------------------------------------------+------+------------------+------+-----------+
+; Name                                                                     ; Type ; Mode             ; M10K ; Size      ;
++--------------------------------------------------------------------------+------+------------------+------+-----------+
+; |gpu_int5n:top|u_gpu|d1_1_RAM_rtl_0|altsyncram_qrst:auto_generated|ALTSYNCRAM ; M10K ; Simple Dual Port ; 8    ; 65536     ;
+; |gpu_int5n|u_gpu|d2_RAM_rtl_0|altsyncram_wxyz:auto_generated|ram_block   ; M10K ; Simple Dual Port ; 8    ; 65536     ;
++--------------------------------------------------------------------------+------+------------------+------+-----------+
+",
+    )
+    .unwrap();
+
+    let tier_cmp = tool_call(
+        4,
+        "pocket_quartus_compare",
+        json!({ "baseline_dir": base_top.path(), "candidate_dir": cand_top.path() }),
+        None,
+    );
+    assert_eq!(tier_cmp["isError"], false);
+    let tsc = &tier_cmp["structuredContent"];
+    assert_eq!(tsc["ram_diffs"]["added_count"], 0);
+    assert_eq!(tsc["ram_diffs"]["removed_count"], 1);
+    assert_eq!(tsc["ram_diffs"]["unchanged_count"], 2);
+    let hl_joined = tsc["highlights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(hl_joined.contains("gpu|RAM"), "{hl_joined}");
+    assert!(hl_joined.contains("gpu|RAM_0"), "{hl_joined}");
+    assert!(hl_joined.contains("gpu|RAM_1"), "{hl_joined}");
+
+    // Tier 4 structural stem matching: p3d_4x_fx3|map_14|result_93_RAM_rtl_0 vs p3d_4x_fx5|map_15|result_95_RAM_rtl_0
+    // pairs cleanly while genuine new small RAM `t_2` shows as +1 added, plus Registers & MLAB highlights.
+    let base_stem = ScratchDir::new("apdt-q-stem-base");
+    let cand_stem = ScratchDir::new("apdt-q-stem-cand");
+    fs::create_dir_all(base_stem.path().join("output_files")).unwrap();
+    fs::create_dir_all(cand_stem.path().join("output_files")).unwrap();
+    fs::write(
+        base_stem.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; Logic utilization (in ALMs)     ; 9,100 / 18,480 ( 49 % ) ;
+; Total registers                 ; 12906                 ;
+; M10K blocks                     ; 16 / 176 ( 9 % )      ;
++---------------------------------+-----------------------+
++----------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                   ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+; Name                                                                    ; Type ; Mode             ; M10K ; Size      ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+; |gpu_int4|p3d_4x_fx3|map_14|result_93_RAM_rtl_0|altsyncram_ab12         ; M10K ; Simple Dual Port ; 8    ; 65536     ;
+; |gpu_int4|p3d_4x_fx3|map_14|result_93_RAM_rtl_1|altsyncram_cd34         ; M10K ; Simple Dual Port ; 8    ; 65536     ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+",
+    )
+    .unwrap();
+    fs::write(
+        cand_stem.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; Logic utilization (in ALMs)     ; 9,000 / 18,480 ( 49 % ) ;
+; Total registers                 ; 12000                 ;
+; M10K blocks                     ; 18 / 176 ( 10 % )     ;
+; Total MLAB memory bits          ; 936                   ;
++---------------------------------+-----------------------+
++----------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                   ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+; Name                                                                    ; Type ; Mode             ; M10K ; Size      ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+; |gpu_int5n|p3d_4x_fx5|map_15|result_95_RAM_rtl_0|altsyncram_ef56        ; M10K ; Simple Dual Port ; 8    ; 65536     ;
+; |gpu_int5n|p3d_4x_fx5|map_15|result_95_RAM_rtl_1|altsyncram_gh78        ; M10K ; Simple Dual Port ; 8    ; 65536     ;
+; |gpu_int5n|p3d_4x_fx5|t_2|altsyncram_ij90:auto_generated|ram_block      ; M10K ; Single Port      ; 2    ; 4096      ;
++-------------------------------------------------------------------------+------+------------------+------+-----------+
+",
+    )
+    .unwrap();
+
+    let stem_cmp = tool_call(
+        5,
+        "pocket_quartus_compare",
+        json!({ "baseline_dir": base_stem.path(), "candidate_dir": cand_stem.path() }),
+        None,
+    );
+    assert_eq!(stem_cmp["isError"], false);
+    let ssc = &stem_cmp["structuredContent"];
+    assert_eq!(ssc["ram_diffs"]["added_count"], 1, "{ssc}");
+    assert_eq!(ssc["ram_diffs"]["removed_count"], 0, "{ssc}");
+    assert_eq!(ssc["ram_diffs"]["unchanged_count"], 2, "{ssc}");
+    let shl = ssc["highlights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(shl.contains("Registers: -906 (12906 -> 12000)"), "{shl}");
+    assert!(shl.contains("MLAB bits: +936 (936 bits)"), "{shl}");
+}
+
+#[test]
+fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
+    use apdt_core::quartus_fit::{
+        build_qsf_prep_snippet, build_sanitize_identifiers_snippet, render_run_script,
+    };
+
+    let bare_script = render_run_script(
+        "fit-1796220000-core",
+        "/tmp/apdt-quartus-jobs/fit-1796220000-core",
+        "/home/taualpha/builds/core",
+        "/tmp/apdt-quartus-fit.lock",
+        "/tmp/apdt-quartus-fit.lock.holder",
+        "core",
+        None,
+        "",
+        "",
+        "quartus_sh --flow compile 'core.qpf'",
+    );
+    assert!(
+        !bare_script.contains("(\n\n)"),
+        "empty subshell causes POSIX sh syntax error:\n{bare_script}"
+    );
+
+    let full_san = build_sanitize_identifiers_snippet(&["rtl/top.v".into()]);
+    let full_prep = build_qsf_prep_snippet(
+        Some("core.qpf"),
+        None,
+        Some("gpu_int5"),
+        true,
+        Some(7),
+        Some("HIGH PERFORMANCE EFFORT"),
+        &[("SMART_RECOMPILE".into(), "ON".into())],
+        &["rtl/top.v".into()],
+        &["rtl/timing.sdc".into()],
+    );
+    let full_script = render_run_script(
+        "fit-1796220001-gpu",
+        "/tmp/apdt-quartus-jobs/fit-1796220001-gpu",
+        "/home/taualpha/builds/gpu",
+        "/tmp/apdt-quartus-fit.lock",
+        "/tmp/apdt-quartus-fit.lock.holder",
+        "gpu",
+        Some("/opt/intelFPGA/22.1/quartus/bin"),
+        &full_san,
+        &full_prep,
+        "quartus_sh --flow compile 'gpu_int5.qpf'",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::process::Command;
+        let dir = ScratchDir::new("apdt-run-sh-syntax");
+        for (name, script) in [("bare.sh", &bare_script), ("full.sh", &full_script)] {
+            let path = dir.path().join(name);
+            fs::write(&path, script).unwrap();
+            let out = Command::new("/bin/sh")
+                .arg("-n")
+                .arg(&path)
+                .output()
+                .expect("run /bin/sh -n");
+            assert!(
+                out.status.success(),
+                "{name} failed POSIX /bin/sh syntax check:\nstderr: {}\nscript:\n{script}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[test]
+fn quartus_fit_status_telemetry_parses_resources_folders_and_owners() {
+    use apdt_core::quartus_fit::{
+        CmdOut, FitStatusInput, QuartusVmConfig, SshConn, SshTransport, check_status,
+        parse_status_telemetry, write_vm_config,
+    };
+    use std::cell::RefCell;
+
+    let sample_stdout = "\
+---APDT_JOB_PIDS_START---
+fit-1796220100-gpu_int5n\tgpu_int5n\t4120\t4135
+---APDT_JOB_PIDS_END---
+---APDT_PROC_DETAIL_START---
+ 4135  4120 taualpha 196.4 38.2 04:18 quartus_sh --flow compile gpu_int5n.qpf
+ 4148  4135 taualpha 240.1 41.0 03:50 quartus_fit --64bit gpu_int5n
+ 5012     1 otherdev  98.1 14.5 18:02 quartus_map spectrumdeck-m0-map
+---APDT_PROC_DETAIL_END---
+---APDT_SYS_START---
+CPU_CORES=4
+LOAD_1M=3.12
+LOAD_5M=2.65
+LOAD_15M=1.98
+MEM_TOTAL_MB=16384
+MEM_USED_MB=10840
+MEM_AVAIL_MB=5544
+SWAP_TOTAL_MB=2048
+SWAP_USED_MB=192
+DISK_PATH=/home/taualpha/fpga-builds
+DISK_TOTAL_KB=67108864
+DISK_USED_KB=50987008
+DISK_AVAIL_KB=16121856
+DISK_PCT=76
+DISK_MOUNT=/
+---APDT_SYS_END---
+---APDT_FOLDERS_START---
+1840000\t/home/taualpha/fpga-builds/gpu_int4
+4403200\t/home/taualpha/fpga-builds/gpu_int5n
+148000\t/tmp/apdt-quartus-jobs
+---APDT_FOLDERS_END---
+";
+
+    let (procs, res_opt) = parse_status_telemetry(sample_stdout);
+    assert_eq!(procs.len(), 3);
+    assert_eq!(procs[0].source, "apdt");
+    assert_eq!(procs[0].job_id.as_deref(), Some("fit-1796220100-gpu_int5n"));
+    assert_eq!(procs[0].job_label.as_deref(), Some("gpu_int5n"));
+    assert_eq!(procs[1].source, "apdt");
+    assert_eq!(procs[1].user, "taualpha");
+    assert_eq!(procs[2].source, "external");
+    assert_eq!(procs[2].user, "otherdev");
+    assert!(procs[2].job_id.is_none());
+
+    let res = res_opt.expect("parsed VmResources");
+    assert_eq!(res.cpu_cores, Some(4));
+    assert_eq!(res.load_1m, Some(3.12));
+    assert_eq!(res.mem_total_mb, Some(16384));
+    assert_eq!(res.mem_used_mb, Some(10840));
+    assert_eq!(res.swap_used_mb, Some(192));
+    assert_eq!(res.disk_used_percent, Some(76));
+    assert_eq!(res.folders.len(), 3);
+    // Folders must be sorted largest-first regardless of input order
+    assert_eq!(res.folders[0].name, "gpu_int5n");
+    assert_eq!(res.folders[0].size_kb, 4403200);
+    assert_eq!(res.folders[2].name, "apdt-quartus-jobs");
+
+    // Partial mid-line log termination must never leak `---APDT_LOG_END---` into log_tail
+    struct PartialLogTransport(RefCell<String>);
+    impl SshTransport for PartialLogTransport {
+        fn run_ssh(&self, _conn: &SshConn, _script: &str) -> Result<CmdOut, apdt_core::TauError> {
+            Ok(CmdOut {
+                status: 0,
+                stdout: self.0.borrow().clone(),
+                stderr: String::new(),
+            })
+        }
+        fn rsync_upload(
+            &self,
+            _conn: &SshConn,
+            _local_dir: &Path,
+            _remote_dir: &str,
+            _excludes: &[String],
+        ) -> Result<(), apdt_core::TauError> {
+            Ok(())
+        }
+        fn pull_outputs(
+            &self,
+            _conn: &SshConn,
+            _remote_output_dir: &str,
+            _local_out_dir: &Path,
+            _include_rbf: bool,
+        ) -> Result<Vec<String>, apdt_core::TauError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let cfg_dir = ScratchDir::new("apdt-log-sentinel");
+    write_vm_config(
+        cfg_dir.path(),
+        &QuartusVmConfig {
+            host: Some("taualpha@127.0.0.1".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let tr = PartialLogTransport(RefCell::new(
+        "---APDT_LOCK_START---\nLOCK_BUSY=1\n---APDT_LOCK_END---\n\
+         ---APDT_PROCS_START---\n---APDT_PROCS_END---\n\
+         ---APDT_META_START---\nJOB_ID=fit-1-core\nSTATE=running\n---APDT_META_END---\n\
+         ---APDT_STATUS_START---\nCANCELED=0\nALIVE=1\n---APDT_STATUS_END---\n\
+         ---APDT_LOG_START---\nInfo (10001): compiling\nInfo (---APDT_LOG_END---\n"
+            .into(),
+    ));
+    let st = check_status(
+        &tr,
+        cfg_dir.path(),
+        &FitStatusInput {
+            job_id: Some("fit-1-core".into()),
+            ..Default::default()
+        },
+    )
+    .expect("check partial log tail");
+    assert_eq!(st.log_tail, vec!["Info (10001): compiling", "Info ("]);
+}
+
+#[test]
+fn quartus_compare_detects_clash_chain_shift_and_dimension_renames() {
+    let base_chain = ScratchDir::new("apdt-q-chain-base");
+    let cand_chain = ScratchDir::new("apdt-q-chain-cand");
+    fs::create_dir_all(base_chain.path().join("output_files")).unwrap();
+    fs::create_dir_all(cand_chain.path().join("output_files")).unwrap();
+
+    fs::write(
+        base_chain.path().join("output_files/core.fit.rpt"),
+        "\
++-------------------------------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                                        ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+; Name                                                              ; Type ; Mode             ; M10K ; Size  ; Port A Depth ; Port A Width  ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+; |gpu_int4|d1_1_RAM_rtl_0|altsyncram_ab12:auto_generated|ram_block ; M10K ; Simple Dual Port ; 2    ; 16384 ; 512          ; 32            ;
+; |gpu_int4|d1_3_RAM_rtl_0|altsyncram_cd34:auto_generated|ram_block ; M10K ; Simple Dual Port ; 1    ; 8192  ; 256          ; 32            ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+",
+    )
+    .unwrap();
+    fs::write(
+        cand_chain.path().join("output_files/core.fit.rpt"),
+        "\
++--------------------------------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                                         ;
++--------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+; Name                                                               ; Type ; Mode             ; M10K ; Size  ; Port A Depth ; Port A Width  ;
++--------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+; |gpu_int5n|d1_3_RAM_rtl_0|altsyncram_ef56:auto_generated|ram_block ; M10K ; Simple Dual Port ; 2    ; 16384 ; 512          ; 32            ;
+; |gpu_int5n|d1_6_RAM_rtl_0|altsyncram_gh78:auto_generated|ram_block ; M10K ; Simple Dual Port ; 1    ; 8192  ; 256          ; 32            ;
++--------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+",
+    )
+    .unwrap();
+
+    let chain_res = tool_call(
+        6,
+        "pocket_quartus_compare",
+        json!({ "baseline_dir": base_chain.path(), "candidate_dir": cand_chain.path() }),
+        None,
+    );
+    assert_eq!(chain_res["isError"], false);
+    let csc = &chain_res["structuredContent"];
+    assert_eq!(csc["ram_diffs"]["added_count"], 0, "{csc}");
+    assert_eq!(csc["ram_diffs"]["removed_count"], 0, "{csc}");
+    assert_eq!(csc["ram_diffs"]["changed_count"], 0, "{csc}");
+    assert_eq!(csc["ram_diffs"]["renamed_count"], 2, "{csc}");
+    let entries = csc["ram_diffs"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{csc}");
+    assert!(entries.iter().all(|e| e["status"] == "renamed"), "{csc}");
+
+    // 2-way exact-dimension rename alongside a genuine +1 M10K added block
+    let base_two = ScratchDir::new("apdt-q-ren2-base");
+    let cand_two = ScratchDir::new("apdt-q-ren2-cand");
+    fs::create_dir_all(base_two.path().join("output_files")).unwrap();
+    fs::create_dir_all(cand_two.path().join("output_files")).unwrap();
+
+    fs::write(
+        base_two.path().join("output_files/core.fit.rpt"),
+        "\
++-------------------------------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                                        ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+; Name                                                              ; Type ; Mode             ; M10K ; Size  ; Port A Depth ; Port A Width  ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+; |gpu_int4|old_fifo|d1_2_RAM_rtl_0|altsyncram_aa11                 ; M10K ; Simple Dual Port ; 2    ; 16384 ; 512          ; 32            ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+",
+    )
+    .unwrap();
+    fs::write(
+        cand_two.path().join("output_files/core.fit.rpt"),
+        "\
++-------------------------------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                                        ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+; Name                                                              ; Type ; Mode             ; M10K ; Size  ; Port A Depth ; Port A Width  ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+; |gpu_int5n|new_fifo|d1_9_RAM_rtl_0|altsyncram_bb22                ; M10K ; Simple Dual Port ; 2    ; 16384 ; 512          ; 32            ;
+; |gpu_int5n|t_2_RAM_rtl_0|altsyncram_cc33                          ; M10K ; Single Port      ; 1    ; 4096  ; 128          ; 32            ;
++-------------------------------------------------------------------+------+------------------+------+-------+--------------+---------------+
+",
+    )
+    .unwrap();
+
+    let two_res = tool_call(
+        7,
+        "pocket_quartus_compare",
+        json!({ "baseline_dir": base_two.path(), "candidate_dir": cand_two.path() }),
+        None,
+    );
+    assert_eq!(two_res["isError"], false);
+    let tsc = &two_res["structuredContent"];
+    assert_eq!(tsc["ram_diffs"]["added_count"], 1, "{tsc}");
+    assert_eq!(tsc["ram_diffs"]["removed_count"], 0, "{tsc}");
+    assert_eq!(tsc["ram_diffs"]["changed_count"], 0, "{tsc}");
+    assert_eq!(tsc["ram_diffs"]["renamed_count"], 1, "{tsc}");
+    let hl = tsc["highlights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(hl.contains("1 renamed"), "{hl}");
+    assert!(
+        hl.contains("top: |gpu_int5n|t_2_RAM_rtl_0|altsyncram_cc33 +1 M10K"),
+        "{hl}"
+    );
 }

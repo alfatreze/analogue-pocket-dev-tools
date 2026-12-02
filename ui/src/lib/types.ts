@@ -931,3 +931,97 @@ export type AppReleaseHistoryEntry = {
   is_current: boolean;
   is_newer: boolean;
 };
+
+export type QuartusVmConfig = {
+  host: string | null;
+  port: number | null;
+  identity_file: string | null;
+  remote_base_dir: string | null;
+  quartus_bin_dir: string | null;
+  lock_file: string | null;
+  jobs_dir: string | null;
+  sync_excludes: string[];
+};
+
+export type VmProbeResult = {
+  reachable: boolean;
+  uname: string | null;
+  has_flock: boolean;
+  has_rsync: boolean;
+  quartus_sh_path: string | null;
+  quartus_version: string | null;
+  error: string | null;
+};
+
+export type VmConfigResult = {
+  config_path: string;
+  config: QuartusVmConfig;
+  probe?: VmProbeResult | null;
+};
+
+export type FitJobSummary = {
+  job_id: string;
+  state: string;
+  label: string | null;
+  remote_dir: string | null;
+  queued_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  exit_code: number | null;
+};
+
+export type VmProcessInfo = {
+  pid: number;
+  user: string;
+  cpu_percent: number;
+  mem_percent: number;
+  elapsed: string;
+  command: string;
+  source: 'apdt' | 'external' | string;
+  job_id?: string | null;
+  job_label?: string | null;
+};
+
+export type VmFolderUsage = {
+  path: string;
+  name: string;
+  size_kb: number;
+};
+
+export type VmResources = {
+  cpu_cores?: number | null;
+  load_1m?: number | null;
+  load_5m?: number | null;
+  load_15m?: number | null;
+  mem_total_mb?: number | null;
+  mem_used_mb?: number | null;
+  mem_available_mb?: number | null;
+  swap_total_mb?: number | null;
+  swap_used_mb?: number | null;
+  disk_mount?: string | null;
+  disk_path?: string | null;
+  disk_total_kb?: number | null;
+  disk_used_kb?: number | null;
+  disk_avail_kb?: number | null;
+  disk_used_percent?: number | null;
+  folders?: VmFolderUsage[];
+};
+
+export type FitStatusResult = {
+  host: string;
+  vm_busy: boolean;
+  lock_busy: boolean;
+  lock_holder: string | null;
+  external_quartus_procs?: string[];
+  active_processes?: VmProcessInfo[];
+  resources?: VmResources | null;
+  job?: FitJobSummary | null;
+  log_tail: string[];
+  recent_jobs?: FitJobSummary[];
+};
+
+export type QuartusVmSaveArgs = {
+  config: QuartusVmConfig;
+  test?: boolean;
+  clear?: boolean;
+};

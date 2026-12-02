@@ -20,7 +20,7 @@ const MAX_RPT_BYTES: u64 = 32 << 20;
 const DEFAULT_MAX_UNCONSTRAINED: usize = 20;
 const DEFAULT_MAX_WARNINGS: usize = 25;
 const DEFAULT_MAX_RAM_BLOCKS: usize = 40;
-const SUMMARY_MAX_RAM_BLOCKS: usize = 15;
+const SUMMARY_MAX_RAM_BLOCKS: usize = 0;
 const DEFAULT_MAX_RAM_DIFFS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -32,12 +32,14 @@ pub struct QuartusReportInput {
     pub map_rpt: Option<String>,
     pub fit_rpt: Option<String>,
     pub sta_rpt: Option<String>,
-    /// Compact summary mode (sets unconstrained=0, warnings=0, clocks=false, ram_blocks=15).
+    /// Compact summary mode (sets unconstrained=0, warnings=0, clocks=false, ram_blocks=0).
     pub summary: bool,
     pub max_unconstrained: Option<usize>,
     pub max_warnings: Option<usize>,
     pub max_ram_blocks: Option<usize>,
     pub include_clocks: Option<bool>,
+    pub include_ram_warnings: Option<bool>,
+    pub include_all_ram_warnings: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -113,13 +115,28 @@ pub struct TimingSummary {
     pub corners_found: usize,
     pub timing_met: bool,
     pub worst_setup_slack_ns: Option<f64>,
+    pub worst_setup_corner: Option<String>,
+    pub worst_setup_clock: Option<String>,
     pub worst_hold_slack_ns: Option<f64>,
+    pub worst_hold_corner: Option<String>,
+    pub worst_hold_clock: Option<String>,
     pub worst_recovery_slack_ns: Option<f64>,
+    pub worst_recovery_corner: Option<String>,
     pub worst_removal_slack_ns: Option<f64>,
+    pub worst_removal_corner: Option<String>,
     pub unconstrained_paths: Vec<String>,
     pub unconstrained_paths_total: usize,
     pub unconstrained_paths_truncated: bool,
     pub corners: Vec<CornerTiming>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WarningGroup {
+    pub message_id: String,
+    pub count: usize,
+    pub sample: String,
+    pub examples: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -135,6 +152,10 @@ pub struct QuartusReportSummary {
     pub sdc_warnings_total: usize,
     pub critical_warnings: Vec<String>,
     pub critical_warnings_total: usize,
+    pub ram_warnings: Vec<String>,
+    pub ram_warnings_total: usize,
+    pub ram_warning_groups: Vec<WarningGroup>,
+    pub ram_noise_suppressed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -198,7 +219,9 @@ pub struct TimingCompare {
     pub baseline_timing_met: bool,
     pub candidate_timing_met: bool,
     pub worst_setup: SlackDelta,
+    pub candidate_worst_setup_corner: Option<String>,
     pub worst_hold: SlackDelta,
+    pub candidate_worst_hold_corner: Option<String>,
     pub worst_recovery: SlackDelta,
     pub worst_removal: SlackDelta,
     pub unconstrained_paths_baseline: usize,
@@ -211,6 +234,10 @@ pub struct TimingCompare {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RamDiffEntry {
     pub name: String,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub baseline_name: Option<String>,
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub candidate_name: Option<String>,
     pub status: String,
     pub baseline_type: Option<String>,
     pub candidate_type: Option<String>,
@@ -228,6 +255,8 @@ pub struct RamCompare {
     pub added_count: usize,
     pub removed_count: usize,
     pub changed_count: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub renamed_count: usize,
     pub unchanged_count: usize,
     pub net_m10k_delta: i64,
     pub net_memory_bits_delta: i64,
@@ -245,10 +274,15 @@ pub struct WarningCompare {
     pub sdc_baseline: usize,
     pub sdc_candidate: usize,
     pub sdc_delta: i64,
+    pub ram_warnings_baseline: usize,
+    pub ram_warnings_candidate: usize,
+    pub ram_warnings_delta: i64,
     pub new_critical_warnings: Vec<String>,
     pub resolved_critical_warnings_count: usize,
     pub new_sdc_warnings: Vec<String>,
     pub resolved_sdc_warnings_count: usize,
+    pub new_ram_warnings: Vec<String>,
+    pub resolved_ram_warnings_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -646,34 +680,50 @@ fn parse_sta_timing(text: &str, timing: &mut TimingSummary) {
                         if let Some(t) = tns {
                             corner.setup_tns_ns = min_opt(corner.setup_tns_ns, t);
                         }
+                        if timing.worst_setup_slack_ns.is_none_or(|cur| slack < cur) {
+                            timing.worst_setup_slack_ns = Some(slack);
+                            timing.worst_setup_corner = Some(corner.corner.clone());
+                            if !clock_name.is_empty() {
+                                timing.worst_setup_clock = Some(clock_name.clone());
+                            }
+                        }
                         corner.setup_clocks.push(ClockSlack {
                             clock: clock_name,
                             slack_ns: slack,
                             tns_ns: tns,
                         });
-                        timing.worst_setup_slack_ns = min_opt(timing.worst_setup_slack_ns, slack);
                     }
                     StaSectionKind::Hold => {
                         corner.hold_worst_ns = min_opt(corner.hold_worst_ns, slack);
                         if let Some(t) = tns {
                             corner.hold_tns_ns = min_opt(corner.hold_tns_ns, t);
                         }
+                        if timing.worst_hold_slack_ns.is_none_or(|cur| slack < cur) {
+                            timing.worst_hold_slack_ns = Some(slack);
+                            timing.worst_hold_corner = Some(corner.corner.clone());
+                            if !clock_name.is_empty() {
+                                timing.worst_hold_clock = Some(clock_name.clone());
+                            }
+                        }
                         corner.hold_clocks.push(ClockSlack {
                             clock: clock_name,
                             slack_ns: slack,
                             tns_ns: tns,
                         });
-                        timing.worst_hold_slack_ns = min_opt(timing.worst_hold_slack_ns, slack);
                     }
                     StaSectionKind::Recovery => {
                         corner.recovery_worst_ns = min_opt(corner.recovery_worst_ns, slack);
-                        timing.worst_recovery_slack_ns =
-                            min_opt(timing.worst_recovery_slack_ns, slack);
+                        if timing.worst_recovery_slack_ns.is_none_or(|cur| slack < cur) {
+                            timing.worst_recovery_slack_ns = Some(slack);
+                            timing.worst_recovery_corner = Some(corner.corner.clone());
+                        }
                     }
                     StaSectionKind::Removal => {
                         corner.removal_worst_ns = min_opt(corner.removal_worst_ns, slack);
-                        timing.worst_removal_slack_ns =
-                            min_opt(timing.worst_removal_slack_ns, slack);
+                        if timing.worst_removal_slack_ns.is_none_or(|cur| slack < cur) {
+                            timing.worst_removal_slack_ns = Some(slack);
+                            timing.worst_removal_corner = Some(corner.corner.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -744,7 +794,103 @@ fn read_capped_rpt(path: &Path) -> Result<String, TauError> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn scan_warnings(text: &str, sdc_set: &mut BTreeSet<String>, crit_set: &mut BTreeSet<String>) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RamLineKind {
+    None,
+    Actionable,
+    Noise,
+}
+
+fn classify_ram_warning_line(lower: &str) -> RamLineKind {
+    // Benign Quartus Info messages ("Inferred altsyncram megafunction ...", 276027/276029/276031)
+    // report normal RAM inference and should not inflate warning counts unless --all-ram-warnings is set.
+    let is_info = lower.starts_with("info (")
+        || lower.contains("info (276027)")
+        || lower.contains("info (276029)")
+        || lower.contains("info (276031)");
+    if is_info
+        && lower.contains("inferred ")
+        && !lower.contains("uninferred")
+        && !lower.contains("not inferred")
+        && !lower.contains("cannot")
+        && !lower.contains("could not")
+        && !lower.contains("unsupported")
+        && !lower.contains("failed")
+    {
+        return RamLineKind::Noise;
+    }
+
+    if lower.contains("warning (276") || lower.contains("critical warning (276") {
+        return RamLineKind::Actionable;
+    }
+
+    if lower.contains("info (276") {
+        let is_actionable_info = lower.contains("276014")
+            || lower.contains("276009")
+            || lower.contains("276007")
+            || lower.contains("276008")
+            || lower.contains("276006")
+            || lower.contains("276010")
+            || lower.contains("276011")
+            || lower.contains("276012")
+            || lower.contains("276015")
+            || lower.contains("276016")
+            || lower.contains("276017")
+            || lower.contains("uninferred")
+            || lower.contains("not inferred")
+            || lower.contains("cannot")
+            || lower.contains("could not")
+            || lower.contains("unsupported")
+            || lower.contains("convert")
+            || lower.contains("register")
+            || lower.contains("mlab")
+            || lower.contains("bypass")
+            || lower.contains("pass-through")
+            || lower.contains("read-during-write")
+            || lower.contains("asynchronous")
+            || lower.contains("synchronous clear");
+        return if is_actionable_info {
+            RamLineKind::Actionable
+        } else {
+            RamLineKind::Noise
+        };
+    }
+
+    let is_warn = lower.starts_with("warning (") || lower.starts_with("critical warning (");
+    let mentions_ram = lower.contains("mlab")
+        || lower.contains("m10k")
+        || lower.contains("ramstyle")
+        || lower.contains("ram_style")
+        || lower.contains("uninferred")
+        || lower.contains("inferred ram")
+        || lower.contains("altsyncram")
+        || lower.contains("altdpram")
+        || lower.contains("memory block")
+        || lower.contains("cannot be implemented in ram")
+        || lower.contains("cannot be converted to ram")
+        || lower.contains("ram ");
+    if !is_warn {
+        return RamLineKind::None;
+    }
+    if lower.contains("synthesized away") && (mentions_ram || lower.contains("node")) {
+        return RamLineKind::Noise;
+    }
+    if mentions_ram && !lower.contains("synthesized away") {
+        RamLineKind::Actionable
+    } else {
+        RamLineKind::None
+    }
+}
+
+fn scan_warnings(
+    text: &str,
+    sdc_set: &mut BTreeSet<String>,
+    crit_set: &mut BTreeSet<String>,
+    ram_warn_set: Option<&mut BTreeSet<String>>,
+    ram_noise_set: Option<&mut BTreeSet<String>>,
+) {
+    let mut ram_warn_set = ram_warn_set;
+    let mut ram_noise_set = ram_noise_set;
     for line in text.lines() {
         let t = line.trim();
         let lower = t.to_ascii_lowercase();
@@ -759,7 +905,104 @@ fn scan_warnings(text: &str, sdc_set: &mut BTreeSet<String>, crit_set: &mut BTre
         if is_sdc {
             sdc_set.insert(t.to_string());
         }
+        match classify_ram_warning_line(&lower) {
+            RamLineKind::Actionable => {
+                if let Some(ref mut set) = ram_warn_set {
+                    set.insert(t.to_string());
+                }
+            }
+            RamLineKind::Noise => {
+                if let Some(ref mut set) = ram_noise_set {
+                    set.insert(t.to_string());
+                }
+            }
+            RamLineKind::None => {}
+        }
     }
+}
+
+fn extract_message_id(line: &str) -> String {
+    let trimmed = line.trim();
+    if let Some(open) = trimmed.find('(')
+        && let Some(rel_close) = trimmed[open..].find(')')
+    {
+        let code = trimmed[open + 1..open + rel_close].trim();
+        if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) {
+            return trimmed[..=open + rel_close].to_string();
+        }
+    }
+    "Other".to_string()
+}
+
+fn warning_group_priority(message_id: &str) -> u8 {
+    let lower = message_id.to_ascii_lowercase();
+    if lower.contains("(276014)") {
+        0
+    } else if lower.contains("(276009)")
+        || lower.contains("(276007)")
+        || lower.contains("(276008)")
+        || lower.contains("(276006)")
+        || lower.contains("(276010)")
+        || lower.contains("(276011)")
+        || lower.contains("(276012)")
+    {
+        1
+    } else if (lower.contains("warning (276")
+        || lower.contains("info (276")
+        || lower.contains("critical warning (276"))
+        && !lower.contains("(276027)")
+        && !lower.contains("(276029)")
+        && !lower.contains("(276031)")
+    {
+        2
+    } else if lower.starts_with("critical warning") {
+        3
+    } else if lower.contains("(276027)")
+        || lower.contains("(276029)")
+        || lower.contains("(276031)")
+        || lower.starts_with("info (")
+    {
+        5
+    } else if lower.contains("14284") || lower.contains("14320") {
+        6
+    } else {
+        4
+    }
+}
+
+fn group_ram_warnings(lines: &BTreeSet<String>, expand_all: bool) -> Vec<WarningGroup> {
+    let mut buckets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for line in lines {
+        buckets
+            .entry(extract_message_id(line))
+            .or_default()
+            .push(line.clone());
+    }
+    let mut groups: Vec<WarningGroup> = buckets
+        .into_iter()
+        .map(|(message_id, all)| {
+            let count = all.len();
+            let sample = all.first().cloned().unwrap_or_default();
+            let examples = if expand_all {
+                all
+            } else {
+                all.into_iter().take(10).collect()
+            };
+            WarningGroup {
+                message_id,
+                count,
+                sample,
+                examples,
+            }
+        })
+        .collect();
+    groups.sort_by(|a, b| {
+        warning_group_priority(&a.message_id)
+            .cmp(&warning_group_priority(&b.message_id))
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.message_id.cmp(&b.message_id))
+    });
+    groups
 }
 
 fn single_cell_heading_text(trimmed: &str) -> Option<&str> {
@@ -933,12 +1176,26 @@ fn parse_ram_summary(text: &str) -> Vec<RamBlockEntry> {
 }
 
 pub fn analyze(input: &QuartusReportInput) -> Result<QuartusReportSummary, TauError> {
-    analyze_internal(input).map(|(summary, _, _)| summary)
+    analyze_internal(input).map(|parts| parts.summary)
 }
 
-fn analyze_internal(
-    input: &QuartusReportInput,
-) -> Result<(QuartusReportSummary, BTreeSet<String>, BTreeSet<String>), TauError> {
+struct AnalyzedReports {
+    summary: QuartusReportSummary,
+    sdc_set: BTreeSet<String>,
+    crit_set: BTreeSet<String>,
+    ram_warn_set: BTreeSet<String>,
+}
+
+fn format_corner_clock(corner: Option<&str>, clock: Option<&str>) -> String {
+    match (corner, clock) {
+        (Some(cn), Some(clk)) => format!(" in {cn} (clock '{clk}')"),
+        (Some(cn), None) => format!(" in {cn}"),
+        (None, Some(clk)) => format!(" (clock '{clk}')"),
+        (None, None) => String::new(),
+    }
+}
+
+fn analyze_internal(input: &QuartusReportInput) -> Result<AnalyzedReports, TauError> {
     let (map_path, fit_path, sta_path) = resolve_reports(input);
     if map_path.is_none() && fit_path.is_none() && sta_path.is_none() {
         return Err(TauError::e(
@@ -950,6 +1207,8 @@ fn analyze_internal(
     let mut summary = QuartusReportSummary::default();
     let mut sdc_set = BTreeSet::new();
     let mut crit_set = BTreeSet::new();
+    let mut ram_warn_set = BTreeSet::new();
+    let mut ram_noise_set = BTreeSet::new();
     let mut fit_rams = Vec::new();
     let mut map_rams = Vec::new();
 
@@ -958,20 +1217,32 @@ fn analyze_internal(
         summary.files_parsed.push(p.to_string_lossy().into_owned());
         parse_resources(&txt, &mut summary.resources);
         fit_rams = parse_ram_summary(&txt);
-        scan_warnings(&txt, &mut sdc_set, &mut crit_set);
+        scan_warnings(
+            &txt,
+            &mut sdc_set,
+            &mut crit_set,
+            Some(&mut ram_warn_set),
+            Some(&mut ram_noise_set),
+        );
     }
     if let Some(ref p) = map_path {
         let txt = read_capped_rpt(p)?;
         summary.files_parsed.push(p.to_string_lossy().into_owned());
         parse_resources(&txt, &mut summary.resources);
         map_rams = parse_ram_summary(&txt);
-        scan_warnings(&txt, &mut sdc_set, &mut crit_set);
+        scan_warnings(
+            &txt,
+            &mut sdc_set,
+            &mut crit_set,
+            Some(&mut ram_warn_set),
+            Some(&mut ram_noise_set),
+        );
     }
     if let Some(ref p) = sta_path {
         let txt = read_capped_rpt(p)?;
         summary.files_parsed.push(p.to_string_lossy().into_owned());
         parse_sta_timing(&txt, &mut summary.timing);
-        scan_warnings(&txt, &mut sdc_set, &mut crit_set);
+        scan_warnings(&txt, &mut sdc_set, &mut crit_set, None, None);
     }
 
     let mut ram_blocks = if !fit_rams.is_empty() {
@@ -1010,30 +1281,46 @@ fn analyze_internal(
     if let Some(ws) = summary.timing.worst_setup_slack_ns
         && ws < 0.0
     {
-        summary
-            .budget_warnings
-            .push(format!("Negative setup slack detected ({ws:.3} ns)."));
+        let where_str = format_corner_clock(
+            summary.timing.worst_setup_corner.as_deref(),
+            summary.timing.worst_setup_clock.as_deref(),
+        );
+        summary.budget_warnings.push(format!(
+            "Negative setup slack detected ({ws:.3} ns){where_str}."
+        ));
     }
     if let Some(wh) = summary.timing.worst_hold_slack_ns
         && wh < 0.0
     {
-        summary
-            .budget_warnings
-            .push(format!("Negative hold slack detected ({wh:.3} ns)."));
+        let where_str = format_corner_clock(
+            summary.timing.worst_hold_corner.as_deref(),
+            summary.timing.worst_hold_clock.as_deref(),
+        );
+        summary.budget_warnings.push(format!(
+            "Negative hold slack detected ({wh:.3} ns){where_str}."
+        ));
     }
     if let Some(wrec) = summary.timing.worst_recovery_slack_ns
         && wrec < 0.0
     {
-        summary
-            .budget_warnings
-            .push(format!("Negative recovery slack detected ({wrec:.3} ns)."));
+        let where_str = format_corner_clock(summary.timing.worst_recovery_corner.as_deref(), None);
+        summary.budget_warnings.push(format!(
+            "Negative recovery slack detected ({wrec:.3} ns){where_str}."
+        ));
     }
     if let Some(wrem) = summary.timing.worst_removal_slack_ns
         && wrem < 0.0
     {
-        summary
-            .budget_warnings
-            .push(format!("Negative removal slack detected ({wrem:.3} ns)."));
+        let where_str = format_corner_clock(summary.timing.worst_removal_corner.as_deref(), None);
+        summary.budget_warnings.push(format!(
+            "Negative removal slack detected ({wrem:.3} ns){where_str}."
+        ));
+    }
+    if !ram_warn_set.is_empty() {
+        summary.budget_warnings.push(format!(
+            "{} RAM/MLAB inference message(s) found in map/fit reports (inspect ram_warnings).",
+            ram_warn_set.len()
+        ));
     }
 
     let max_unconstrained = input.max_unconstrained.unwrap_or(if input.summary {
@@ -1052,6 +1339,26 @@ fn analyze_internal(
         DEFAULT_MAX_RAM_BLOCKS
     });
     let include_clocks = input.include_clocks.unwrap_or(!input.summary);
+    let include_all_ram = input.include_all_ram_warnings.unwrap_or(false);
+    if include_all_ram {
+        ram_warn_set.extend(ram_noise_set.iter().cloned());
+        summary.ram_noise_suppressed = 0;
+    } else {
+        summary.ram_noise_suppressed = ram_noise_set.len();
+    }
+
+    let ram_warn_cap = if include_all_ram {
+        usize::MAX
+    } else {
+        match input.include_ram_warnings {
+            Some(true) => input
+                .max_warnings
+                .unwrap_or(DEFAULT_MAX_WARNINGS)
+                .max(DEFAULT_MAX_WARNINGS),
+            Some(false) => 0,
+            None => max_warnings,
+        }
+    };
 
     summary
         .timing
@@ -1075,8 +1382,33 @@ fn analyze_internal(
     summary.sdc_warnings = sdc_set.iter().take(max_warnings).cloned().collect();
     summary.critical_warnings_total = crit_set.len();
     summary.critical_warnings = crit_set.iter().take(max_warnings).cloned().collect();
+    summary.ram_warnings_total = ram_warn_set.len();
+    let grouped = group_ram_warnings(&ram_warn_set, include_all_ram);
+    let mut flat_ram_warns: Vec<String> = Vec::new();
+    for g in &grouped {
+        for ex in &g.examples {
+            if flat_ram_warns.len() >= ram_warn_cap {
+                break;
+            }
+            flat_ram_warns.push(ex.clone());
+        }
+        if flat_ram_warns.len() >= ram_warn_cap {
+            break;
+        }
+    }
+    summary.ram_warnings = flat_ram_warns;
+    summary.ram_warning_groups = if ram_warn_cap > 0 {
+        grouped
+    } else {
+        Vec::new()
+    };
 
-    Ok((summary, sdc_set, crit_set))
+    Ok(AnalyzedReports {
+        summary,
+        sdc_set,
+        crit_set,
+        ram_warn_set,
+    })
 }
 
 fn diff_u64_resource(
@@ -1141,6 +1473,426 @@ fn fmt_signed_ns(v: f64) -> String {
     }
 }
 
+const MEGAFUNCTION_BASES: &[&str] = &[
+    "altsyncram",
+    "altdpram",
+    "scfifo",
+    "dcfifo",
+    "a_dpfifo",
+    "a_fefifo",
+    "dpram",
+    "altshift_taps",
+    "shift_taps",
+    "lpm_ram_dq",
+    "lpm_ram_dp",
+    "lpm_rom",
+    "lpm_fifo",
+    "ram_block",
+];
+
+fn is_preserved_ram_suffix(suffix: &str) -> bool {
+    matches!(
+        suffix.to_ascii_lowercase().as_str(),
+        "component"
+            | "auto"
+            | "inst"
+            | "wrapper"
+            | "ram"
+            | "rom"
+            | "fifo"
+            | "top"
+            | "rtl"
+            | "bypass"
+            | "generated"
+    )
+}
+
+fn strip_megafunction_hashes_in_segment(seg: &str) -> String {
+    let bytes = seg.as_bytes();
+    let lower = seg.to_ascii_lowercase();
+    let lbytes = lower.as_bytes();
+    let mut out = String::with_capacity(seg.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let mut matched_len = 0usize;
+        let mut prefix_len = 0usize;
+        for base in MEGAFUNCTION_BASES {
+            let bl = base.len();
+            let prev_ok =
+                base.starts_with("alt") || i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            if !prev_ok || i + bl >= lbytes.len() || &lbytes[i..i + bl] != base.as_bytes() {
+                continue;
+            }
+            if lbytes[i + bl] == b'_' {
+                let rest_start = i + bl + 1;
+                let mut end = rest_start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'$')
+                {
+                    end += 1;
+                }
+                let suffix = &seg[rest_start..end];
+                if (2..=16).contains(&suffix.len()) && !is_preserved_ram_suffix(suffix) {
+                    prefix_len = bl;
+                    matched_len = end - i;
+                    break;
+                }
+            } else if bytes[i + bl].is_ascii_digit() {
+                // Strip trailing Quartus sequential numbering on inferred megafunction instances
+                // (`altsyncram1`, `altsyncram12`) and M10K primitive indices (`ram_block3a0`).
+                let mut end = i + bl;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if *base == "ram_block"
+                    && end < bytes.len()
+                    && (bytes[end] == b'a' || bytes[end] == b'b')
+                    && end + 1 < bytes.len()
+                    && bytes[end + 1].is_ascii_digit()
+                {
+                    end += 1;
+                    while end < bytes.len() && bytes[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                }
+                if end == bytes.len() || !bytes[end].is_ascii_alphanumeric() {
+                    prefix_len = bl;
+                    matched_len = end - i;
+                    break;
+                }
+            }
+        }
+        if matched_len > 0 {
+            out.push_str(&seg[i..i + prefix_len]);
+            i += matched_len;
+        } else {
+            let ch = seg[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn strip_megafunction_hash(entity: &str) -> String {
+    if let Some((base, suffix)) = entity.rsplit_once('_')
+        && (2..=16).contains(&suffix.len())
+        && suffix.chars().all(|c| c.is_ascii_alphanumeric())
+        && !is_preserved_ram_suffix(suffix)
+    {
+        return base.to_string();
+    }
+    entity.to_string()
+}
+
+fn strip_instance_hash(inst: &str) -> &str {
+    let mut s = inst;
+    if let Some((head, tail)) = s.rsplit_once('~')
+        && !tail.is_empty()
+        && tail.chars().all(|c| c.is_ascii_digit())
+    {
+        s = head;
+    }
+    if let Some((head, tail)) = s.rsplit_once('_')
+        && (6..=16).contains(&tail.len())
+        && tail.chars().all(|c| c.is_ascii_hexdigit())
+        && tail.chars().any(|c| c.is_ascii_digit())
+        && tail.chars().any(|c| matches!(c, 'a'..='f' | 'A'..='F'))
+    {
+        return head;
+    }
+    s
+}
+
+/// Normalizes a Quartus Fitter RAM hierarchical name by stripping transient
+/// auto-generated megafunction hashes (including letter-only suffixes like
+/// `altsyncram_ukbm` or embedded `_altsyncram_xxxx`), fitter `~<n>` duplicate
+/// suffixes, and long mixed-hex hash suffixes while preserving RTL names like
+/// `d1_1_RAM_rtl_0` and `altsyncram_component`.
+pub fn normalize_ram_name(raw: &str) -> String {
+    raw.split('|')
+        .map(|seg| {
+            let cleaned_seg = strip_megafunction_hashes_in_segment(seg);
+            if let Some((entity, inst)) = cleaned_seg.split_once(':') {
+                let clean_entity = if inst.eq_ignore_ascii_case("auto_generated") {
+                    strip_megafunction_hash(entity)
+                } else {
+                    entity.to_string()
+                };
+                format!("{clean_entity}:{}", strip_instance_hash(inst))
+            } else {
+                strip_instance_hash(&cleaned_seg).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn is_ram_boilerplate_segment(seg: &str) -> bool {
+    let lower = seg.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || matches!(
+            lower.as_str(),
+            "auto_generated"
+                | "altsyncram"
+                | "altsyncram_component"
+                | "altdpram"
+                | "ram_block"
+                | "scfifo"
+                | "dcfifo"
+                | "a_dpfifo"
+                | "a_fefifo"
+                | "shift_taps"
+                | "altshift_taps"
+                | "dpram"
+                | "lpm_ram_dq"
+                | "lpm_ram_dp"
+                | "lpm_rom"
+                | "lpm_fifo"
+        )
+}
+
+fn ram_instance_segments(raw: &str) -> Vec<String> {
+    let norm = normalize_ram_name(raw);
+    norm.split('|')
+        .filter_map(|seg| {
+            let core = seg.split_once(':').map_or(seg, |(_, inst)| inst).trim();
+            let stripped = core
+                .strip_suffix("_altsyncram")
+                .or_else(|| core.strip_suffix("_altdpram"))
+                .unwrap_or(core);
+            if is_ram_boilerplate_segment(stripped) {
+                None
+            } else {
+                Some(stripped.to_string())
+            }
+        })
+        .collect()
+}
+
+fn ram_instance_path(raw: &str) -> String {
+    ram_instance_segments(raw).join("|")
+}
+
+fn ram_leaf_name(raw: &str) -> String {
+    ram_instance_segments(raw)
+        .into_iter()
+        .last()
+        .unwrap_or_default()
+}
+
+fn stem_segment(seg: &str) -> String {
+    seg.split('_')
+        .filter_map(|tok| {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let stemmed = trimmed.trim_end_matches(|c: char| c.is_ascii_digit());
+            if stemmed.is_empty() {
+                None
+            } else {
+                Some(stemmed.to_string())
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+fn ram_stemmed_segments(raw: &str) -> Vec<String> {
+    ram_instance_segments(raw)
+        .into_iter()
+        .map(|s| stem_segment(&s))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn ram_stemmed_path(raw: &str) -> String {
+    ram_stemmed_segments(raw).join("|")
+}
+
+fn ram_stemmed_tail(raw: &str) -> String {
+    let segs = ram_stemmed_segments(raw);
+    let start = segs.len().saturating_sub(2);
+    segs[start..].join("|")
+}
+
+fn ram_has_signature(e: &RamBlockEntry) -> bool {
+    e.port_a.is_some() || e.port_b.is_some() || e.memory_bits.is_some()
+}
+
+fn format_rename_display(be: &RamBlockEntry, ce: &RamBlockEntry) -> String {
+    let lb = ram_leaf_name(&be.name);
+    let lc = ram_leaf_name(&ce.name);
+    if !lb.is_empty() && !lc.is_empty() && lb != lc {
+        format!("{lb} -> {lc}")
+    } else {
+        format!(
+            "{} -> {}",
+            normalize_ram_name(&be.name),
+            normalize_ram_name(&ce.name)
+        )
+    }
+}
+
+fn ram_exact_sig_match(be: &RamBlockEntry, ce: &RamBlockEntry) -> bool {
+    ce.ram_type == be.ram_type
+        && ce.m10k_blocks == be.m10k_blocks
+        && ce.memory_bits == be.memory_bits
+        && ce.port_a == be.port_a
+        && ce.port_b == be.port_b
+}
+
+fn ram_shape_match(be: &RamBlockEntry, ce: &RamBlockEntry) -> bool {
+    if ce.ram_type != be.ram_type {
+        return false;
+    }
+    if (be.port_a.is_some() || be.port_b.is_some()) && (ce.port_a.is_some() || ce.port_b.is_some())
+    {
+        ce.port_a == be.port_a && ce.port_b == be.port_b
+    } else if be.memory_bits.is_some() && ce.memory_bits.is_some() {
+        ce.memory_bits == be.memory_bits
+    } else {
+        false
+    }
+}
+
+type RamMatch<'a> = (String, Option<&'a RamBlockEntry>, Option<&'a RamBlockEntry>);
+
+fn match_ram_buckets<'a, F>(
+    rem_base: Vec<&'a RamBlockEntry>,
+    rem_cand: Vec<&'a RamBlockEntry>,
+    require_shape_match: bool,
+    key_fn: F,
+) -> (
+    Vec<RamMatch<'a>>,
+    Vec<&'a RamBlockEntry>,
+    Vec<&'a RamBlockEntry>,
+)
+where
+    F: Fn(&RamBlockEntry) -> Option<String>,
+{
+    let mut base_groups: BTreeMap<String, Vec<&RamBlockEntry>> = BTreeMap::new();
+    let mut cand_groups: BTreeMap<String, Vec<&RamBlockEntry>> = BTreeMap::new();
+    let mut out_rem_base: Vec<&RamBlockEntry> = Vec::new();
+    let mut out_rem_cand: Vec<&RamBlockEntry> = Vec::new();
+
+    for entry in rem_base {
+        match key_fn(entry).filter(|s| !s.is_empty()) {
+            Some(k) => base_groups.entry(k).or_default().push(entry),
+            None => out_rem_base.push(entry),
+        }
+    }
+    for entry in rem_cand {
+        match key_fn(entry).filter(|s| !s.is_empty()) {
+            Some(k) => cand_groups.entry(k).or_default().push(entry),
+            None => out_rem_cand.push(entry),
+        }
+    }
+
+    let all_keys: BTreeSet<String> = base_groups
+        .keys()
+        .chain(cand_groups.keys())
+        .cloned()
+        .collect();
+    let mut pairs = Vec::new();
+
+    for key in all_keys {
+        let bg = base_groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        let cg = cand_groups.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+        if bg.len() == 1 && cg.len() == 1 {
+            let be = bg[0];
+            let ce = cg[0];
+            if !require_shape_match || ram_exact_sig_match(be, ce) || ram_shape_match(be, ce) {
+                let display_name = if be.name != ce.name {
+                    key
+                } else {
+                    be.name.clone()
+                };
+                pairs.push((display_name, Some(be), Some(ce)));
+            } else {
+                out_rem_base.push(be);
+                out_rem_cand.push(ce);
+            }
+        } else if bg.is_empty() {
+            out_rem_cand.extend_from_slice(cg);
+        } else if cg.is_empty() {
+            out_rem_base.extend_from_slice(bg);
+        } else {
+            let mut matched_b = vec![false; bg.len()];
+            let mut matched_c = vec![false; cg.len()];
+
+            // Pass 1: exact raw name match
+            for (bi, be) in bg.iter().enumerate() {
+                if let Some((ci, ce)) = cg
+                    .iter()
+                    .enumerate()
+                    .find(|(ci, ce)| !matched_c[*ci] && ce.name == be.name)
+                {
+                    matched_b[bi] = true;
+                    matched_c[ci] = true;
+                    pairs.push((be.name.clone(), Some(be), Some(ce)));
+                }
+            }
+
+            // Pass 2: exact resource signature match (type, M10K blocks, memory bits, port A/B dimensions)
+            for (bi, be) in bg.iter().enumerate() {
+                if matched_b[bi] {
+                    continue;
+                }
+                if let Some((ci, ce)) = cg
+                    .iter()
+                    .enumerate()
+                    .find(|(ci, ce)| !matched_c[*ci] && ram_exact_sig_match(be, ce))
+                {
+                    matched_b[bi] = true;
+                    matched_c[ci] = true;
+                    let display = if be.name == ce.name {
+                        be.name.clone()
+                    } else {
+                        key.clone()
+                    };
+                    pairs.push((display, Some(be), Some(ce)));
+                }
+            }
+
+            // Pass 3: match remaining entries sharing a key by port dimensions or bit size
+            for (bi, be) in bg.iter().enumerate() {
+                if matched_b[bi] {
+                    continue;
+                }
+                if let Some((ci, ce)) = cg
+                    .iter()
+                    .enumerate()
+                    .find(|(ci, ce)| !matched_c[*ci] && ram_shape_match(be, ce))
+                {
+                    matched_b[bi] = true;
+                    matched_c[ci] = true;
+                    let display = if be.name == ce.name {
+                        be.name.clone()
+                    } else {
+                        key.clone()
+                    };
+                    pairs.push((display, Some(be), Some(ce)));
+                }
+            }
+
+            for (bi, be) in bg.iter().enumerate() {
+                if !matched_b[bi] {
+                    out_rem_base.push(be);
+                }
+            }
+            for (ci, ce) in cg.iter().enumerate() {
+                if !matched_c[ci] {
+                    out_rem_cand.push(ce);
+                }
+            }
+        }
+    }
+
+    (pairs, out_rem_base, out_rem_cand)
+}
+
 pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, TauError> {
     let mut base_in = input.baseline.clone();
     base_in.summary = false;
@@ -1156,8 +1908,18 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
     cand_in.max_ram_blocks = Some(usize::MAX);
     cand_in.include_clocks = Some(false);
 
-    let (base, base_sdc, base_crit) = analyze_internal(&base_in)?;
-    let (cand, cand_sdc, cand_crit) = analyze_internal(&cand_in)?;
+    let AnalyzedReports {
+        summary: base,
+        sdc_set: base_sdc,
+        crit_set: base_crit,
+        ram_warn_set: base_ram_warn,
+    } = analyze_internal(&base_in)?;
+    let AnalyzedReports {
+        summary: cand,
+        sdc_set: cand_sdc,
+        crit_set: cand_crit,
+        ram_warn_set: cand_ram_warn,
+    } = analyze_internal(&cand_in)?;
 
     let br = &base.resources;
     let cr = &cand.resources;
@@ -1250,10 +2012,12 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
             base.timing.worst_setup_slack_ns,
             cand.timing.worst_setup_slack_ns,
         ),
+        candidate_worst_setup_corner: cand.timing.worst_setup_corner.clone(),
         worst_hold: diff_slack(
             base.timing.worst_hold_slack_ns,
             cand.timing.worst_hold_slack_ns,
         ),
+        candidate_worst_hold_corner: cand.timing.worst_hold_corner.clone(),
         worst_recovery: diff_slack(
             base.timing.worst_recovery_slack_ns,
             cand.timing.worst_recovery_slack_ns,
@@ -1271,31 +2035,213 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         corners,
     };
 
-    let mut base_ram_map: BTreeMap<&str, &RamBlockEntry> = BTreeMap::new();
-    for entry in &base.ram_blocks {
-        base_ram_map.insert(entry.name.as_str(), entry);
-    }
-    let mut cand_ram_map: BTreeMap<&str, &RamBlockEntry> = BTreeMap::new();
-    for entry in &cand.ram_blocks {
-        cand_ram_map.insert(entry.name.as_str(), entry);
-    }
-    let all_ram_names: BTreeSet<&str> = base_ram_map
-        .keys()
-        .chain(cand_ram_map.keys())
-        .copied()
+    let rem_base: Vec<&RamBlockEntry> = base.ram_blocks.iter().collect();
+    let rem_cand: Vec<&RamBlockEntry> = cand.ram_blocks.iter().collect();
+
+    // Tier 1: full normalized hierarchy (stripping transient megafunction hashes)
+    let (mut pairs, rem_base, rem_cand) = match_ram_buckets(rem_base, rem_cand, false, |e| {
+        Some(normalize_ram_name(&e.name))
+    });
+
+    // Tier 2: normalized instance hierarchy (ignores renamed module/entity prefixes & boilerplate)
+    let (tier2_pairs, rem_base, rem_cand) = match_ram_buckets(rem_base, rem_cand, false, |e| {
+        Some(ram_instance_path(&e.name))
+    });
+    pairs.extend(tier2_pairs);
+
+    // Tier 3: leaf RTL instance name (matches when a top-level wrapper name changed between fits)
+    let (tier3_pairs, rem_base, rem_cand) =
+        match_ram_buckets(rem_base, rem_cand, false, |e| Some(ram_leaf_name(&e.name)));
+    pairs.extend(tier3_pairs);
+
+    // Tier 4a: full stemmed instance path (strips Clash numeric suffixes like result_93 / map_14 / fx3)
+    let (tier4a_pairs, rem_base, rem_cand) = match_ram_buckets(rem_base, rem_cand, false, |e| {
+        Some(ram_stemmed_path(&e.name))
+    });
+    pairs.extend(tier4a_pairs);
+
+    // Tier 4b: last 1-2 stemmed segments with required resource signature/shape match
+    // (pairs renamed hierarchy prefixes + Clash counters without falsely merging distinct RAMs)
+    let (tier4b_pairs, rem_base, rem_cand) = match_ram_buckets(rem_base, rem_cand, true, |e| {
+        Some(ram_stemmed_tail(&e.name))
+    });
+    pairs.extend(tier4b_pairs);
+
+    // Track paired slots with an explicit `renamed` flag and detect renumbered shifts/renames.
+    let mut matched: Vec<(String, &RamBlockEntry, &RamBlockEntry, bool)> = pairs
+        .into_iter()
+        .filter_map(|(name, b, c)| match (b, c) {
+            (Some(be), Some(ce)) => Some((name, be, ce, false)),
+            _ => None,
+        })
         .collect();
+
+    // Pass A: Chain-shift re-pairing across signature-mismatched ("changed") pairs.
+    // Resolves Clash index shifts (e.g. d1_1 -> d1_3 -> d1_6) where an intermediate block
+    // matched by name but swapped sizes with an adjacent numbered instance.
+    let mut used_rem_b = vec![false; rem_base.len()];
+    let mut used_rem_c = vec![false; rem_cand.len()];
+    const MAX_SHIFT_CHAIN: usize = 8;
+
+    for bi in 0..rem_base.len() {
+        if used_rem_b[bi] {
+            continue;
+        }
+        let r = rem_base[bi];
+        if !ram_has_signature(r) {
+            continue;
+        }
+
+        // BFS over mismatched slots in `matched` to reach an unused candidate leftover in `rem_cand`.
+        // Store parent pointer: `None` for root (`r` -> slot), or `Some(prev_slot_idx)`.
+        let mut visited_slot = vec![false; matched.len()];
+        let mut parent: Vec<Option<usize>> = vec![None; matched.len()];
+        let mut queue: std::collections::VecDeque<(usize, usize)> =
+            std::collections::VecDeque::new();
+
+        for (si, (_, be, ce, already_renamed)) in matched.iter().enumerate() {
+            if *already_renamed || ram_exact_sig_match(be, ce) || !ram_has_signature(ce) {
+                continue;
+            }
+            if ram_exact_sig_match(r, ce) {
+                visited_slot[si] = true;
+                parent[si] = None;
+                queue.push_back((si, 1));
+            }
+        }
+
+        let mut found: Option<(Vec<usize>, usize)> = None;
+        while let Some((curr_si, depth)) = queue.pop_front() {
+            let curr_base = matched[curr_si].1;
+            if ram_has_signature(curr_base) {
+                // Prefer a matching leftover sharing stemmed tail before falling back to any exact match.
+                let cand_match = (0..rem_cand.len())
+                    .filter(|&ci| !used_rem_c[ci] && ram_exact_sig_match(curr_base, rem_cand[ci]))
+                    .min_by_key(|&ci| {
+                        usize::from(
+                            ram_stemmed_tail(&curr_base.name)
+                                != ram_stemmed_tail(&rem_cand[ci].name),
+                        )
+                    });
+                if let Some(ci) = cand_match {
+                    let mut chain = vec![curr_si];
+                    let mut p = parent[curr_si];
+                    while let Some(prev) = p {
+                        chain.push(prev);
+                        p = parent[prev];
+                    }
+                    chain.reverse();
+                    found = Some((chain, ci));
+                    break;
+                }
+            }
+            if depth >= MAX_SHIFT_CHAIN {
+                continue;
+            }
+            if ram_has_signature(curr_base) {
+                for (next_si, (_, nbe, nce, n_renamed)) in matched.iter().enumerate() {
+                    if visited_slot[next_si]
+                        || *n_renamed
+                        || ram_exact_sig_match(nbe, nce)
+                        || !ram_has_signature(nce)
+                    {
+                        continue;
+                    }
+                    if ram_exact_sig_match(curr_base, nce) {
+                        visited_slot[next_si] = true;
+                        parent[next_si] = Some(curr_si);
+                        queue.push_back((next_si, depth + 1));
+                    }
+                }
+            }
+        }
+
+        if let Some((chain, ci)) = found {
+            used_rem_b[bi] = true;
+            used_rem_c[ci] = true;
+            let final_cand = rem_cand[ci];
+            let mut old_bases: Vec<&RamBlockEntry> = Vec::with_capacity(chain.len());
+            let mut old_cands: Vec<&RamBlockEntry> = Vec::with_capacity(chain.len());
+            for &si in &chain {
+                old_bases.push(matched[si].1);
+                old_cands.push(matched[si].2);
+            }
+            // Re-wire: r -> c_0, b_0 -> c_1, ..., b_{k-1} -> final_cand
+            matched[chain[0]] = (
+                format_rename_display(r, old_cands[0]),
+                r,
+                old_cands[0],
+                true,
+            );
+            for k in 1..chain.len() {
+                matched[chain[k]] = (
+                    format_rename_display(old_bases[k - 1], old_cands[k]),
+                    old_bases[k - 1],
+                    old_cands[k],
+                    true,
+                );
+            }
+            let last_b = old_bases[chain.len() - 1];
+            matched.push((
+                format_rename_display(last_b, final_cand),
+                last_b,
+                final_cand,
+                true,
+            ));
+        }
+    }
+
+    // Pass B (Tier 5): Exact-dimension/signature 2-way rename matching on remaining leftovers.
+    for require_same_tail in [true, false] {
+        for (bi, be) in rem_base.iter().enumerate() {
+            if used_rem_b[bi] || !ram_has_signature(be) {
+                continue;
+            }
+            let tail_b = if require_same_tail {
+                ram_stemmed_tail(&be.name)
+            } else {
+                String::new()
+            };
+            if let Some((ci, ce)) = rem_cand.iter().enumerate().find(|(ci, ce)| {
+                !used_rem_c[*ci]
+                    && ram_exact_sig_match(be, ce)
+                    && (!require_same_tail || ram_stemmed_tail(&ce.name) == tail_b)
+            }) {
+                used_rem_b[bi] = true;
+                used_rem_c[ci] = true;
+                matched.push((format_rename_display(be, ce), be, ce, true));
+            }
+        }
+    }
+
+    let mut all_slots: Vec<(String, Option<&RamBlockEntry>, Option<&RamBlockEntry>, bool)> =
+        matched
+            .into_iter()
+            .map(|(n, b, c, ren)| (n, Some(b), Some(c), ren))
+            .collect();
+
+    // Genuinely added or removed RAM instances remaining after all tiers + rename detection.
+    for (bi, be) in rem_base.into_iter().enumerate() {
+        if !used_rem_b[bi] {
+            all_slots.push((be.name.clone(), Some(be), None, false));
+        }
+    }
+    for (ci, ce) in rem_cand.into_iter().enumerate() {
+        if !used_rem_c[ci] {
+            all_slots.push((ce.name.clone(), None, Some(ce), false));
+        }
+    }
 
     let mut added_count = 0usize;
     let mut removed_count = 0usize;
     let mut changed_count = 0usize;
+    let mut renamed_count = 0usize;
     let mut unchanged_count = 0usize;
     let mut net_m10k_delta = 0i64;
     let mut net_memory_bits_delta = 0i64;
     let mut ram_entries: Vec<RamDiffEntry> = Vec::new();
 
-    for name in all_ram_names {
-        let b = base_ram_map.get(name).copied();
-        let c = cand_ram_map.get(name).copied();
+    for (name, b, c, is_renamed) in all_slots {
         let (status, delta_m10k, delta_memory_bits) = match (b, c) {
             (None, Some(ce)) => {
                 added_count += 1;
@@ -1324,6 +2270,9 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
                 if dm != 0 || db.unwrap_or(0) != 0 || be.ram_type != ce.ram_type {
                     changed_count += 1;
                     ("changed", dm, db)
+                } else if is_renamed {
+                    renamed_count += 1;
+                    ("renamed", 0, Some(0))
                 } else {
                     unchanged_count += 1;
                     ("unchanged", 0, Some(0))
@@ -1338,8 +2287,16 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         if status == "unchanged" && !input.include_unchanged_rams {
             continue;
         }
+        let (baseline_name, candidate_name) = match (b, c) {
+            (Some(be), Some(ce)) if be.name != ce.name => {
+                (Some(be.name.clone()), Some(ce.name.clone()))
+            }
+            _ => (None, None),
+        };
         ram_entries.push(RamDiffEntry {
-            name: name.to_string(),
+            name,
+            baseline_name,
+            candidate_name,
             status: status.to_string(),
             baseline_type: b.map(|e| e.ram_type.clone()),
             candidate_type: c.map(|e| e.ram_type.clone()),
@@ -1352,6 +2309,11 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         });
     }
 
+    let status_rank = |s: &str| match s {
+        "added" | "removed" | "changed" => 0u8,
+        "renamed" => 1u8,
+        _ => 2u8,
+    };
     ram_entries.sort_by(|a, b| {
         b.delta_m10k
             .unsigned_abs()
@@ -1362,6 +2324,7 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
                     .unsigned_abs()
                     .cmp(&a.delta_memory_bits.unwrap_or(0).unsigned_abs())
             })
+            .then_with(|| status_rank(&a.status).cmp(&status_rank(&b.status)))
             .then_with(|| a.name.cmp(&b.name))
     });
 
@@ -1374,6 +2337,7 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         added_count,
         removed_count,
         changed_count,
+        renamed_count,
         unchanged_count,
         net_m10k_delta,
         net_memory_bits_delta,
@@ -1387,6 +2351,15 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
     let resolved_critical_warnings_count = base_crit.difference(&cand_crit).count();
     let new_sdc_warnings: Vec<String> = cand_sdc.difference(&base_sdc).take(20).cloned().collect();
     let resolved_sdc_warnings_count = base_sdc.difference(&cand_sdc).count();
+    let mut new_ram_sorted: Vec<String> =
+        cand_ram_warn.difference(&base_ram_warn).cloned().collect();
+    new_ram_sorted.sort_by(|a, b| {
+        warning_group_priority(&extract_message_id(a))
+            .cmp(&warning_group_priority(&extract_message_id(b)))
+            .then_with(|| a.cmp(b))
+    });
+    let new_ram_warnings: Vec<String> = new_ram_sorted.into_iter().take(20).collect();
+    let resolved_ram_warnings_count = base_ram_warn.difference(&cand_ram_warn).count();
 
     let warnings = WarningCompare {
         critical_baseline: base_crit.len(),
@@ -1395,10 +2368,15 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         sdc_baseline: base_sdc.len(),
         sdc_candidate: cand_sdc.len(),
         sdc_delta: diff_count(base_sdc.len(), cand_sdc.len()),
+        ram_warnings_baseline: base_ram_warn.len(),
+        ram_warnings_candidate: cand_ram_warn.len(),
+        ram_warnings_delta: diff_count(base_ram_warn.len(), cand_ram_warn.len()),
         new_critical_warnings,
         resolved_critical_warnings_count,
         new_sdc_warnings,
         resolved_sdc_warnings_count,
+        new_ram_warnings: new_ram_warnings.clone(),
+        resolved_ram_warnings_count,
     };
 
     let mut highlights = Vec::new();
@@ -1425,6 +2403,30 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         ));
     }
     if let (Some(b), Some(c), Some(d)) = (
+        resources.registers.baseline,
+        resources.registers.candidate,
+        resources.registers.delta,
+    ) && d != 0
+    {
+        highlights.push(format!("Registers: {} ({b} -> {c})", fmt_signed_i64(d)));
+    }
+    match (
+        resources.mlab_bits.baseline,
+        resources.mlab_bits.candidate,
+        resources.mlab_bits.delta,
+    ) {
+        (Some(b), Some(c), Some(d)) if d != 0 => {
+            highlights.push(format!("MLAB bits: {} ({b} -> {c})", fmt_signed_i64(d)));
+        }
+        (None, Some(c), _) if c > 0 => {
+            highlights.push(format!("MLAB bits: +{c} ({c} bits)"));
+        }
+        (Some(b), None, _) if b > 0 => {
+            highlights.push(format!("MLAB bits: -{b} ({b} -> 0)"));
+        }
+        _ => {}
+    }
+    if let (Some(b), Some(c), Some(d)) = (
         resources.dsp.baseline,
         resources.dsp.candidate,
         resources.dsp.delta,
@@ -1438,8 +2440,13 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         timing.worst_setup.candidate_ns,
         timing.worst_setup.delta_ns,
     ) {
+        let corner = timing
+            .candidate_worst_setup_corner
+            .as_deref()
+            .map(|cn| format!(" [{cn}]"))
+            .unwrap_or_default();
         highlights.push(format!(
-            "Worst setup slack: {} ({b:.3} -> {c:.3} ns)",
+            "Worst setup slack: {} ({b:.3} -> {c:.3} ns){corner}",
             fmt_signed_ns(d)
         ));
     }
@@ -1449,8 +2456,13 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         timing.worst_hold.delta_ns,
     ) && (d != 0.0 || c < 0.0)
     {
+        let corner = timing
+            .candidate_worst_hold_corner
+            .as_deref()
+            .map(|cn| format!(" [{cn}]"))
+            .unwrap_or_default();
         highlights.push(format!(
-            "Worst hold slack: {} ({b:.3} -> {c:.3} ns)",
+            "Worst hold slack: {} ({b:.3} -> {c:.3} ns){corner}",
             fmt_signed_ns(d)
         ));
     }
@@ -1469,15 +2481,49 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
             }
         ));
     }
-    if added_count > 0 || removed_count > 0 || changed_count > 0 {
+    if added_count > 0 || removed_count > 0 || changed_count > 0 || renamed_count > 0 {
         let mut msg = format!(
             "RAM changes: +{added_count} added, {removed_count} removed, {changed_count} changed"
         );
-        if let Some(top) = ram_diffs.entries.first() {
+        if renamed_count > 0 {
+            msg.push_str(&format!(", {renamed_count} renamed"));
+        }
+        if let Some(top) = ram_diffs
+            .entries
+            .iter()
+            .find(|e| e.status != "renamed" && e.status != "unchanged")
+        {
             msg.push_str(&format!(
                 " (top: {} {} M10K)",
                 top.name,
                 fmt_signed_i64(top.delta_m10k)
+            ));
+        }
+        highlights.push(msg);
+    }
+    if new_ram_warnings.len() == 1 {
+        highlights.push(format!(
+            "RAM/MLAB inference: +1 new map/fit message: {}",
+            new_ram_warnings[0]
+        ));
+    } else if !new_ram_warnings.is_empty() {
+        let show_n = if new_ram_warnings.len() <= 6 {
+            new_ram_warnings.len()
+        } else {
+            5
+        };
+        let mut msg = format!(
+            "RAM/MLAB inference: +{} new map/fit messages:",
+            new_ram_warnings.len()
+        );
+        for line in new_ram_warnings.iter().take(show_n) {
+            msg.push_str("\n  ");
+            msg.push_str(line);
+        }
+        if new_ram_warnings.len() > show_n {
+            msg.push_str(&format!(
+                "\n  ... (+{} more)",
+                new_ram_warnings.len() - show_n
             ));
         }
         highlights.push(msg);

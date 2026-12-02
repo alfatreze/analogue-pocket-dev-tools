@@ -39,7 +39,7 @@ const ok = (msg) => {
   await p.locator('#pe-title').waitFor({ state: 'visible' });
   ok('Package Editor loads as the initial view');
 
-  // Verify redesigned 6-item sidebar navigation (no Builder or Results), live MCP dot, Background toggle, and Card Role switcher
+  // Verify 8-item sidebar navigation, live MCP dot, Background toggle, and Card Role switcher
   const nav = p.getByRole('navigation', { name: 'Main' });
   const navLabels = (await nav.locator('button').allInnerTexts()).map((s) => s.trim());
   assert.deepEqual(navLabels, [
@@ -48,11 +48,13 @@ const ok = (msg) => {
     'Builds',
     'Check',
     'Diagnostics',
-    'MCP & Skill',
+    'Quartus VM',
+    'MCP Server',
+    'Skill & KB',
   ]);
   assert.ok(!navLabels.includes('Builder') && !navLabels.includes('Results'), 'Builder and Results must not appear in sidebar nav');
   await p.locator('#sidebar .nav-live-dot').waitFor({ state: 'visible' });
-  ok('Sidebar shows 6-item nav without Builder/Results and displays live MCP dot');
+  ok('Sidebar shows 8-item nav and displays live MCP dot');
 
   // Background On/Off toggle in sidebar footer
   const bgBtn = p.locator('#sidebar .sb-foot').getByRole('button', { name: /^Background: / });
@@ -391,12 +393,22 @@ const ok = (msg) => {
   assert.ok(!decText.includes('0 tests'), 'Player / Info Report must never render "0 tests"');
   ok('Unified Diagnostics view renders all 4 tabs and decodes Screenshot Decoder telemetry cleanly');
 
-  // Navigate to MCP & Skill view and exercise all 3 tabs
-  await nav.getByRole('button', { name: 'MCP & Skill', exact: true }).click();
-  await p.locator('#mcp-title').waitFor({ state: 'visible' });
+  // Navigate to Quartus VM view and verify resource monitor, active process owners, folder space & VM config tab
+  await nav.getByRole('button', { name: 'Quartus VM', exact: true }).click();
+  await p.locator('#qv-title').waitFor({ state: 'visible' });
+  await p.locator('.qv-metrics .qv-metric-card').first().waitFor({ state: 'visible' });
+  assert.equal(await p.locator('.qv-metrics .qv-metric-card').count(), 3);
+  const procTableText = await p.locator('.qv-table').innerText();
+  assert.ok(procTableText.includes('taualpha') && procTableText.includes('otherdev'), 'Expected process owners in table');
+  assert.ok(await p.locator('.qv-folders li').count() >= 1, 'Expected occupied folder breakdown entries');
+  await p.getByRole('tab', { name: 'VM Configuration' }).click();
+  await p.locator('#qvm-heading').waitFor({ state: 'visible' });
+  await p.getByRole('tab', { name: 'Monitor & Queue' }).click();
+  ok('Quartus VM view renders resource meters, process attribution, folder usage, and VM Configuration tab');
 
-  // 1. Exposed MCP Server tab
-  await p.getByRole('tab', { name: /Exposed MCP Server/ }).waitFor({ state: 'visible' });
+  // Navigate to MCP Server view and exercise server toggle, Hide to Tray, and client connect
+  await nav.getByRole('button', { name: 'MCP Server', exact: true }).click();
+  await p.locator('#mcp-title').waitFor({ state: 'visible' });
   await p.getByRole('button', { name: 'Hide to Tray', exact: true }).click();
   await p.getByRole('button', { name: 'Stop Server', exact: true }).click();
   await p.getByRole('button', { name: 'Start Exposed Server', exact: true }).waitFor({ state: 'visible' });
@@ -407,37 +419,38 @@ const ok = (msg) => {
 
   await p.locator('.ms-list').first().getByRole('button', { name: 'Connect (HTTP)', exact: true }).first().click();
   await p.locator('.ms-list').first().getByText('Connected (HTTP)', { exact: true }).first().waitFor({ state: 'visible' });
-  ok('MCP & Skill Exposed MCP Server tab toggles server, Hide to Tray, and Connect (HTTP)');
+  ok('MCP Server view toggles server, Hide to Tray, and Connect (HTTP)');
 
-  // 2. Skill & Knowledge Base tab
-  await p.getByRole('tab', { name: /Skill & Knowledge Base/ }).click();
+  // Navigate to Skill & KB view and exercise Browse & Sync + Learn & Pull Requests tabs
+  await nav.getByRole('button', { name: 'Skill & KB', exact: true }).click();
+  await p.locator('#skill-title').waitFor({ state: 'visible' });
+
   await p.getByRole('button', { name: 'Check for Updates', exact: true }).click();
-  await p.locator('.ms-ok', { hasText: 'Updated to commit' }).waitFor({ state: 'visible' });
+  await p.locator('.sk-ok', { hasText: 'Updated to commit' }).waitFor({ state: 'visible' });
   await p.getByLabel('Search skill knowledge base').fill('interact');
   await p.getByLabel('Filter KB trust status').selectOption('hardware-validated');
-  const kb79Btn = p.locator('.ms-doc-list').getByRole('button', { name: /KB-079/ });
+  const kb79Btn = p.locator('.sk-doc-list').getByRole('button', { name: /KB-079/ });
   await kb79Btn.waitFor({ state: 'visible' });
   await kb79Btn.click();
-  const readerText = await p.locator('.ms-doc-reader').innerText();
+  const readerText = await p.locator('.sk-doc-reader').innerText();
   assert.ok(readerText.includes('KB-079'), 'Expected KB-079 in doc reader');
   assert.ok(readerText.includes('Analogue Pocket silently caps Interact UI variables.'), 'Expected KB-079 markdown body');
-  ok('MCP & Skill Knowledge Base tab checks updates, filters KB entries, and reads KB-079');
+  ok('Skill & KB Browse & Sync tab checks updates, filters KB entries, and reads KB-079');
 
-  // 3. Learn & Pull Requests tab
   await p.getByRole('tab', { name: /Learn & Pull Requests/ }).click();
   await p.getByLabel('Entry Title').fill('SDRAM clock phase margin check');
   await p.getByLabel('Claim').fill('Shifting SDRAM clock by -2.5ns eliminates read errors at 133 MHz.');
   await p.getByLabel(/^Evidence \(/).fill('Verified with 10 Quick Check runs on hardware.');
   await p.getByRole('button', { name: 'Preview Markdown', exact: true }).click();
-  await p.locator('.ms-preview').waitFor({ state: 'visible' });
+  await p.locator('.sk-preview').waitFor({ state: 'visible' });
   await p.getByRole('button', { name: 'Save to Learn Queue', exact: true }).click();
-  await p.locator('.ms-ok', { hasText: 'Saved draft "SDRAM clock phase margin check" to queue.' }).waitFor({ state: 'visible' });
-  const newLearnRow = p.locator('.ms-learn-row', { hasText: 'SDRAM clock phase margin check' });
+  await p.locator('.sk-ok', { hasText: 'Saved draft "SDRAM clock phase margin check" to queue.' }).waitFor({ state: 'visible' });
+  const newLearnRow = p.locator('.sk-list li', { hasText: 'SDRAM clock phase margin check' });
   await newLearnRow.waitFor({ state: 'visible' });
   await newLearnRow.getByRole('button', { name: 'Open Pull Request', exact: true }).click();
-  await p.locator('.ms-ok', { hasText: 'Opened Pull Request #77' }).waitFor({ state: 'visible' });
+  await p.locator('.sk-ok', { hasText: 'Opened Pull Request #77' }).waitFor({ state: 'visible' });
   await newLearnRow.getByRole('button', { name: /PR #77/ }).waitFor({ state: 'visible' });
-  ok('MCP & Skill Learn & Pull Requests tab saves draft to queue and opens PR #77');
+  ok('Skill & KB Learn & Pull Requests tab saves draft to queue and opens PR #77');
 
   assert.deepEqual(errors, [], `No console/page/unmocked errors expected, got: ${errors.join('; ')}`);
   ok('no page errors and no unmocked commands');

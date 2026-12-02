@@ -7,6 +7,10 @@ use apdt_core::{
     mcp::{self, McpCallbacks},
     mcp_http::{self, McpHttpConfig, McpHttpServer, McpRequestLog},
     openfpga_submit,
+    quartus_fit::{
+        self, FitStatusInput, FitStatusResult, QuartusVmConfig, SshConn, SystemSshTransport,
+        VmConfigInput, VmConfigResult,
+    },
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -406,6 +410,116 @@ pub fn open_macos_folder_permissions() -> Result<(), TauError> {
             })?;
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+pub struct QuartusVmSaveArgs {
+    pub config: QuartusVmConfig,
+    #[serde(default)]
+    pub test: bool,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+#[tauri::command(async)]
+pub fn quartus_vm_config_get() -> Result<VmConfigResult, TauError> {
+    let cfg_dir = quartus_fit::resolve_default_config_dir();
+    quartus_fit::configure_vm(&SystemSshTransport, &cfg_dir, &VmConfigInput::default())
+}
+
+#[tauri::command(async)]
+pub fn quartus_vm_config_save(input: QuartusVmSaveArgs) -> Result<VmConfigResult, TauError> {
+    let cfg_dir = quartus_fit::resolve_default_config_dir();
+    if input.clear {
+        return quartus_fit::configure_vm(
+            &SystemSshTransport,
+            &cfg_dir,
+            &VmConfigInput {
+                clear: true,
+                ..Default::default()
+            },
+        );
+    }
+
+    let clean_opt = |opt: Option<String>, what: &str| -> Result<Option<String>, TauError> {
+        match opt {
+            Some(ref s) if !s.trim().is_empty() => {
+                quartus_fit::validate_remote_path(s, what).map(Some)
+            }
+            _ => Ok(None),
+        }
+    };
+    let host = match input.config.host {
+        Some(ref h) if !h.trim().is_empty() => Some(quartus_fit::validate_ssh_host(h)?),
+        _ => None,
+    };
+    let existing = quartus_fit::read_vm_config(&cfg_dir).unwrap_or_default();
+    let cfg = QuartusVmConfig {
+        host,
+        port: input.config.port,
+        identity_file: clean_opt(input.config.identity_file, "identity_file")?,
+        remote_base_dir: clean_opt(input.config.remote_base_dir, "remote_base_dir")?,
+        quartus_bin_dir: clean_opt(input.config.quartus_bin_dir, "quartus_bin_dir")?,
+        lock_file: clean_opt(input.config.lock_file, "lock_file")?,
+        jobs_dir: clean_opt(input.config.jobs_dir, "jobs_dir")?,
+        sync_excludes: if input.config.sync_excludes.is_empty() {
+            existing.sync_excludes
+        } else {
+            input.config.sync_excludes
+        },
+    };
+    quartus_fit::write_vm_config(&cfg_dir, &cfg)?;
+
+    let probe = if input.test {
+        let host_str = cfg.host.as_deref().ok_or_else(|| {
+            err(
+                ErrorCode::InvalidPathReference,
+                "Enter an SSH host (e.g. taualpha@127.0.0.1) before testing.",
+            )
+        })?;
+        let conn = SshConn {
+            host: host_str.to_string(),
+            port: cfg.port,
+            identity_file: cfg.identity_file.clone(),
+        };
+        Some(quartus_fit::probe_vm(
+            &SystemSshTransport,
+            &conn,
+            cfg.quartus_bin_dir.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    Ok(VmConfigResult {
+        config_path: quartus_fit::vm_config_path(&cfg_dir)
+            .to_string_lossy()
+            .into_owned(),
+        config: cfg,
+        probe,
+    })
+}
+
+#[tauri::command(async)]
+pub fn quartus_vm_status() -> Result<FitStatusResult, TauError> {
+    let cfg_dir = quartus_fit::resolve_default_config_dir();
+    quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &FitStatusInput::default())
+}
+
+#[tauri::command(async)]
+pub fn quartus_vm_cancel_job(job_id: String) -> Result<FitStatusResult, TauError> {
+    let cfg_dir = quartus_fit::resolve_default_config_dir();
+    let _ = quartus_fit::check_status(
+        &SystemSshTransport,
+        &cfg_dir,
+        &FitStatusInput {
+            job_id: Some(job_id),
+            cancel: true,
+            tail_lines: Some(0),
+            ..Default::default()
+        },
+    )?;
+    quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &FitStatusInput::default())
 }
 
 struct KnownClient {

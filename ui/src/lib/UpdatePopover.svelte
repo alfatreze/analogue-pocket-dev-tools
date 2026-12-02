@@ -78,7 +78,7 @@
     fallbackStyle = '';
   }
 
-  $: currentVersion = updateStatus?.current_version ?? '0.2.3';
+  $: currentVersion = updateStatus?.current_version ?? '0.3.0';
   $: isUpdateAvailable = Boolean(updateStatus?.update_available && updateStatus?.latest_version);
   $: hasReleaseNotes = Boolean(isUpdateAvailable && updateStatus?.release_notes?.trim());
   $: parsedNotes = hasReleaseNotes

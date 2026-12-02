@@ -38,6 +38,7 @@ pub mod menu_symptoms;
 pub mod openfpga_submit;
 pub mod package_editor;
 pub mod persist_layout;
+pub mod quartus_fit;
 pub mod quartus_report;
 pub mod results;
 pub mod run_notes;

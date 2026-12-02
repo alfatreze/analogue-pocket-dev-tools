@@ -1,7 +1,9 @@
 //! Cross-platform CLI for Analogue Pocket Dev Tools (`apdt`).
 
+mod parity;
+
 use apdt_core::{
-    ErrorCode, TauError, builder, card_role, core_lint, diag, diagnostics, github_oauth,
+    ErrorCode, TauError, builder, core_lint, diag, diagnostics, github_oauth,
     icon::Fit,
     image_convert,
     mcp::{self, McpCallbacks},
@@ -23,11 +25,16 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-fn flag(args: &[String], name: &str) -> bool {
+pub(crate) fn wants_help(args: &[String]) -> bool {
+    args.iter()
+        .any(|a| matches!(a.as_str(), "--help" | "-h" | "help"))
+}
+
+pub(crate) fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-fn value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+pub(crate) fn value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.windows(2).find_map(|w| {
         if w[0] == key {
             Some(w[1].as_str())
@@ -37,7 +44,19 @@ fn value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     })
 }
 
-fn positionals(args: &[String]) -> Vec<&str> {
+pub(crate) fn values<'a>(args: &'a [String], key: &str) -> Vec<&'a str> {
+    args.windows(2)
+        .filter_map(|w| {
+            if w[0] == key {
+                Some(w[1].as_str())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn positionals(args: &[String]) -> Vec<&str> {
     let mut out = Vec::new();
     let mut skip_next = false;
     for a in args {
@@ -64,6 +83,7 @@ fn positionals(args: &[String]) -> Vec<&str> {
                 | "--banner"
                 | "--port"
                 | "--host"
+                | "--token"
                 | "--native"
                 | "--text"
                 | "--code"
@@ -71,6 +91,63 @@ fn positionals(args: &[String]) -> Vec<&str> {
                 | "--max-warnings"
                 | "--max-ram-blocks"
                 | "--max-ram-diffs"
+                | "--known-hash"
+                | "--map-rpt"
+                | "--fit-rpt"
+                | "--sta-rpt"
+                | "--mode"
+                | "--args"
+                | "--args-file"
+                | "--core-id"
+                | "--edits"
+                | "--template"
+                | "--date"
+                | "--suggest-next"
+                | "--field"
+                | "--card"
+                | "--bitstream"
+                | "--backup-dir"
+                | "--kind"
+                | "--prefix"
+                | "--status"
+                | "--file"
+                | "--target-kb-id"
+                | "--title-contains"
+                | "--confidence"
+                | "--tags"
+                | "--applies-to"
+                | "--claim"
+                | "--evidence"
+                | "--how-to-validate"
+                | "--sources"
+                | "--project-note"
+                | "--private-patterns"
+                | "--filter"
+                | "--identity"
+                | "--remote-base"
+                | "--quartus-bin"
+                | "--lock-file"
+                | "--jobs-dir"
+                | "--local-src"
+                | "--remote-dir"
+                | "--project"
+                | "--revision"
+                | "--cmd"
+                | "--label"
+                | "--tail"
+                | "--output-subdir"
+                | "--baseline"
+                | "--pull"
+                | "--poll-secs"
+                | "--timeout-secs"
+                | "--exclude"
+                | "--if-busy"
+                | "--top"
+                | "--seed"
+                | "--optimization-mode"
+                | "--set-global"
+                | "--verilog"
+                | "--sdc"
         ) {
             skip_next = true;
             continue;
@@ -83,7 +160,11 @@ fn positionals(args: &[String]) -> Vec<&str> {
     out
 }
 
-fn emit<T: Serialize>(json: bool, data: &T, text: impl FnOnce() -> String) -> Result<(), String> {
+pub(crate) fn emit<T: Serialize>(
+    json: bool,
+    data: &T,
+    text: impl FnOnce() -> String,
+) -> Result<(), String> {
     if json {
         let out = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
         println!("{out}");
@@ -166,28 +247,6 @@ fn run_lint(args: &[String], json: bool) -> Result<(), String> {
     })
 }
 
-fn run_check_card(args: &[String], json: bool) -> Result<(), String> {
-    let pos = positionals(args);
-    let card = pos
-        .first()
-        .copied()
-        .ok_or("usage: apdt check-card <card-root>")?;
-    let root = Path::new(card);
-    let card_info = apdt_core::inspect_card(root).map_err(|e| e.to_string())?;
-    let mut reports = Vec::with_capacity(card_info.cores.len());
-    for c in &card_info.cores {
-        reports.push(core_lint::lint_card_core(root, &c.id).map_err(|e| e.to_string())?);
-    }
-    emit(json, &reports, || {
-        let errs: usize = reports.iter().map(|r| r.errors).sum();
-        let warns: usize = reports.iter().map(|r| r.warnings).sum();
-        format!(
-            "{} cores checked on {card}: {errs} errors, {warns} warnings",
-            reports.len()
-        )
-    })
-}
-
 fn parse_native_dims(raw: &str) -> Result<(usize, usize), String> {
     let (w, h) = raw
         .trim()
@@ -262,16 +321,35 @@ fn run_report_code(args: &[String], json: bool) -> Result<(), String> {
 }
 
 fn run_settings(args: &[String], json: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let path = pos
+        .first()
+        .copied()
+        .ok_or("usage: apdt settings <interact_persist.json> [--mode settings|check_summary]")?;
+    if let Some(mode) = value(args, "--mode") {
+        let res = mcp::invoke_tool_json(
+            "pocket_read_persisted_settings",
+            &json!({ "path": path, "mode": mode }),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        return emit(json, &res, || {
+            if mode == "check_summary" {
+                format!(
+                    "{} · {}",
+                    res["profile"].as_str().unwrap_or_default(),
+                    res["verdict"].as_str().unwrap_or_default()
+                )
+            } else {
+                format!("{} saved settings", res["count"].as_u64().unwrap_or(0))
+            }
+        });
+    }
     #[derive(Serialize)]
     struct Out {
         settings: Vec<diag::PersistedSetting>,
         check_summary: Option<diag::CheckSummary>,
     }
-    let pos = positionals(args);
-    let path = pos
-        .first()
-        .copied()
-        .ok_or("usage: apdt settings <interact_persist.json>")?;
     let settings = diag::read_persisted_settings(path).map_err(|e| e.to_string())?;
     let check_summary = match diag::read_check_summary(path) {
         Ok(s) => Some(s),
@@ -304,36 +382,27 @@ fn run_screenshots(args: &[String], json: bool) -> Result<(), String> {
     })
 }
 
-fn run_role(args: &[String], json: bool) -> Result<(), String> {
+pub(crate) fn run_role(args: &[String], json_out: bool) -> Result<(), String> {
     let pos = positionals(args);
     let card = pos
         .first()
         .copied()
         .ok_or("usage: apdt role <card-root> [real|test]")?;
-    let root = Path::new(card);
-    if let Some(new_role) = pos.get(1).copied() {
-        match new_role.to_ascii_lowercase().as_str() {
-            "real" => {
-                let _ = card_role::clear(root).map_err(|e| e.to_string())?;
-            }
-            "test" => {
-                let name = root
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("PocketCard");
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                card_role::set_test(root, name, now).map_err(|e| e.to_string())?;
-            }
-            other => return Err(format!("unknown role '{other}' (expected real or test)")),
+    let mut payload = json!({ "card_root": card });
+    let setting = pos.get(1).copied().is_some_and(|new_role| {
+        payload["set_role"] = json!(new_role);
+        true
+    });
+    let res =
+        mcp::invoke_tool_json("pocket_card_role", &payload, None).map_err(|e| e.to_string())?;
+    let role_str = res["role"].as_str().unwrap_or("real");
+    emit(json_out, &res, || {
+        if setting {
+            format!("card role set to {role_str}")
+        } else {
+            role_str.to_string()
         }
-        let role = card_role::read(root);
-        return emit(json, &role, || format!("card role set to {role:?}"));
-    }
-    let role = card_role::read(root);
-    emit(json, &role, || format!("{role:?}"))
+    })
 }
 
 fn run_diag(args: &[String], json: bool) -> Result<(), String> {
@@ -551,6 +620,12 @@ fn open_browser(url: &str) {
 }
 
 fn run_auth(args: &[String], json: bool) -> Result<(), String> {
+    if wants_help(args) {
+        println!(
+            "usage:\n  apdt auth [status] [--client-id <id>] [--json]\n  apdt auth login [--client-id <id>] [--save-client-id] [--json]\n  apdt auth logout [--json]"
+        );
+        return Ok(());
+    }
     let sub = positionals(args).first().copied().unwrap_or("status");
     let cfg_dir = github_oauth::default_config_dir();
     match sub {
@@ -806,8 +881,8 @@ impl SkillGitHubApi for CliSkillGitHub {
     }
 }
 
-fn run_mcp(args: &[String]) -> Result<(), String> {
-    let callbacks = McpCallbacks {
+pub(crate) fn cli_mcp_callbacks() -> McpCallbacks {
+    McpCallbacks {
         submit_openfpga_core: Some(Box::new(submit_openfpga_core_from_host)),
         sync_skill: Some(Box::new(|force: bool, check_only: bool| {
             let root = skill_kb::default_skill_root();
@@ -830,7 +905,11 @@ fn run_mcp(args: &[String]) -> Result<(), String> {
             serde_json::to_value(outcome).map_err(|e| tau_err(ErrorCode::Json, e.to_string()))
         })),
         skill_root: None,
-    };
+    }
+}
+
+fn run_mcp(args: &[String]) -> Result<(), String> {
+    let callbacks = cli_mcp_callbacks();
     if flag(args, "--http") {
         let host = if flag(args, "--lan") {
             "0.0.0.0".to_string()
@@ -881,9 +960,13 @@ fn run_reverse_rbf(args: &[String], json: bool) -> Result<(), String> {
     let src = pos
         .first()
         .copied()
-        .ok_or("usage: apdt reverse-rbf <src.rbf> <dest.rbf_r>")?;
+        .ok_or("usage: apdt reverse-rbf <src.rbf> <dest.rbf_r> [--known-hash <sha256>]")?;
     let dest = pos.get(1).copied().ok_or("missing <dest.rbf_r> path")?;
-    let raw = builder::read_raw_bitstream(Path::new(src), &[]).map_err(|e| e.to_string())?;
+    let known: Vec<String> = values(args, "--known-hash")
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let raw = builder::read_raw_bitstream(Path::new(src), &known).map_err(|e| e.to_string())?;
     let rev = builder::reverse_bits(&raw);
     if let Some(parent) = Path::new(dest).parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -932,7 +1015,7 @@ fn run_scaffold(args: &[String], json: bool) -> Result<(), String> {
     })
 }
 
-fn parse_opt_usize(args: &[String], key: &str) -> Result<Option<usize>, String> {
+pub(crate) fn parse_opt_usize(args: &[String], key: &str) -> Result<Option<usize>, String> {
     let Some(raw) = value(args, key) else {
         return Ok(None);
     };
@@ -944,12 +1027,30 @@ fn parse_opt_usize(args: &[String], key: &str) -> Result<Option<usize>, String> 
 }
 
 fn run_quartus_report(args: &[String], json: bool) -> Result<(), String> {
+    if wants_help(args) {
+        println!(
+            "usage: apdt quartus-report [<dir>] [--map-rpt <file>] [--fit-rpt <file>] [--sta-rpt <file>] [--summary] [--ram-warnings] [--all-ram-warnings] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]"
+        );
+        return Ok(());
+    }
     let pos = positionals(args);
-    let dir = pos.first().copied().ok_or(
-        "usage: apdt quartus-report <dir> [--summary] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]",
-    )?;
+    let dir = pos.first().copied().map(str::to_string);
+    let map_rpt = value(args, "--map-rpt").map(str::to_string);
+    let fit_rpt = value(args, "--fit-rpt").map(str::to_string);
+    let sta_rpt = value(args, "--sta-rpt").map(str::to_string);
+    if dir.is_none() && map_rpt.is_none() && fit_rpt.is_none() && sta_rpt.is_none() {
+        return Err(
+            "usage: apdt quartus-report [<dir>] [--map-rpt <file>] [--fit-rpt <file>] [--sta-rpt <file>] [--summary] [--ram-warnings] [--all-ram-warnings] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]"
+                .into(),
+        );
+    }
+    let show_all_ram = flag(args, "--all-ram-warnings");
+    let show_ram_warnings = flag(args, "--ram-warnings") || show_all_ram;
     let input = QuartusReportInput {
-        dir: Some(dir.to_string()),
+        dir,
+        map_rpt,
+        fit_rpt,
+        sta_rpt,
         summary: flag(args, "--summary"),
         max_unconstrained: parse_opt_usize(args, "--max-unconstrained")?,
         max_warnings: parse_opt_usize(args, "--max-warnings")?,
@@ -959,7 +1060,8 @@ fn run_quartus_report(args: &[String], json: bool) -> Result<(), String> {
         } else {
             None
         },
-        ..Default::default()
+        include_ram_warnings: if show_ram_warnings { Some(true) } else { None },
+        include_all_ram_warnings: if show_all_ram { Some(true) } else { None },
     };
     let res = quartus_report::analyze(&input).map_err(|e| e.to_string())?;
     emit(json, &res, || {
@@ -975,27 +1077,83 @@ fn run_quartus_report(args: &[String], json: bool) -> Result<(), String> {
             .resources
             .dsp_used
             .map_or_else(|| "?".into(), |u| u.to_string());
-        let setup = res
-            .timing
-            .worst_setup_slack_ns
-            .map_or_else(|| "?".into(), |v| format!("{v:.3} ns"));
-        let hold = res
-            .timing
-            .worst_hold_slack_ns
-            .map_or_else(|| "?".into(), |v| format!("{v:.3} ns"));
-        format!(
-            "ALMs: {alms} · M10K: {m10k} ({} RAM blocks) · DSP: {dsp} · setup: {setup} · hold: {hold} · timing_met: {} · unconstrained: {}",
-            res.ram_blocks_total, res.timing.timing_met, res.timing.unconstrained_paths_total
-        )
+        let setup = res.timing.worst_setup_slack_ns.map_or_else(
+            || "?".into(),
+            |v| match res.timing.worst_setup_corner.as_deref() {
+                Some(cn) => format!("{v:.3} ns ({cn})"),
+                None => format!("{v:.3} ns"),
+            },
+        );
+        let hold = res.timing.worst_hold_slack_ns.map_or_else(
+            || "?".into(),
+            |v| match res.timing.worst_hold_corner.as_deref() {
+                Some(cn) => format!("{v:.3} ns ({cn})"),
+                None => format!("{v:.3} ns"),
+            },
+        );
+        let regs_part = res
+            .resources
+            .registers_used
+            .map(|r| format!(" · Regs: {r}"))
+            .unwrap_or_default();
+        let mlab_part = res
+            .resources
+            .mlab_bits_used
+            .filter(|&m| m > 0)
+            .map(|m| format!(" · MLAB: {m} bits"))
+            .unwrap_or_default();
+        let mut out = format!(
+            "ALMs: {alms}{regs_part} · M10K: {m10k} ({} RAM blocks){mlab_part} · DSP: {dsp} · setup: {setup} · hold: {hold} · timing_met: {} · unconstrained: {} · ram_warnings: {}",
+            res.ram_blocks_total,
+            res.timing.timing_met,
+            res.timing.unconstrained_paths_total,
+            res.ram_warnings_total
+        );
+        if show_ram_warnings {
+            if !res.ram_warning_groups.is_empty() {
+                for g in &res.ram_warning_groups {
+                    out.push_str(&format!("\n{} (x{})", g.message_id, g.count));
+                    for ex in &g.examples {
+                        out.push_str(&format!("\n  {ex}"));
+                    }
+                    if g.count > g.examples.len() {
+                        out.push_str(&format!(
+                            "\n  ... (+{} more; pass --all-ram-warnings to expand)",
+                            g.count - g.examples.len()
+                        ));
+                    }
+                }
+            } else if !res.ram_warnings.is_empty() {
+                for w in &res.ram_warnings {
+                    out.push('\n');
+                    out.push_str(w);
+                }
+            }
+            if res.ram_noise_suppressed > 0 {
+                out.push_str(&format!(
+                    "\n({} benign / 'synthesized away' message(s) suppressed; pass --all-ram-warnings to include them)",
+                    res.ram_noise_suppressed
+                ));
+            }
+        }
+        out
     })
 }
 
 fn run_quartus_compare(args: &[String], json: bool) -> Result<(), String> {
+    if wants_help(args) {
+        println!(
+            "usage: apdt quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]"
+        );
+        return Ok(());
+    }
     let pos = positionals(args);
     let baseline_dir = pos.first().copied().ok_or(
-        "usage: apdt quartus-compare <baseline-dir> <candidate-dir> [--max-ram-diffs N] [--include-unchanged-rams] [--json]",
+        "usage: apdt quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]",
     )?;
     let candidate_dir = pos.get(1).copied().ok_or("missing <candidate-dir> path")?;
+    let show_entries = flag(args, "--entries");
+    let include_unchanged = flag(args, "--include-unchanged-rams");
     let res = quartus_report::compare(&QuartusCompareInput {
         baseline: QuartusReportInput {
             dir: Some(baseline_dir.to_string()),
@@ -1006,39 +1164,115 @@ fn run_quartus_compare(args: &[String], json: bool) -> Result<(), String> {
             ..Default::default()
         },
         max_ram_diffs: parse_opt_usize(args, "--max-ram-diffs")?,
-        include_unchanged_rams: flag(args, "--include-unchanged-rams"),
+        include_unchanged_rams: include_unchanged,
     })
     .map_err(|e| e.to_string())?;
     emit(json, &res, || {
-        if res.highlights.is_empty() {
+        let mut out = if res.highlights.is_empty() {
             "No resource, timing, or RAM deltas detected.".to_string()
         } else {
             res.highlights.join("\n")
+        };
+        if show_entries {
+            let entries = &res.ram_diffs.entries;
+            if entries.is_empty() {
+                out.push_str(
+                    "\nRAM entries: none (pass --include-unchanged-rams to list unchanged blocks)",
+                );
+            } else {
+                out.push_str(&format!(
+                    "\nRAM entries ({}/{}):",
+                    entries.len(),
+                    res.ram_diffs.entries_total
+                ));
+                for e in entries {
+                    let sym = match e.status.as_str() {
+                        "added" => "+",
+                        "removed" => "-",
+                        "changed" => "~",
+                        "renamed" => "->",
+                        _ => "=",
+                    };
+                    let type_str = match (&e.baseline_type, &e.candidate_type) {
+                        (Some(bt), Some(ct)) if bt != ct => format!("{bt} -> {ct}"),
+                        (_, Some(ct)) => ct.clone(),
+                        (Some(bt), None) => bt.clone(),
+                        (None, None) => "AUTO".into(),
+                    };
+                    let m10k_str = if e.status == "renamed" {
+                        format!("{} M10K", e.candidate_m10k.unwrap_or(0))
+                    } else {
+                        match (e.baseline_m10k, e.candidate_m10k) {
+                            (Some(bm), Some(cm)) if bm != cm => {
+                                format!("{:+} M10K ({bm} -> {cm})", e.delta_m10k)
+                            }
+                            _ => format!("{:+} M10K", e.delta_m10k),
+                        }
+                    };
+                    let bits_str = if e.status == "added" || e.status == "renamed" {
+                        e.candidate_memory_bits
+                            .map(|b| format!(" ({b} bits)"))
+                            .unwrap_or_default()
+                    } else if e.status == "removed" {
+                        e.baseline_memory_bits
+                            .map(|b| format!(" (-{b} bits)"))
+                            .unwrap_or_default()
+                    } else {
+                        match e.delta_memory_bits {
+                            Some(db) if db != 0 => format!(" ({db:+} bits)"),
+                            _ => String::new(),
+                        }
+                    };
+                    out.push_str(&format!(
+                        "\n  {sym} [{}] {} · {type_str} · {m10k_str}{bits_str}",
+                        e.status, e.name
+                    ));
+                }
+                if res.ram_diffs.entries_truncated && res.ram_diffs.entries_total > entries.len() {
+                    out.push_str(&format!(
+                        "\n  ... (+{} more; pass --max-ram-diffs N to expand)",
+                        res.ram_diffs.entries_total - entries.len()
+                    ));
+                }
+            }
         }
+        out
     })
 }
 
 fn help() {
     println!(
-        "apdt — Analogue Pocket Dev Tools CLI & MCP Server\n\
+        "apdt — Analogue Pocket Dev Tools CLI & MCP Server (1:1 MCP parity)\n\
          \n\
          Commands:\n\
-           mcp [--http] [--port N] [--lan]       Start Model Context Protocol server (stdio or HTTP)\n\
+           tools [--json]                         List all 39 MCP tools and their mapped CLI commands\n\
+           call <tool> [<json>|--args-file <p>]   Invoke any MCP tool directly by name with JSON arguments\n\
+           mcp [--http] [--port N] [--lan]        Start Model Context Protocol server (stdio or HTTP)\n\
            auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]\n\
+           build <plan|run|list> ... [--json]     Plan core build, build core .zip, or list build series\n\
            scaffold <dest-dir|zip> --author A --shortname S --platform P [--rbf file] [--json]\n\
-           reverse-rbf <src.rbf> <dest.rbf_r> [--json]\n\
+           package <open|edit> ... [--json]       Inspect or patch an existing core .zip, folder, or card core\n\
+           reverse-rbf <src.rbf> <dest.rbf_r> [--known-hash sha256] [--json]\n\
+           verify-bitstream <source> [<target.rbf_r> | --card root --core-id id] [--json]\n\
            convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch] [--json]\n\
            decode-bin <src.bin> <dest.png> [--json]\n\
            lint <package.zip|core-dir> [--json]\n\
-           check-card <card-root> [--json]\n\
-           quartus-report <dir> [--summary] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]\n\
-           quartus-compare <baseline-dir> <candidate-dir> [--max-ram-diffs N] [--include-unchanged-rams] [--json]\n\
+           quartus-report [<dir>] [--map-rpt p] [--fit-rpt p] [--sta-rpt p] [--summary] [--ram-warnings] [--all-ram-warnings] [--json]\n\
+           quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]\n\
+           quartus-fit <config|start|status|cancel|wait|pull|run> ... [--json]\n\
+           card <list|check|install-plan|install|eject|role> ... [--json]\n\
+           check-card <card-root> [--core-id id] [--only-issues] [--json]\n\
            report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]\n\
-           settings <interact_persist.json> [--json]\n\
+           settings <interact_persist.json> [--mode settings|check_summary] [--json]\n\
            screenshots <card-root> [--json]\n\
            role <card-root> [real|test] [--json]\n\
            diag <card-root> [dest-dir] [--limit N] [--json]\n\
-           validate-submit <owner/repo> [--title NAME] [--asset-filter REGEX] [--content-path PATH] [--json]"
+           validate-submit <owner/repo> [--title NAME] [--asset-filter REGEX] [--content-path PATH] [--json]\n\
+           submit <owner/repo> [--title NAME] [--asset-filter REGEX] [--content-path PATH] --confirm [--json]\n\
+           skill <list|status|sync|search|read|learn|queue|validate|queue-remove|submit-pr> ... [--json]\n\
+           --version | -V | version [--json]    Print apdt CLI version and build info\n\
+         \n\
+         Tip: run `apdt <command> --help` for subcommand usage and flags (e.g. `apdt quartus-fit --help`)."
     );
 }
 
@@ -1048,26 +1282,57 @@ fn dispatch() -> Result<(), String> {
         help();
         return Ok(());
     }
+    if matches!(raw[0].as_str(), "--version" | "-V" | "version") {
+        let ver = env!("CARGO_PKG_VERSION");
+        let sha = option_env!("APDT_GIT_SHA").unwrap_or("unknown");
+        let build_time = option_env!("APDT_BUILD_TIME").unwrap_or("unknown");
+        let json = flag(&raw[1..], "--json");
+        return emit(
+            json,
+            &json!({
+                "name": "apdt",
+                "version": ver,
+                "git_sha": sha,
+                "build_time": build_time,
+            }),
+            || {
+                if sha != "unknown" && !sha.is_empty() {
+                    format!("apdt {ver} ({sha}, built {build_time})")
+                } else {
+                    format!("apdt {ver} (built {build_time})")
+                }
+            },
+        );
+    }
     let cmd = raw[0].as_str();
     let rest = &raw[1..];
     let json = flag(rest, "--json");
     match cmd {
+        "tools" => parity::run_tools(json),
+        "call" => parity::run_call(rest, json),
         "mcp" => run_mcp(rest),
         "auth" => run_auth(rest, json),
+        "build" => parity::run_build(rest, json),
         "scaffold" => run_scaffold(rest, json),
+        "package" => parity::run_package(rest, json),
         "reverse-rbf" => run_reverse_rbf(rest, json),
+        "verify-bitstream" => parity::run_verify_bitstream(rest, json),
         "convert-image" => run_convert_image(rest, json),
         "decode-bin" => run_decode_bin(rest, json),
         "lint" => run_lint(rest, json),
-        "check-card" => run_check_card(rest, json),
+        "card" => parity::run_card(rest, json),
+        "check-card" => parity::run_check_card_parity(rest, json),
         "quartus-report" => run_quartus_report(rest, json),
         "quartus-compare" => run_quartus_compare(rest, json),
+        "quartus-fit" => parity::run_quartus_fit(rest, json),
         "report-code" => run_report_code(rest, json),
         "settings" => run_settings(rest, json),
         "screenshots" => run_screenshots(rest, json),
         "role" => run_role(rest, json),
         "diag" => run_diag(rest, json),
         "validate-submit" => run_validate_submit(rest, json),
+        "submit" => parity::run_submit(rest, json),
+        "skill" => parity::run_skill(rest, json),
         other => Err(format!("unknown command '{other}' (run `apdt --help`)")),
     }
 }

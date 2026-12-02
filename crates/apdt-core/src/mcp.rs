@@ -13,6 +13,9 @@ use crate::{
     image_convert::{self, ImageSlot},
     inspect_card, menu_symptoms, openfpga_submit,
     package_editor::{self, PackagePatch, ScaffoldSpec},
+    quartus_fit::{
+        self, FitStatusInput, PullFitInput, StartFitInput, SystemSshTransport, VmConfigInput,
+    },
     quartus_report::{self, QuartusCompareInput, QuartusReportInput},
     skill_kb::{self, LearningDraft, LearningKind},
     taud, tpg,
@@ -136,6 +139,8 @@ fn parse_quartus_report_input(args: &Value) -> Result<QuartusReportInput, TauErr
         max_warnings: opt_usize(args, "max_warnings")?,
         max_ram_blocks: opt_usize(args, "max_ram_blocks")?,
         include_clocks: opt_bool(args, "include_clocks"),
+        include_ram_warnings: opt_bool(args, "include_ram_warnings"),
+        include_all_ram_warnings: opt_bool(args, "include_all_ram_warnings"),
     })
 }
 
@@ -560,7 +565,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_quartus_report",
-            "Parse Quartus Prime .map.rpt / .fit.rpt / .sta.rpt reports for Cyclone V 5CEBA4F23C8 (ALMs, M10K, MLAB, DSP, PLLs, per-instance Fitter RAM Summary, 4-corner setup/hold/recovery/removal/Fmax timing, capped unconstrained paths, and SDC warnings). Set `summary: true` for compact output without verbose warning/unconstrained/per-clock lists.",
+            "Parse Quartus Prime .map.rpt / .fit.rpt / .sta.rpt reports for Cyclone V 5CEBA4F23C8 (ALMs, M10K, MLAB, DSP, PLLs, per-instance Fitter RAM Summary, 4-corner setup/hold/recovery/removal/Fmax timing with worst corner labels, capped unconstrained paths, and SDC/RAM-inference warnings). Set `summary: true` for compact output without verbose warning/unconstrained/per-clock/RAM lists.",
             json!({
                 "type": "object",
                 "properties": {
@@ -568,11 +573,13 @@ pub fn list_tools() -> Vec<Value> {
                     "map_rpt": { "type": "string", "description": "Explicit .map.rpt path." },
                     "fit_rpt": { "type": "string", "description": "Explicit .fit.rpt path." },
                     "sta_rpt": { "type": "string", "description": "Explicit .sta.rpt path." },
-                    "summary": { "type": "boolean", "description": "Compact mode (defaults to false). When true, sets max_unconstrained=0, max_warnings=0, include_clocks=false, max_ram_blocks=15 while still returning exact total counts." },
+                    "summary": { "type": "boolean", "description": "Compact mode (defaults to false). When true, sets max_unconstrained=0, max_warnings=0, max_ram_blocks=0, include_clocks=false while still returning exact total counts and worst corner labels." },
                     "max_unconstrained": { "type": "integer", "minimum": 0, "description": "Cap on returned unconstrained_paths (defaults to 20, or 0 in summary mode). unconstrained_paths_total still reports full count." },
-                    "max_warnings": { "type": "integer", "minimum": 0, "description": "Cap on returned sdc_warnings and critical_warnings (defaults to 25, or 0 in summary mode)." },
-                    "max_ram_blocks": { "type": "integer", "minimum": 0, "description": "Cap on returned ram_blocks sorted by M10K/bits (defaults to 40, or 15 in summary mode)." },
-                    "include_clocks": { "type": "boolean", "description": "Include per-clock setup/hold/Fmax arrays inside each corner (defaults to true, or false in summary mode)." }
+                    "max_warnings": { "type": "integer", "minimum": 0, "description": "Cap on returned sdc_warnings, critical_warnings, and ram_warnings (defaults to 25, or 0 in summary mode)." },
+                    "max_ram_blocks": { "type": "integer", "minimum": 0, "description": "Cap on returned ram_blocks sorted by M10K/bits (defaults to 40, or 0 in summary mode)." },
+                    "include_clocks": { "type": "boolean", "description": "Include per-clock setup/hold/Fmax arrays inside each corner (defaults to true, or false in summary mode)." },
+                    "include_ram_warnings": { "type": "boolean", "description": "Include grouped actionable RAM/MLAB inference warnings from .map.rpt/.fit.rpt even when summary=true (suppressing 'synthesized away' noise)." },
+                    "include_all_ram_warnings": { "type": "boolean", "description": "Include all RAM/MLAB warnings including suppressed 'synthesized away' node noise without truncation." }
                 }
             }),
             ToolHints::read_only("Analyze Quartus Reports"),
@@ -610,6 +617,99 @@ pub fn list_tools() -> Vec<Value> {
                 }
             }),
             ToolHints::read_only("Compare Two Quartus Fits"),
+        ),
+        tool_def(
+            "pocket_quartus_fit_config",
+            "Read, update, or probe the saved SSH Linux VM (e.g. UTM) configuration used for remote Quartus fits (host, port, identity_file, remote_base_dir, quartus_bin_dir, lock_file, jobs_dir).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "SSH destination such as user@utm-linux or SSH config host alias." },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string", "description": "Optional SSH private key path." },
+                    "remote_base_dir": { "type": "string", "description": "Remote parent directory on the VM where project directories are synced." },
+                    "quartus_bin_dir": { "type": "string", "description": "Optional Quartus bin directory on the VM (auto-discovered if omitted)." },
+                    "lock_file": { "type": "string", "description": "Shared VM flock lock path (default /tmp/apdt-quartus-fit.lock)." },
+                    "jobs_dir": { "type": "string", "description": "Remote detached job state directory (default /tmp/apdt-quartus-jobs)." },
+                    "sync_excludes": { "type": "array", "items": { "type": "string" } },
+                    "clear": { "type": "boolean", "description": "Delete saved VM configuration." },
+                    "test": { "type": "boolean", "description": "Run a fast non-blocking SSH probe to verify flock, rsync, and quartus_sh availability." }
+                }
+            }),
+            ToolHints::write("Configure SSH Quartus VM", true),
+        ),
+        tool_def(
+            "pocket_quartus_fit_start",
+            "Sync project sources over rsync (if local_src is given) and start a disconnect-proof (setsid/nohup + SIGHUP-immune), flock-queued Quartus compile job on the configured SSH Linux VM. Survives local shell or SSH close and returns immediately with job_id.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string", "description": "Optional SSH host override." },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "local_src": { "type": "string", "description": "Local project directory to rsync up before queuing the fit." },
+                    "remote_dir": { "type": "string", "description": "Target project directory on the VM (defaults to <remote_base_dir>/<project_name>)." },
+                    "project": { "type": "string", "description": "Quartus .qpf project name/path relative to remote_dir (runs quartus_sh --flow compile)." },
+                    "revision": { "type": "string", "description": "Optional Quartus revision (-c <revision>)." },
+                    "command": { "type": "string", "description": "Custom shell command to execute inside remote_dir under the flock lock (instead of quartus_sh --flow compile)." },
+                    "label": { "type": "string", "description": "Optional tag embedded in job_id and lock holder metadata." },
+                    "skip_sync": { "type": "boolean", "description": "Skip rsync upload even if local_src is provided." },
+                    "extra_excludes": { "type": "array", "items": { "type": "string" } },
+                    "if_busy": { "type": "string", "enum": ["queue", "refuse"], "description": "Behavior when VM flock lock or an external quartus_* process is running: 'queue' (default, waits in flock + external process loop) or 'refuse' (fails fast before syncing)." },
+                    "virtual_pins": { "type": "boolean", "description": "Inject VIRTUAL_PIN ON -to * into the target .qsf before running Quartus (default false)." },
+                    "top_entity": { "type": "string", "description": "Set TOP_LEVEL_ENTITY (and bootstrap Cyclone V 5CEBA4F23C8 .qpf/.qsf if missing, auto-discovering .sv/.v/.sdc unless verilog_files/sdc_files are given) before compiling." },
+                    "seed": { "type": "integer", "minimum": 1, "description": "Set QSF global assignment SEED (>= 1) for deterministic seed sweeps before compiling." },
+                    "optimization_mode": { "type": "string", "description": "Set QSF global assignment OPTIMIZATION_MODE (e.g. 'HIGH PERFORMANCE EFFORT', 'AGGRESSIVE PERFORMANCE', 'BALANCED')." },
+                    "global_assignments": { "type": "array", "items": { "type": "string" }, "description": "Additional QSF global assignments in KEY=VALUE form (e.g. 'NUM_PARALLEL_PROCESSORS=ALL')." },
+                    "verilog_files": { "type": "array", "items": { "type": "string" }, "description": "Explicit relative .v/.sv paths inside remote_dir to register in the target .qsf (instead of *.v/*.sv auto-discovery when bootstrapping)." },
+                    "sdc_files": { "type": "array", "items": { "type": "string" }, "description": "Explicit relative .sdc constraint paths inside remote_dir to register in the target .qsf." },
+                    "sanitize_identifiers": { "type": "boolean", "description": "Rewrite Clash IEEE-1364 escaped identifiers (\\foo.bar ) inside VM copies of .v/.sv files before compiling while preserving strings and comments (default false)." }
+                }
+            }),
+            ToolHints {
+                title: "Start Queued VM Quartus Fit",
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+            },
+        ),
+        tool_def(
+            "pocket_quartus_fit_status",
+            "Check live queue/lock status, PID liveness, log tail, or cancel a detached SSH Quartus fit job (pass job_id for a single job, or omit job_id to list recent VM jobs and lock holder).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "job_id": { "type": "string", "description": "Job ID returned by pocket_quartus_fit_start (omit to list recent jobs & lock status)." },
+                    "tail_lines": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Trailing lines of fit.log to return (default 40)." },
+                    "cancel": { "type": "boolean", "description": "Send SIGTERM to the queued/running job and mark it canceled (default false)." }
+                }
+            }),
+            ToolHints::read_only("Check VM Quartus Fit Status"),
+        ),
+        tool_def(
+            "pocket_quartus_fit_pull",
+            "Pull .map.rpt/.fit.rpt/.sta.rpt (and optionally .rbf) from a finished SSH VM job into local_out_dir, and automatically parse Quartus resource/timing/RAM summaries (and compare against baseline_dir if provided).",
+            json!({
+                "type": "object",
+                "required": ["local_out_dir"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "job_id": { "type": "string", "description": "Job ID whose remote_dir should be pulled." },
+                    "remote_dir": { "type": "string", "description": "Explicit remote project directory (alternative to job_id)." },
+                    "remote_output_subdir": { "type": "string", "description": "Output directory inside remote_dir (default 'output_files')." },
+                    "local_out_dir": { "type": "string", "description": "Local destination directory where reports/.rbf are written." },
+                    "include_rbf": { "type": "boolean", "description": "Also pull *.rbf bitstream files alongside .rpt reports (default false)." },
+                    "baseline_dir": { "type": "string", "description": "Optional baseline Quartus report directory to diff automatically via quartus_report::compare." },
+                    "summary": { "type": "boolean", "description": "Use compact summary mode for auto-parsed report (default true)." }
+                }
+            }),
+            ToolHints::write("Pull & Analyze VM Fit Outputs", true),
         ),
         tool_def(
             "pocket_verify_bitstream",
@@ -1539,6 +1639,97 @@ fn call_tool_inner(
             })?;
             json_tool_ok(&cmp)
         }
+        "pocket_quartus_fit_config" => {
+            let input = VmConfigInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                remote_base_dir: opt_str(args, "remote_base_dir").map(str::to_string),
+                quartus_bin_dir: opt_str(args, "quartus_bin_dir").map(str::to_string),
+                lock_file: opt_str(args, "lock_file").map(str::to_string),
+                jobs_dir: opt_str(args, "jobs_dir").map(str::to_string),
+                sync_excludes: args
+                    .get("sync_excludes")
+                    .map(|_| str_vec(args, "sync_excludes")),
+                clear: opt_bool(args, "clear").unwrap_or(false),
+                test: opt_bool(args, "test").unwrap_or(false),
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::configure_vm(&SystemSshTransport, &cfg_dir, &input)?;
+            json_tool_ok(&res)
+        }
+        "pocket_quartus_fit_start" => {
+            let input = StartFitInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                local_src: opt_str(args, "local_src").map(str::to_string),
+                remote_dir: opt_str(args, "remote_dir").map(str::to_string),
+                project: opt_str(args, "project").map(str::to_string),
+                revision: opt_str(args, "revision").map(str::to_string),
+                command: opt_str(args, "command").map(str::to_string),
+                label: opt_str(args, "label").map(str::to_string),
+                skip_sync: opt_bool(args, "skip_sync").unwrap_or(false),
+                extra_excludes: str_vec(args, "extra_excludes"),
+                if_busy: opt_str(args, "if_busy").map(str::to_string),
+                virtual_pins: opt_bool(args, "virtual_pins").unwrap_or(false),
+                top_entity: opt_str(args, "top_entity").map(str::to_string),
+                seed: args
+                    .get("seed")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+                optimization_mode: opt_str(args, "optimization_mode").map(str::to_string),
+                global_assignments: str_vec(args, "global_assignments"),
+                verilog_files: str_vec(args, "verilog_files"),
+                sdc_files: str_vec(args, "sdc_files"),
+                sanitize_identifiers: opt_bool(args, "sanitize_identifiers").unwrap_or(false),
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::start_fit(&SystemSshTransport, &cfg_dir, &input)?;
+            json_tool_ok(&res)
+        }
+        "pocket_quartus_fit_status" => {
+            let input = FitStatusInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                job_id: opt_str(args, "job_id").map(str::to_string),
+                tail_lines: opt_usize(args, "tail_lines")?,
+                cancel: opt_bool(args, "cancel").unwrap_or(false),
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &input)?;
+            json_tool_ok(&res)
+        }
+        "pocket_quartus_fit_pull" => {
+            let input = PullFitInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                job_id: opt_str(args, "job_id").map(str::to_string),
+                remote_dir: opt_str(args, "remote_dir").map(str::to_string),
+                remote_output_subdir: opt_str(args, "remote_output_subdir").map(str::to_string),
+                local_out_dir: req_str(args, "local_out_dir")?.to_string(),
+                include_rbf: opt_bool(args, "include_rbf").unwrap_or(false),
+                baseline_dir: opt_str(args, "baseline_dir").map(str::to_string),
+                summary: opt_bool(args, "summary"),
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::pull_fit(&SystemSshTransport, &cfg_dir, &input)?;
+            json_tool_ok(&res)
+        }
         "pocket_verify_bitstream" => {
             let src_path = Path::new(req_str(args, "source_path")?);
             if !src_path.is_file() {
@@ -2221,6 +2412,22 @@ fn call_tool_inner(
             format!("unknown MCP tool '{other}'"),
         )),
     }
+}
+
+/// Executes an MCP tool by name and returns its unwrapped JSON payload (`structuredContent`).
+///
+/// Shares the exact same validation, TCC guards, and host callbacks as `tools/call`
+/// so CLI subcommands and `apdt call` stay in strict 1:1 parity with MCP.
+pub fn invoke_tool_json(
+    name: &str,
+    args: &Value,
+    callbacks: Option<&McpCallbacks>,
+) -> Result<Value, TauError> {
+    let envelope = call_tool_inner(name, args, callbacks)?;
+    Ok(envelope
+        .get("structuredContent")
+        .cloned()
+        .unwrap_or(envelope))
 }
 
 fn rpc_ok(id: Value, result: Value) -> Value {

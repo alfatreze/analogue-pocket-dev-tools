@@ -1,6 +1,6 @@
 # `apdt` CLI & MCP Server Reference
 
-Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.2.3`).
+Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.3.0`).
 
 > [!TIP]
 > Most `apdt` CLI subcommands accept `--json` for machine-readable output, and the MCP server exposes the exact same underlying `apdt-core` engine over **Streamable HTTP** (`127.0.0.1:41737/mcp`) and **stdio** (`apdt mcp`).
@@ -8,16 +8,16 @@ Complete developer reference for the **`apdt`** command-line interface and the b
 ## Table of Contents
 
 - [1. `apdt` CLI Reference](#1-apdt-cli-reference)
-  - [Global Behavior & Environment Variables](#global-behavior--environment-variables)
-  - [Server & GitHub Auth Commands](#server--github-auth-commands)
-  - [Core Authoring & Image Commands](#core-authoring--image-commands)
-  - [SD Card, Diagnostics & Submission Commands](#sd-card-diagnostics--submission-commands)
+  - [Global Behavior, Parity & Environment Variables](#global-behavior-parity--environment-variables)
+  - [Discovery, Generic Tool Calls & Server/Auth Commands](#discovery-generic-tool-calls--serverauth-commands)
+  - [Core Building, Packaging & Image Commands](#core-building-packaging--image-commands)
+  - [SD Card, Diagnostics, Submission & Skill KB Commands](#sd-card-diagnostics-submission--skill-kb-commands)
 - [2. MCP Architecture, Transports & Security](#2-mcp-architecture-transports--security)
   - [Protocol Versions & Capabilities](#protocol-versions--capabilities)
   - [HTTP Endpoints & Limits](#http-endpoints--limits)
   - [Origin Security, Sessions & LAN Bearer Auth](#origin-security-sessions--lan-bearer-auth)
   - [Client Configuration Matrix](#client-configuration-matrix)
-- [3. MCP Tools Reference (35 Tools)](#3-mcp-tools-reference-35-tools)
+- [3. MCP Tools Reference (39 Tools)](#3-mcp-tools-reference-39-tools)
   - [Shared Object Schemas](#shared-object-schemas)
   - [Core Building & Quartus Analysis](#core-building--quartus-analysis)
   - [Package Authoring & Linting](#package-authoring--linting)
@@ -38,22 +38,34 @@ Complete developer reference for the **`apdt`** command-line interface and the b
 
 ## 1. `apdt` CLI Reference
 
-### Global Behavior & Environment Variables
+### Global Behavior, Parity & Environment Variables
 
 - **Binary:** `apdt` (Unix) / `apdt.exe` (Windows), packaged separately in release archives or built with `cargo build --release --package apdt-cli`.
+- **1:1 MCP Parity Invariant:** Every one of the **39 MCP tools** has a dedicated first-class CLI command **and** can also be invoked generically via `apdt call <tool> [<json>|--args-file <path>|-]`. Parity between `mcp::list_tools()` and the CLI is enforced automatically in CI by `cli_and_mcp_stay_in_strict_1_to_1_parity`. Run `apdt tools` (`--json`) to inspect the full live mapping.
 - **Exit codes:** `0` on success; `1` on validation, I/O, network, or refusal error (diagnostic written as `error: <message>` to `stderr`).
-- **`--json` flag:** Supported on all subcommands except `mcp`. Emits pretty-printed JSON to `stdout` instead of human-readable text.
-- **`--help` / `-h` / `help`:** Prints CLI command summary and exits `0`.
+- **`--json` flag:** Supported on all subcommands except `mcp`. Emits pretty-printed JSON to `stdout` instead of human-readable text. (`apdt call` always emits pretty JSON.)
+- **`--help` / `-h` / `help`:** Prints CLI command summary (or subcommand usage when passed after any command/subcommand, e.g. `apdt quartus-fit --help`) and exits `0`.
+- **`--version` / `-V` / `version [--json]`:** Prints the `apdt` CLI version alongside build git SHA and UTC build timestamp (`git_sha`, `build_time`) and exits `0`.
 
 | Variable | Used By | Purpose |
 | --- | --- | --- |
-| `APDT_CONFIG_DIR` | `apdt auth`, `apdt mcp` | Overrides the config directory storing `github_auth.json`, `github_oauth_config.json`, and skills cache. Defaults to the platform config directory (`com.alfatreze.analogue-pocket-dev-tools`). |
+| `APDT_CONFIG_DIR` | `apdt auth`, `apdt mcp`, `apdt skill`, `apdt submit` | Overrides the config directory storing `github_auth.json`, `github_oauth_config.json`, and skills cache. Defaults to the platform config directory (`com.alfatreze.analogue-pocket-dev-tools`). |
+| `APDT_SKILL_DIR` | `apdt skill`, `apdt mcp` | Overrides the active `analogue-pocket-dev` skill root directory. |
 | `APDT_GITHUB_OAUTH_CLIENT_ID` | `apdt auth` | GitHub OAuth App Client ID for Device Flow login when `--client-id` is not passed and no saved client ID exists. |
 | `APDT_MCP_TOKEN` | `apdt mcp --http` | Bearer token used to protect the HTTP server when `--token` is not passed. |
 
 ---
 
-### Server & GitHub Auth Commands
+### Discovery, Generic Tool Calls & Server/Auth Commands
+
+#### `apdt tools` & `apdt call`
+
+Inspect the live 1:1 MCP↔CLI tool matrix or invoke any MCP tool directly by name with JSON arguments (file, inline JSON, or `-` for stdin).
+
+```bash
+apdt tools [--json]
+apdt call <mcp-tool-name> [<json> | --args <json> | --args-file <path> | -]
+```
 
 #### `apdt mcp`
 
@@ -94,7 +106,26 @@ apdt auth logout [--json]
 
 ---
 
-### Core Authoring & Image Commands
+### Core Building, Packaging & Image Commands
+
+#### `apdt build`
+
+Dry-run a core build (`pocket_plan_build`), compile/assemble an installable core `.zip` + `.build.json` (`pocket_build_core`), or scan existing build series (`pocket_builds_list`).
+
+```bash
+apdt build plan [<spec.json|json|->] [--rbf <raw.rbf> --template <zip|dir|card> [--core-id <id>] --shortname <S> --version <V> [--date YYYY-MM-DD] [--description <D>] [--icon <png>]] [--known-hash <sha256>...] [--json]
+apdt build run  [<spec.json|json|->] <out-dir> [--rbf <raw.rbf> --template <zip|dir|card> [--core-id <id>] --shortname <S> --version <V> [--date YYYY-MM-DD] ...] [--json]
+apdt build list <builds-dir> [--suggest-next <from>] [--field core_id|shortname|version|file] [--json]
+```
+
+#### `apdt package`
+
+Inspect (`pocket_package_open`) or patch-and-save (`pocket_package_edit_save`) an existing core `.zip`, unpacked folder, or installed SD-card core.
+
+```bash
+apdt package open <zip|dir|card-root> [--core-id <id>] [--previews] [--json]
+apdt package edit <zip|dir|card-root> <dest.zip> --edits <patch.json|inline-json|-> [--core-id <id>] [--json]
+```
 
 #### `apdt scaffold`
 
@@ -116,15 +147,14 @@ apdt scaffold <dest-dir-or-zip> --author <author> --shortname <name> --platform 
 | `--icon` | none | Host PNG/JPEG encoded to `Cores/<id>/icon.bin` (`36×36`, `contain`). |
 | `--banner` | none | Host PNG/JPEG encoded to `Platforms/_images/<id>.bin` (`521×165`, `contain`). |
 
-#### `apdt reverse-rbf`
+#### `apdt reverse-rbf` & `apdt verify-bitstream`
 
-Bit-reverse a raw Quartus `.rbf` bitstream byte-by-byte into an Analogue Pocket `.rbf_r` file, rejecting empty/blank files, `.sof`/`.pof`, or already-reversed `.rbf_r` inputs.
+Bit-reverse a raw Quartus `.rbf` bitstream byte-by-byte into an Analogue Pocket `.rbf_r` file (rejecting empty/blank files, `.sof`/`.pof`, already-reversed `.rbf_r`, or optional `--known-hash` converted SHAs), and verify target/installed bitstreams against raw `.rbf`, `.rbf_r`, or `.build.json` hashes.
 
 ```bash
-apdt reverse-rbf <src.rbf> <dest.rbf_r> [--json]
+apdt reverse-rbf <src.rbf> <dest.rbf_r> [--known-hash <sha256>...] [--json]
+apdt verify-bitstream <source.rbf|.rbf_r|.build.json> [<target.rbf_r> | --card <root> --core-id <id> [--bitstream <name>]] [--json]
 ```
-
-JSON output includes `src`, `dest`, `bytes`, `raw_sha256`, and `converted_sha256`.
 
 #### `apdt convert-image` & `apdt decode-bin`
 
@@ -150,23 +180,43 @@ apdt lint <package.zip|core-dir> [--json]
 
 #### `apdt quartus-report` & `apdt quartus-compare`
 
-Analyze Quartus Prime `.map.rpt` / `.fit.rpt` / `.sta.rpt` reports against Analogue Pocket Cyclone V (`5CEBA4F23C8`) resource & timing budgets, or compare two report directories side by side (including per-instance `Fitter RAM Summary` M10K deltas).
+Analyze Quartus Prime `.map.rpt` / `.fit.rpt` / `.sta.rpt` reports against Analogue Pocket Cyclone V (`5CEBA4F23C8`) resource & timing budgets (including worst-corner/clock slack labels, Registers, MLAB bits, and actionable `.map.rpt` RAM/MLAB inference diagnostics grouped by message ID with uninferred/conversion messages first and benign `Inferred ... megafunction` Info lines + `"synthesized away"` noise suppressed by default), or compare two report directories side by side (normalizing transient auto-generated Quartus RAM hashes, sequential suffixes, renamed module prefixes, Clash numeric suffixes, and renumbered RAM instance chains/dimensions via `"renamed"` entries when diffing `Fitter RAM Summary` M10K/MLAB deltas). Use `--json --summary` for compact scriptable output (`ram_blocks` omitted by default unless `--max-ram-blocks` is passed), add `--ram-warnings` to include grouped actionable RAM & MLAB warnings even in `--summary` mode, `--all-ram-warnings` to include suppressed benign Info and `"synthesized away"` messages too, or `--entries` on `quartus-compare` to print per-RAM deltas and renames in plain text without parsing JSON.
 
 ```bash
-apdt quartus-report <dir> [--summary] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
-apdt quartus-compare <baseline-dir> <candidate-dir> [--max-ram-diffs N] [--include-unchanged-rams] [--json]
+apdt quartus-report [<dir>] [--map-rpt <file>] [--fit-rpt <file>] [--sta-rpt <file>] [--summary] [--ram-warnings] [--all-ram-warnings] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
+apdt quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]
+```
+
+#### `apdt quartus-fit`
+
+Disconnect-proof remote Quartus fit orchestrator for any SSH-accessible Linux VM (including UTM Linux guests running Quartus). Uses `rsync` for source sync, detects both active `flock` holds and external manual `quartus_*` processes (`--if-busy queue|refuse`), reports live VM resource telemetry (`resources` CPU/load, RAM, disk, and folder usage) and per-process owner attribution (`active_processes` distinguishing `apdt` vs `external` jobs) in `quartus-fit status`, detaches each job on the VM via `setsid` + `nohup` (`trap '' HUP`) so `--if-busy queue` keeps waiting/running even if SSH drops or the local shell closes, optionally injects `VIRTUAL_PIN ON` (`--virtual-pins`), sets `--top`, `--seed`, `--optimization-mode`, repeatable `--set-global KEY=VALUE`, explicit `--verilog` / `--sdc`, and sanitizes Clash IEEE-1364 escaped identifiers on VM copies (`--sanitize-identifiers`). Run `apdt quartus-fit --help` or `apdt quartus-fit <subcommand> --help` for full syntax.
+
+```bash
+apdt quartus-fit config [--host <user@vm>] [--port <n>] [--identity <key>] [--remote-base <dir>] [--quartus-bin <dir>] [--test] [--json]
+apdt quartus-fit start  [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>) [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]... [--verilog <file>]... [--sdc <file>]... [--sanitize-identifiers] [--if-busy queue|refuse] [--label <tag>] [--skip-sync] [--json]
+apdt quartus-fit status [<job-id>] [--tail N] [--cancel] [--json]
+apdt quartus-fit cancel <job-id> [--json]
+apdt quartus-fit wait   <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]
+apdt quartus-fit pull   (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]
+apdt quartus-fit run    [all `start` options] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]
 ```
 
 ---
 
-### SD Card, Diagnostics & Submission Commands
+### SD Card, Diagnostics, Submission & Skill KB Commands
 
-#### `apdt check-card`
+#### `apdt card` & `apdt check-card`
 
-Inspect every installed core under `<card-root>/Cores/` and report per-core lint errors, warnings, and notes.
+Discover mounted Pocket SD cards (`list`), check installed cores (`check` / `check-card`), plan safe installations (`install-plan`), execute SHA-256-verified card writes (`install`), safely eject removable volumes (`eject`), or manage `.omega-role` safeguards (`role`).
 
 ```bash
-apdt check-card <card-root> [--json]
+apdt card list [--json]
+apdt card check <card-root> [--core-id <id>] [--only-issues] [--json]
+apdt check-card <card-root> [--core-id <id>] [--only-issues] [--json]
+apdt card install-plan <package.zip> <card-root> [--json]
+apdt card install <package.zip> <card-root> --token <confirmation_token> --confirm [--backup-dir <dir>] [--json]
+apdt card eject <card-root> --confirm [--json]
+apdt card role <card-root> [real|test] [--json]
 ```
 
 #### `apdt report-code`
@@ -181,10 +231,10 @@ apdt report-code --code 'XXXXXX-...' [--json]
 
 #### `apdt settings` *(Tau-specific)*
 
-Parse `interact_persist.json` into saved setting variables (`id`, `kind`, `value`) plus an optional Tau Alpha check summary block when present.
+Parse `interact_persist.json` into saved setting variables (`id`, `kind`, `value`) plus an optional Tau Alpha check summary block when present (or pass `--mode check_summary` to match `pocket_read_persisted_settings`).
 
 ```bash
-apdt settings <interact_persist.json> [--json]
+apdt settings <interact_persist.json> [--mode settings|check_summary] [--json]
 ```
 
 #### `apdt screenshots`
@@ -211,12 +261,30 @@ Collect card metadata, firmware/index telemetry, and recent screenshots; prints 
 apdt diag <card-root> [dest-dir] [--limit <usize>] [--json]
 ```
 
-#### `apdt validate-submit`
+#### `apdt validate-submit` & `apdt submit`
 
-Validate a GitHub repository (`owner/repo` or full GitHub URL) and render the exact `[New Core]` issue title, markdown body, and prefilled GitHub browser URL for `openfpga-library/analogue-pocket` (without posting).
+Validate a GitHub repository (`owner/repo` or full GitHub URL) and render the exact `[New Core]` issue title, markdown body, and prefilled GitHub browser URL for `openfpga-library/analogue-pocket` (`validate-submit`), or post the issue directly with `--confirm` (`submit`).
 
 ```bash
 apdt validate-submit <owner/repo|url> [--title <name>] [--asset-filter <regex>] [--content-path <path>] [--json]
+apdt submit          <owner/repo|url> [--title <name>] [--asset-filter <regex>] [--content-path <path>] --confirm [--json]
+```
+
+#### `apdt skill`
+
+Full CLI interface for the bundled & GitHub-synced `analogue-pocket-dev` skill, evidence-graded Knowledge Base, and leak-guarded `/learn` workflow:
+
+```bash
+apdt skill list         [--kind all|skill|reference|kb] [--prefix <p>] [--status <s>] [--limit N] [--json]
+apdt skill status       [--check-upstream] [--json]
+apdt skill sync         [--force] [--check-only] [--json]
+apdt skill search       <query> [--status <s>] [--limit N] [--json]
+apdt skill read         <target> [--json]
+apdt skill learn        (--file <draft.json|json|-> | --kind <new_entry|evidence_update> --evidence <text> [--title <t>] [--target-kb-id <KB-NNN>] [--title-contains <s>] [--status <s>] [--confidence <c>] [--tags a,b] [--applies-to <s>] [--claim <s>] [--how-to-validate <s>] [--sources a,b] [--local-only] [--project-note <s>] [--private-patterns a,b]) [--json]
+apdt skill queue        [--filter all|public|local_only|submitted] [--preview] [--json]
+apdt skill validate     (<id> | --file <draft.json|json|->) [--private-patterns a,b] [--json]
+apdt skill queue-remove <id> --confirm [--json]
+apdt skill submit-pr    <id> --confirm [--json]
 ```
 
 ---
@@ -337,7 +405,7 @@ One-click configuration in the **MCP & Skill** tab writes the native JSON format
 
 ---
 
-## 3. MCP Tools Reference (35 Tools)
+## 3. MCP Tools Reference (39 Tools)
 
 Every tool exposes flat, strictly typed JSON Schema (`object`/`string`/`integer`/`boolean`/`array`/`enum`, with **no** `oneOf`, `const`, or union type arrays) and standard MCP `annotations`:
 
@@ -390,8 +458,12 @@ All fields optional; omitted fields stay untouched:
 | `pocket_reverse_bitstream` | **W/Idem** | `src_rbf`, `dest_rbf_r` | `known_converted_sha256s` (`string[]`). Validates raw `.rbf` (refuses blank, `.sof`, `.pof`, `.rbf_r`, or hashes in `known_converted_sha256s`) and writes bit-reversed `.rbf_r`. |
 | `pocket_plan_build` | **RO** | `spec` (`BuildSpec`) | `known_converted_sha256s`. Dry-runs core assembly, returning file manifest, SHA-256s, and lint findings without writing output files. |
 | `pocket_build_core` | **W** | `spec` (`BuildSpec`), `out_dir` | Writes `<core_id>_<version>.zip` and `.build.json` into `out_dir`. Refuses if `core_lint` reports any errors or bitstream matches known converted hashes in `out_dir`. |
-| `pocket_quartus_report` | **RO** | *(at least one of)* | `dir` (searches `dir` & `dir/output_files`, picking latest-mtime per suffix), `map_rpt`, `fit_rpt`, `sta_rpt`, plus `summary` (`boolean`, default `false`), `max_unconstrained` (`integer`, default `20` / `0` in summary), `max_warnings` (`integer`, default `25` / `0` in summary), `max_ram_blocks` (`integer`, default `40` / `15` in summary), `include_clocks` (`boolean`, default `true` / `false` in summary). Reports ALMs, M10K, MLAB, DSP, PLLs, per-instance Fitter RAM Summary, 4-corner setup/hold/recovery/removal/Fmax slack, capped unconstrained paths (with exact `unconstrained_paths_total`), and ignored SDC filters (`32 MiB` file cap, Latin-1 safe). |
-| `pocket_quartus_compare` | **RO** | `baseline` **or** `baseline_dir`, `candidate` **or** `candidate_dir` | `max_ram_diffs` (`integer`, default `50`), `include_unchanged_rams` (`boolean`, default `false`). Diffs ALMs, registers, M10K, DSP, PLLs, 4-corner worst slacks (marking regressions), critical/SDC warnings, and per-instance Fitter RAM Summary blocks sorted by `\|delta_m10k\|`, plus human-readable `highlights`. |
+| `pocket_quartus_report` | **RO** | *(at least one of)* | `dir` (searches `dir` & `dir/output_files`, picking latest-mtime per suffix), `map_rpt`, `fit_rpt`, `sta_rpt`, plus `summary` (`boolean`, default `false`), `ram_warnings` (`boolean`, default `false` — include grouped RAM/MLAB diagnostics even in `summary` mode), `all_ram_warnings` (`boolean`, default `false` — include suppressed benign `Inferred ... megafunction` Info & `"synthesized away"` noise), `max_unconstrained` (`integer`, default `20` / `0` in summary), `max_warnings` (`integer`, default `25` / `0` in summary), `max_ram_blocks` (`integer`, default `40` / `15` in summary), `include_clocks` (`boolean`, default `true` / `false` in summary). Reports ALMs, registers, M10K, MLAB bits, DSP, PLLs, per-instance Fitter RAM Summary, 4-corner setup/hold/recovery/removal/Fmax slack, capped unconstrained paths (with `unconstrained_paths_total`), and ignored SDC filters (`32 MiB` file cap, Latin-1 safe). |
+| `pocket_quartus_compare` | **RO** | `baseline` **or** `baseline_dir`, `candidate` **or** `candidate_dir` | `max_ram_diffs` (`integer`, default `50`), `include_unchanged_rams` (`boolean`, default `false`). Diffs ALMs, registers, M10K, MLAB bits, DSP, PLLs, 4-corner worst slacks (marking regressions), critical/SDC warnings, and per-instance Fitter RAM Summary blocks (including `renamed_count` / `"renamed"` pairs for renumbered RAM chains) sorted by `\|delta_m10k\|`, plus human-readable `highlights`. |
+| `pocket_quartus_fit_config` | **W/Idem** | *(none)* | `host`, `port`, `identity_file`, `remote_base_dir`, `quartus_bin_dir`, `lock_file`, `jobs_dir`, `sync_excludes`, `clear`, `test`. Reads, saves, clears, or SSH-probes (`flock`, `rsync`, `quartus_sh`) the shared SSH Linux VM configuration (`quartus_vm.json`). |
+| `pocket_quartus_fit_start` | **W** | *(one of `project`, `top_entity`, `command`)* | `host`, `port`, `identity_file`, `local_src`, `remote_dir`, `project`, `revision`, `command`, `label`, `skip_sync`, `extra_excludes`, `if_busy` (`"queue"` \| `"refuse"`), `virtual_pins`, `top_entity`, `seed`, `optimization_mode`, `global_assignments` (`KEY=VALUE[]`), `verilog_files`, `sdc_files`, `sanitize_identifiers`. Syncs sources over `rsync` and launches a detached `flock`-queued job on the VM. |
+| `pocket_quartus_fit_status` | **RO** | *(none)* | `host`, `port`, `identity_file`, `job_id`, `tail_lines`, `cancel`. Checks single-job state (`queued`/`running`/`succeeded`/`failed`/`canceled`/`lost`) + `log_tail`, cancels a job, or lists recent jobs, `lock_holder`, `active_processes` (with OS owner & `apdt`/`external` attribution), and `resources` (CPU cores/load, RAM/swap, disk usage, top folder `du` sizes). |
+| `pocket_quartus_fit_pull` | **W/Idem** | `local_out_dir` (+ `job_id` or `remote_dir`) | `host`, `port`, `identity_file`, `remote_output_subdir`, `include_rbf`, `baseline_dir`, `summary`. Downloads finished `.rpt` reports (and optionally `.rbf`) from the VM and automatically runs `quartus_report::analyze` (plus `compare` if `baseline_dir` is set). |
 | `pocket_verify_bitstream` | **RO** | `source_path` | `target_rbf_r` **or** (`card_root` + `core_id` + optional `bitstream_filename`). `source_path` accepts `.rbf`, `.rbf_r`, or `.build.json`. Compares SHA-256 (`match`, `missing`, `unreversed_raw_on_target`, `mismatch`). Rejects path traversal in `core_id` / `bitstream_filename`. |
 
 ---

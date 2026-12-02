@@ -1,8 +1,8 @@
 # Analogue Pocket Dev Tools
 
-Cross-platform desktop app, `apdt` CLI, and built-in MCP server for authoring, testing, debugging, and publishing **Analogue Pocket** openFPGA cores.
+Cross-platform desktop app, `apdt` CLI, and built-in MCP server for authoring, testing, debugging, building, and publishing **Analogue Pocket** openFPGA cores.
 
-> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **35 MCP tools**.
+> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **39 MCP tools** in strict 1:1 CLI parity.
 
 ## Download & Install
 
@@ -27,11 +27,21 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 
 - **Package Editor:** Open any core `.zip`, unpacked folder, or SD card core. Edit metadata, hardware capabilities (`Dock`, `Analog Out`, `Link Port`, `Sleep`, cartridge adapter), artwork, ecosystem metadata (`updaters.json`, `instance-packager.json`), raw `.rbf` -> `.rbf_r` replacement bitstreams, and config JSON files alongside a live **openFPGA Library** card preview, then save `.zip`, export to Builds, or submit to `openfpga-library/analogue-pocket` from the **Export** tab.
 - **Image Converter:** Convert PNG or JPEG artwork (`contain`, `cover`, `stretch`) into Analogue Pocket 16bpp monochrome `.bin` assets (`Cores/<id>/icon.bin` at `36x36` or `Platforms/_images/<platform>.bin` at `521x165`), batch convert folders, or inspect and export `.bin` files back to PNG.
-- **Builds:** Manage build series, track versions, carry forward assets, and install builds directly to a Pocket SD card with backups.
+- **Builds:** Manage build series, track versions, carry forward assets, and install builds directly to a Pocket SD card with backups and SHA-256 verification.
 - **Check:** Validate packages and installed cores on an SD card before booting on hardware, and diagnose common "not in menu" issues.
-- **Diagnostics:** Scan `/System/Logs` and `/Memories/Screenshots`, decode `TAUD1` QR / `TPG` test reports, inspect `interact_persist.json`, export offline diagnostic `.zip` bundles, and mark cards as Real or Test (`.omega-role`).
-- **MCP & Skill:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) plus the bundled `analogue-pocket-dev` skill and knowledge base (`http://127.0.0.1:41737/skill/SKILL.md`), with GitHub auto-updates, `/learn` PR capture, one-click AI client config, LAN Bearer auth, and optional background tray mode.
-- **Built-in Auto-Updates:** Automatically checks GitHub Releases for new desktop versions (also accessible anytime from the sidebar footer or tray menu **Check for Updates…**), verifies `SHA256SUMS.txt` and bundle signatures, and updates & relaunches in-place.
+- **Diagnostics:** Scan `/System/Logs` and `/Memories/Screenshots`, decode `TAUD1` QR / `TPG` / `pocket-testkit` pixel-grid reports, inspect `interact_persist.json`, export offline diagnostic `.zip` bundles, and mark cards as Real or Test (`.omega-role`).
+- **Quartus VM:** Dedicated monitor and configuration view for shared SSH Linux/UTM Quartus build VMs — live CPU load, memory pressure, and disk space meters with alerts, per-folder disk footprint breakdown, active Quartus process attribution (`apdt` jobs vs external users), detached `flock`-queued job cancellation, and 10s auto-refresh.
+- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **39 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
+- **Skill & KB:** Bundled, GitHub-auto-updating `analogue-pocket-dev` openFPGA skill and evidence-graded Knowledge Base (`http://127.0.0.1:41737/skill/SKILL.md`), with full-text search, trust-level filtering, and `/learn` Pull Request submission.
+- **Built-in Auto-Updates:** Automatically checks GitHub Releases for new desktop versions, includes an in-app **Release History & Changelog** viewer, verifies `SHA256SUMS.txt` and bundle signatures, and updates & relaunches in-place.
+
+## Quartus Analysis & Remote Fit Workflow
+
+`apdt` ships first-class Quartus Prime report diagnostics and disconnect-proof remote SSH/UTM fit orchestration:
+
+- **`apdt quartus-report` / `pocket_quartus_report`:** Parses Cyclone V (`5CEBA4F23C8`) ALMs, registers, M10K blocks, MLAB bits, DSPs, PLLs, `Fitter RAM Summary` instances, 4-corner timing slacks (setup, hold, recovery, removal, Fmax), unconstrained paths, and SDC/RAM warnings grouped by message ID (suppressing benign `"Inferred ... megafunction"` and `"synthesized away"` noise by default).
+- **`apdt quartus-compare` / `pocket_quartus_compare`:** Diffs two report directories side by side (resources, registers, MLAB bits, 4-corner slacks, RAM inference messages, and per-RAM deltas with hash/prefix/Clash-renumbering normalization and `--entries` plain-text breakdown).
+- **`apdt quartus-fit` / `pocket_quartus_fit_*`:** Syncs sources via `rsync`, queues safely under `flock` alongside external Quartus processes (`--if-busy queue|refuse`), injects `--top`, `--virtual-pins`, `--seed`, `--optimization-mode`, `--set-global KEY=VALUE`, explicit `--verilog`/`--sdc`, and Clash `--sanitize-identifiers` on the VM copy, detaches cleanly (`setsid` + `nohup` + `trap '' HUP`), and pulls/compares finished reports in one command.
 
 ## Connect AI Agents (MCP & Skill)
 
@@ -42,7 +52,7 @@ While **Analogue Pocket Dev Tools** is open (or running in the menu bar), it exp
 - **MCP HTTP Endpoint:** `http://127.0.0.1:41737/mcp` (localhost-only Origin checks; automatic Bearer token auth when exposed on LAN)
 - **Skill Markdown (`SKILL.md`):** `http://127.0.0.1:41737/skill/SKILL.md`
 
-One-click setup buttons for supported local clients and skill folders are available inside the **MCP & Skill** tab.
+One-click setup buttons for local MCP clients live in **MCP Server**, and one-click skill folder sync lives in **Skill & KB**.
 
 ### Option 2: Local `apdt` CLI (stdio)
 
@@ -59,30 +69,42 @@ One-click setup buttons for supported local clients and skill folders are availa
 
 Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan] [--token SECRET]`.
 
-The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **35 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
+The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **39 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
 
 ## CLI Quick Reference
 
+Every MCP tool has a dedicated CLI command and can also be invoked generically via `apdt call <tool> [<json>|--args-file <path>|-]`.
+
 ```bash
+apdt --version | -V | version [--json]
+apdt tools [--json]
+apdt call <tool> [<json>|--args-file <path>|-]
 apdt mcp [--http] [--port N] [--lan] [--token SECRET]
 apdt auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]
+apdt build <plan|run|list> ... [--json]
 apdt scaffold <dest-dir|zip> --author A --shortname S --platform P [--rbf file] [--json]
-apdt reverse-rbf <src.rbf> <dest.rbf_r> [--json]
+apdt package <open|edit> ... [--json]
+apdt reverse-rbf <src.rbf> <dest.rbf_r> [--known-hash sha256] [--json]
+apdt verify-bitstream <source> [<target.rbf_r> | --card root --core-id id] [--json]
 apdt convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch] [--json]
 apdt decode-bin <src.bin> <dest.png> [--json]
 apdt lint <package.zip|core-dir> [--json]
-apdt check-card <card-root> [--json]
-apdt quartus-report <dir> [--summary] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
-apdt quartus-compare <baseline-dir> <candidate-dir> [--max-ram-diffs N] [--include-unchanged-rams] [--json]
+apdt quartus-report [<dir>] [--summary] [--ram-warnings] [--all-ram-warnings] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
+apdt quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]
+apdt quartus-fit <config|start|status|cancel|wait|pull|run> ... [--json]
+apdt card <list|check|install-plan|install|eject|role> ... [--json]
+apdt check-card <card-root> [--core-id id] [--only-issues] [--json]
 apdt report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]
-apdt settings <interact_persist.json> [--json]
+apdt settings <interact_persist.json> [--mode settings|check_summary] [--json]
 apdt screenshots <card-root> [--json]
 apdt role <card-root> [real|test] [--json]
 apdt diag <card-root> [dest-dir] [--limit N] [--json]
 apdt validate-submit <owner/repo> [--title NAME] [--asset-filter REGEX] [--content-path PATH] [--json]
+apdt submit <owner/repo> [--title NAME] [--asset-filter REGEX] [--content-path PATH] --confirm [--json]
+apdt skill <list|status|sync|search|read|learn|queue|validate|queue-remove|submit-pr> ... [--json]
 ```
 
-Full flag details, JSON schemas, and environment variables (`APDT_CONFIG_DIR`, `APDT_GITHUB_OAUTH_CLIENT_ID`, `APDT_MCP_TOKEN`) are documented in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#1-apdt-cli-reference).
+Full flag details, JSON schemas, and environment variables (`APDT_CONFIG_DIR`, `APDT_GITHUB_OAUTH_CLIENT_ID`, `APDT_MCP_TOKEN`, `APDT_SKILL_DIR`) are documented in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#1-apdt-cli-reference).
 
 ## GitHub Sign-In
 

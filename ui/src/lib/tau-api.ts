@@ -247,6 +247,12 @@ export const mcpClientsList = () => invoke<McpClientEntry[]>('mcp_clients_list')
 export const mcpClientConfigure = (clientId: string, mode: 'http' | 'stdio' | 'remove') =>
   invoke<McpClientEntry[]>('mcp_client_configure', { clientId, mode });
 export const openMacosFolderPermissions = () => invoke<void>('open_macos_folder_permissions');
+export const quartusVmConfigGet = () => invoke<import('./types').VmConfigResult>('quartus_vm_config_get');
+export const quartusVmConfigSave = (input: import('./types').QuartusVmSaveArgs) =>
+  invoke<import('./types').VmConfigResult>('quartus_vm_config_save', { input });
+export const quartusVmStatus = () => invoke<import('./types').FitStatusResult>('quartus_vm_status');
+export const quartusVmCancelJob = (jobId: string) =>
+  invoke<import('./types').FitStatusResult>('quartus_vm_cancel_job', { jobId });
 
 export const skillOverview = () => invoke<SkillOverviewDto>('skill_overview');
 export const skillReadDoc = (target: string) => invoke<SkillDocContent>('skill_read_doc', { target });

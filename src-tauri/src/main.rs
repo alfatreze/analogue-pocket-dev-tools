@@ -26,7 +26,7 @@ use std::{
     },
 };
 use tauri::{
-    Emitter, Manager,
+    Emitter, Manager, WebviewWindowBuilder,
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -36,6 +36,8 @@ const TRAY_ID: &str = "apdt-tray";
 
 static RUN_IN_BACKGROUND: AtomicBool = AtomicBool::new(true);
 static QUITTING: AtomicBool = AtomicBool::new(false);
+static UI_PAINTED: AtomicBool = AtomicBool::new(false);
+static RECREATING_MAIN: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -205,6 +207,62 @@ fn persist_names() -> BTreeMap<u64, String> {
     BTreeMap::new()
 }
 
+#[tauri::command]
+fn ui_painted() {
+    UI_PAINTED.store(true, Ordering::Release);
+}
+
+fn reload_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main")
+        && win.reload().is_err()
+    {
+        let _ = win.eval("window.location.reload()");
+    }
+}
+
+fn recreate_main_window(app: &tauri::AppHandle) {
+    let app_for_main = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if QUITTING.load(Ordering::Acquire) || UI_PAINTED.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(win_cfg) = app_for_main.config().app.windows.first().cloned() else {
+            return;
+        };
+        RECREATING_MAIN.store(true, Ordering::Release);
+        if let Some(old) = app_for_main.get_webview_window("main") {
+            let _ = old.destroy();
+        }
+        RECREATING_MAIN.store(false, Ordering::Release);
+        UI_PAINTED.store(false, Ordering::Release);
+        if let Ok(builder) = WebviewWindowBuilder::from_config(&app_for_main, &win_cfg) {
+            let _ = builder.build();
+        }
+    });
+}
+
+fn spawn_paint_watchdog(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if QUITTING.load(Ordering::Acquire) || UI_PAINTED.load(Ordering::Acquire) {
+            return;
+        }
+        let visible = app
+            .get_webview_window("main")
+            .and_then(|w| w.is_visible().ok())
+            .unwrap_or(true);
+        if visible {
+            reload_main_window(&app);
+        }
+
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        if QUITTING.load(Ordering::Acquire) || UI_PAINTED.load(Ordering::Acquire) {
+            return;
+        }
+        recreate_main_window(&app);
+    });
+}
+
 fn restore_main_window(app: &tauri::AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -289,9 +347,7 @@ fn ensure_or_toggle_tray(app: &tauri::AppHandle, enabled: bool) -> Result<(), Ta
             }
             "reload" => {
                 restore_main_window(app);
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.eval("window.location.reload()");
-                }
+                reload_main_window(app);
             }
             "check_updates" => {
                 restore_main_window(app);
@@ -370,12 +426,14 @@ fn main() {
                 let _ = mcp_cmds::start_internal(&handle, port, prefs.mcp_expose_lan);
             }
             skill_cmds::seed_and_maybe_autoupdate(handle.clone());
-            update_cmds::maybe_check_on_startup(handle);
+            update_cmds::maybe_check_on_startup(handle.clone());
+            spawn_paint_watchdog(handle);
             Ok(())
         })
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event
                 && !QUITTING.load(Ordering::Relaxed)
+                && !RECREATING_MAIN.load(Ordering::Acquire)
                 && RUN_IN_BACKGROUND.load(Ordering::Relaxed)
             {
                 api.prevent_close();
@@ -383,6 +441,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            ui_painted,
             get_prefs,
             set_run_in_background,
             hide_to_background,
@@ -416,6 +475,10 @@ fn main() {
             mcp_cmds::mcp_clients_list,
             mcp_cmds::mcp_client_configure,
             mcp_cmds::open_macos_folder_permissions,
+            mcp_cmds::quartus_vm_config_get,
+            mcp_cmds::quartus_vm_config_save,
+            mcp_cmds::quartus_vm_status,
+            mcp_cmds::quartus_vm_cancel_job,
             skill_cmds::skill_overview,
             skill_cmds::skill_read_doc,
             skill_cmds::skill_search,

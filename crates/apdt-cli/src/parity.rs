@@ -1,0 +1,1596 @@
+//! 1:1 parity subcommands (`tools`, `call`, `card`, `package`, `build`,
+//! `verify-bitstream`, `check-card`, `submit`, `skill`) backed by
+//! [`apdt_core::mcp::invoke_tool_json`].
+
+use crate::{
+    cli_mcp_callbacks, emit, flag, parse_opt_usize, positionals, run_role, value, values,
+    wants_help,
+};
+use apdt_core::mcp;
+use serde_json::{Map, Value, json};
+use std::{
+    fs,
+    io::{self, Read as _},
+    path::Path,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+/// Authoritative 1:1 mapping from every MCP tool name in [`mcp::list_tools`]
+/// to its CLI command syntax. Enforced by integration tests so the CLI and
+/// MCP server never drift apart.
+pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
+    (
+        "pocket_reverse_bitstream",
+        "reverse-rbf <src.rbf> <dest.rbf_r> [--known-hash <sha256>]",
+    ),
+    (
+        "pocket_plan_build",
+        "build plan <spec.json|--rbf ...> [--known-hash <sha256>]",
+    ),
+    (
+        "pocket_build_core",
+        "build run <spec.json|--rbf ...> <out-dir>",
+    ),
+    (
+        "pocket_builds_list",
+        "build list <builds-dir> [--suggest-next <from>] [--field <name>]",
+    ),
+    (
+        "pocket_package_scaffold",
+        "scaffold <dest-dir|zip> --author <A> --shortname <S> --platform <ID>",
+    ),
+    (
+        "pocket_package_open",
+        "package open <zip|dir|card-root> [--core-id <id>] [--previews]",
+    ),
+    (
+        "pocket_package_edit_save",
+        "package edit <zip|dir|card-root> <dest.zip> --edits <patch.json|json> [--core-id <id>]",
+    ),
+    ("pocket_lint_package", "lint <package.zip|core-dir>"),
+    (
+        "pocket_quartus_report",
+        "quartus-report [<dir>] [--map-rpt <p>] [--fit-rpt <p>] [--sta-rpt <p>] [--summary] [--ram-warnings] [--all-ram-warnings]",
+    ),
+    (
+        "pocket_quartus_compare",
+        "quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams]",
+    ),
+    (
+        "pocket_quartus_fit_config",
+        "quartus-fit config [--host <user@vm>] [--port <n>] [--identity <key>] [--remote-base <dir>] [--quartus-bin <dir>] [--test]",
+    ),
+    (
+        "pocket_quartus_fit_start",
+        "quartus-fit start [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>) [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--verilog <f>] [--sdc <f>] [--sanitize-identifiers] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]",
+    ),
+    (
+        "pocket_quartus_fit_status",
+        "quartus-fit status [<job-id>] [--tail N] [--cancel]",
+    ),
+    (
+        "pocket_quartus_fit_pull",
+        "quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full]",
+    ),
+    (
+        "pocket_verify_bitstream",
+        "verify-bitstream <source> [<target.rbf_r> | --card <root> --core-id <id> [--bitstream <name>]]",
+    ),
+    (
+        "pocket_convert_image",
+        "convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch]",
+    ),
+    ("pocket_decode_bin", "decode-bin <src.bin> <dest.png>"),
+    ("pocket_list_mounted_cards", "card list"),
+    (
+        "pocket_check_card",
+        "check-card <card-root> [--core-id <id>] [--only-issues]",
+    ),
+    (
+        "pocket_card_install_plan",
+        "card install-plan <package.zip> <card-root>",
+    ),
+    (
+        "pocket_card_install",
+        "card install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>]",
+    ),
+    ("pocket_card_eject", "card eject <card-root> --confirm"),
+    ("pocket_card_role", "role <card-root> [real|test]"),
+    ("pocket_decode_screenshot_report", "report-code <image.png>"),
+    (
+        "pocket_decode_report_code",
+        "report-code <image.png|jpg> [--native WxH] | --text <TAUD1:...> | --code <short-code>",
+    ),
+    (
+        "pocket_read_persisted_settings",
+        "settings <interact_persist.json> [--mode settings|check_summary]",
+    ),
+    (
+        "pocket_collect_diagnostics",
+        "diag <card-root> [dest-dir] [--limit N]",
+    ),
+    (
+        "pocket_openfpga_validate_submission",
+        "validate-submit <owner/repo|url> [--title <name>] [--asset-filter <regex>] [--content-path <path>]",
+    ),
+    (
+        "pocket_openfpga_submit",
+        "submit <owner/repo|url> [--title <name>] [--asset-filter <regex>] [--content-path <path>] --confirm",
+    ),
+    (
+        "pocket_skill_list",
+        "skill list [--kind all|skill|reference|kb] [--prefix <p>] [--status <s>] [--limit N]",
+    ),
+    ("pocket_skill_status", "skill status [--check-upstream]"),
+    ("pocket_skill_sync", "skill sync [--force] [--check-only]"),
+    (
+        "pocket_skill_search",
+        "skill search <query> [--status <s>] [--limit N]",
+    ),
+    ("pocket_skill_read", "skill read <target>"),
+    (
+        "pocket_skill_learn",
+        "skill learn (--file <draft.json> | --kind <new_entry|evidence_update> --evidence <text> ...)",
+    ),
+    (
+        "pocket_skill_queue_list",
+        "skill queue [--filter all|public|local_only|submitted] [--preview]",
+    ),
+    (
+        "pocket_skill_validate",
+        "skill validate (<id> | --file <draft.json>)",
+    ),
+    (
+        "pocket_skill_queue_remove",
+        "skill queue-remove <id> --confirm",
+    ),
+    ("pocket_skill_submit_pr", "skill submit-pr <id> --confirm"),
+];
+
+pub fn parity_cli_for(tool_name: &str) -> Option<&'static str> {
+    CLI_MCP_PARITY
+        .iter()
+        .find_map(|(name, cli)| if *name == tool_name { Some(*cli) } else { None })
+}
+
+fn read_json_arg(raw: &str, label: &str) -> Result<Value, String> {
+    let text = if raw == "-" {
+        let mut buf = String::new();
+        io::stdin()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read {label} JSON from stdin: {e}"))?;
+        buf
+    } else {
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with('{') || trimmed.starts_with('[') {
+            raw.to_string()
+        } else {
+            fs::read_to_string(raw)
+                .map_err(|e| format!("failed to read {label} JSON file '{raw}': {e}"))?
+        }
+    };
+    serde_json::from_str(&text).map_err(|e| format!("invalid {label} JSON: {e}"))
+}
+
+fn comma_or_repeat_values(args: &[String], key: &str) -> Vec<String> {
+    values(args, key)
+        .into_iter()
+        .flat_map(|s| s.split(','))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn resolve_template_source(source: &str, core_id: Option<&str>) -> Value {
+    if let Some(id) = core_id {
+        json!({
+            "kind": "card",
+            "card": source,
+            "id": id,
+        })
+    } else if Path::new(source).is_dir() {
+        json!({
+            "kind": "folder",
+            "path": source,
+        })
+    } else {
+        json!({
+            "kind": "zip",
+            "path": source,
+        })
+    }
+}
+
+fn invoke_with_cli_callbacks(tool_name: &str, args: &Value) -> Result<Value, String> {
+    let callbacks = cli_mcp_callbacks();
+    mcp::invoke_tool_json(tool_name, args, Some(&callbacks)).map_err(|e| e.to_string())
+}
+
+fn today_utc_ymd() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_secs()).unwrap_or(0))
+        .unwrap_or(0);
+    // Civil date from Unix days (Howard Hinnant's Euclidean affine algorithm).
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+fn parse_build_spec(args: &[String], spec_arg: Option<&str>) -> Result<Value, String> {
+    if let Some(raw) = spec_arg {
+        return read_json_arg(raw, "BuildSpec");
+    }
+    let rbf = value(args, "--rbf").ok_or(
+        "provide either <spec.json> or --rbf <file.rbf> --template <zip|dir|card> --shortname <name> --version <ver>",
+    )?;
+    let tpl_raw = value(args, "--template").ok_or("missing --template <zip|dir|card>")?;
+    let shortname = value(args, "--shortname").ok_or("missing --shortname <name>")?;
+    let ver = value(args, "--version").ok_or("missing --version <ver>")?;
+    let date_release = value(args, "--date")
+        .map(str::to_string)
+        .unwrap_or_else(today_utc_ymd);
+
+    let mut spec = Map::new();
+    spec.insert("rbf".into(), json!(rbf));
+    spec.insert(
+        "template".into(),
+        resolve_template_source(tpl_raw, value(args, "--core-id")),
+    );
+    spec.insert("shortname".into(), json!(shortname));
+    spec.insert("version".into(), json!(ver));
+    spec.insert("date_release".into(), json!(date_release));
+    if let Some(desc) = value(args, "--description") {
+        spec.insert("description".into(), json!(desc));
+    }
+    if let Some(icon) = value(args, "--icon") {
+        spec.insert("icon_png".into(), json!(icon));
+    }
+    Ok(Value::Object(spec))
+}
+
+pub fn run_tools(json_out: bool) -> Result<(), String> {
+    let entries: Vec<Value> = mcp::list_tools()
+        .into_iter()
+        .map(|t| {
+            let name = t["name"].as_str().unwrap_or_default().to_string();
+            let desc = t["description"].as_str().unwrap_or_default().to_string();
+            let cli = parity_cli_for(&name).unwrap_or("");
+            json!({
+                "tool": name,
+                "cli": cli,
+                "description": desc,
+            })
+        })
+        .collect();
+    emit(json_out, &entries, || {
+        entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "{:<38} apdt {}",
+                    e["tool"].as_str().unwrap_or_default(),
+                    e["cli"].as_str().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+pub fn run_call(args: &[String], json_out: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let tool = pos.first().copied().ok_or(
+        "usage: apdt call <mcp-tool-name> [<json> | --args <json> | --args-file <path> | -]",
+    )?;
+
+    let payload = if let Some(path) = value(args, "--args-file") {
+        let text = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read --args-file '{path}': {e}"))?;
+        serde_json::from_str(&text).map_err(|e| format!("invalid JSON in '{path}': {e}"))?
+    } else if let Some(raw) = value(args, "--args").or_else(|| pos.get(1).copied()) {
+        read_json_arg(raw, "tool arguments")?
+    } else {
+        json!({})
+    };
+
+    let res = invoke_with_cli_callbacks(tool, &payload)?;
+    let _ = json_out;
+    let out = serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?;
+    println!("{out}");
+    Ok(())
+}
+
+pub fn run_check_card_parity(args: &[String], json_out: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let card = pos
+        .first()
+        .copied()
+        .ok_or("usage: apdt check-card <card-root> [--core-id <id>] [--only-issues]")?;
+    let mut payload = json!({
+        "card_root": card,
+        "only_issues": flag(args, "--only-issues"),
+    });
+    if let Some(id) = value(args, "--core-id") {
+        payload["core_id"] = json!(id);
+    }
+    let res = invoke_with_cli_callbacks("pocket_check_card", &payload)?;
+    emit(json_out, &res, || {
+        let cores = res["cores"].as_array().map_or(0, Vec::len);
+        let errs: u64 = res["cores"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.pointer("/lint/errors").and_then(Value::as_u64))
+            .sum();
+        let warns: u64 = res["cores"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| c.pointer("/lint/warnings").and_then(Value::as_u64))
+            .sum();
+        format!("{cores} cores checked on {card}: {errs} errors, {warns} warnings")
+    })
+}
+
+pub fn run_verify_bitstream(args: &[String], json_out: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let source = pos.first().copied().ok_or(
+        "usage: apdt verify-bitstream <source.rbf|.rbf_r|.build.json> [<target.rbf_r> | --card <root> --core-id <id> [--bitstream <name>]]",
+    )?;
+    let mut payload = json!({ "source_path": source });
+    if let Some(target) = pos.get(1).copied() {
+        payload["target_rbf_r"] = json!(target);
+    }
+    if let Some(card) = value(args, "--card") {
+        payload["card_root"] = json!(card);
+    }
+    if let Some(id) = value(args, "--core-id") {
+        payload["core_id"] = json!(id);
+    }
+    if let Some(bf) = value(args, "--bitstream") {
+        payload["bitstream_filename"] = json!(bf);
+    }
+    let res = invoke_with_cli_callbacks("pocket_verify_bitstream", &payload)?;
+    emit(json_out, &res, || {
+        format!(
+            "{} · source={} · target={}",
+            res["status"].as_str().unwrap_or("unknown"),
+            res["source_kind"].as_str().unwrap_or(""),
+            res["target_path"].as_str().unwrap_or("")
+        )
+    })
+}
+
+pub fn run_card(args: &[String], json_out: bool) -> Result<(), String> {
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "--help" | "-h" | "help"))
+    {
+        println!(
+            "usage: apdt card <list|check|install-plan|install|eject|role> ...\n  list\n  check <card-root> [--core-id <id>] [--only-issues]\n  install-plan <package.zip> <card-root>\n  install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>]\n  eject <card-root> --confirm\n  role <card-root> [real|test]"
+        );
+        return Ok(());
+    }
+    let sub = args.first().map(String::as_str).unwrap_or("list");
+    let rest = if args.is_empty() || sub.starts_with('-') {
+        args
+    } else {
+        &args[1..]
+    };
+    if wants_help(rest) {
+        println!("usage: apdt card {sub} ... (run `apdt card --help` for all subcommands)");
+        return Ok(());
+    }
+    match sub {
+        "list" => {
+            let res = invoke_with_cli_callbacks("pocket_list_mounted_cards", &json!({}))?;
+            emit(json_out, &res, || {
+                let count = res["count"].as_u64().unwrap_or(0);
+                let mut lines = Vec::new();
+                if let Some(cards) = res["cards"].as_array() {
+                    for c in cards {
+                        lines.push(format!(
+                            "{} ({})",
+                            c["path"].as_str().unwrap_or_default(),
+                            c["name"].as_str().unwrap_or_default()
+                        ));
+                    }
+                }
+                if lines.is_empty() {
+                    format!("{count} mounted Pocket SD cards found")
+                } else {
+                    lines.join("\n")
+                }
+            })
+        }
+        "check" => run_check_card_parity(rest, json_out),
+        "install-plan" => {
+            let pos = positionals(rest);
+            let zip_path = pos
+                .first()
+                .copied()
+                .ok_or("usage: apdt card install-plan <package.zip> <card-root>")?;
+            let card_root = pos.get(1).copied().ok_or("missing <card-root> path")?;
+            let res = invoke_with_cli_callbacks(
+                "pocket_card_install_plan",
+                &json!({ "zip_path": zip_path, "card_root": card_root }),
+            )?;
+            emit(json_out, &res, || {
+                format!(
+                    "{} -> {} · {} files · confirmation_token={}",
+                    res["core_id"].as_str().unwrap_or_default(),
+                    card_root,
+                    res["files"].as_u64().unwrap_or(0),
+                    res["confirmation_token"].as_str().unwrap_or_default()
+                )
+            })
+        }
+        "install" => {
+            let pos = positionals(rest);
+            let zip_path = pos.first().copied().ok_or(
+                "usage: apdt card install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>]",
+            )?;
+            let card_root = pos.get(1).copied().ok_or("missing <card-root> path")?;
+            let token = value(rest, "--token")
+                .ok_or("missing --token <confirmation_token from card install-plan>")?;
+            let mut payload = json!({
+                "zip_path": zip_path,
+                "card_root": card_root,
+                "confirmation_token": token,
+                "confirm": flag(rest, "--confirm"),
+            });
+            if let Some(bdir) = value(rest, "--backup-dir") {
+                payload["backup_dir"] = json!(bdir);
+            }
+            let res = invoke_with_cli_callbacks("pocket_card_install", &payload)?;
+            emit(json_out, &res, || {
+                format!(
+                    "installed {} onto {card_root} (verified {} files)",
+                    res["core_id"].as_str().unwrap_or_default(),
+                    res["verified_files"].as_u64().unwrap_or(0)
+                )
+            })
+        }
+        "eject" => {
+            let pos = positionals(rest);
+            let card_root = pos
+                .first()
+                .copied()
+                .ok_or("usage: apdt card eject <card-root> --confirm")?;
+            let res = invoke_with_cli_callbacks(
+                "pocket_card_eject",
+                &json!({
+                    "card_root": card_root,
+                    "confirm": flag(rest, "--confirm"),
+                }),
+            )?;
+            emit(json_out, &res, || {
+                format!(
+                    "ejected {} via {}",
+                    res["card_root"].as_str().unwrap_or(card_root),
+                    res["method"].as_str().unwrap_or("system")
+                )
+            })
+        }
+        "role" => run_role(rest, json_out),
+        other => Err(format!(
+            "unknown card subcommand '{other}' (expected list, check, install-plan, install, eject, role)"
+        )),
+    }
+}
+
+pub fn run_package(args: &[String], json_out: bool) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    if matches!(sub, "--help" | "-h" | "help") {
+        println!(
+            "usage:\n  apdt package open <zip|dir|card-root> [--core-id <id>] [--previews] [--json]\n  apdt package edit <zip|dir|card-root> <dest.zip> --edits <patch.json|json|-> [--core-id <id>] [--json]"
+        );
+        return Ok(());
+    }
+    match sub {
+        "open" => {
+            let pos = positionals(rest);
+            let src = pos.first().copied().ok_or(
+                "usage: apdt package open <zip|dir|card-root> [--core-id <id>] [--previews]",
+            )?;
+            let source = resolve_template_source(src, value(rest, "--core-id"));
+            let res = invoke_with_cli_callbacks(
+                "pocket_package_open",
+                &json!({
+                    "source": source,
+                    "include_previews": flag(rest, "--previews"),
+                }),
+            )?;
+            emit(json_out, &res, || {
+                format!(
+                    "{} · platform={} · version={}",
+                    res["source_core_id"].as_str().unwrap_or_default(),
+                    res.pointer("/platform/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    res["version"].as_str().unwrap_or_default()
+                )
+            })
+        }
+        "edit" => {
+            let pos = positionals(rest);
+            let src = pos.first().copied().ok_or(
+                "usage: apdt package edit <zip|dir|card-root> <dest.zip> --edits <patch.json|json|-> [--core-id <id>]",
+            )?;
+            let dest_zip = pos.get(1).copied().ok_or("missing <dest.zip> path")?;
+            let edits_raw =
+                value(rest, "--edits").ok_or("missing --edits <patch.json|inline-json|->")?;
+            let edits = read_json_arg(edits_raw, "PackagePatch edits")?;
+            let source = resolve_template_source(src, value(rest, "--core-id"));
+            let res = invoke_with_cli_callbacks(
+                "pocket_package_edit_save",
+                &json!({
+                    "source": source,
+                    "edits": edits,
+                    "dest_zip": dest_zip,
+                }),
+            )?;
+            emit(json_out, &res, || {
+                format!(
+                    "saved {} -> {} ({} errors, {} warnings)",
+                    res["core_id"].as_str().unwrap_or_default(),
+                    res["zip"].as_str().unwrap_or(dest_zip),
+                    res.pointer("/lint/errors")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    res.pointer("/lint/warnings")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                )
+            })
+        }
+        "" => Err("usage: apdt package <open|edit> ...".into()),
+        other => Err(format!(
+            "unknown package subcommand '{other}' (expected open, edit)"
+        )),
+    }
+}
+
+pub fn run_build(args: &[String], json_out: bool) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    if matches!(sub, "--help" | "-h" | "help") {
+        println!(
+            "usage:\n  apdt build plan <spec.json|json|-> ... [--json]\n  apdt build run <spec.json|json|-> <out-dir> ... [--json]\n  apdt build list <builds-dir> [--suggest-next <from>] [--field core_id|shortname|version|file] [--json]"
+        );
+        return Ok(());
+    }
+    match sub {
+        "plan" => {
+            let pos = positionals(rest);
+            let spec = parse_build_spec(rest, pos.first().copied())?;
+            let known = values(rest, "--known-hash");
+            let mut payload = json!({ "spec": spec });
+            if !known.is_empty() {
+                payload["known_converted_sha256s"] = json!(known);
+            }
+            let res = invoke_with_cli_callbacks("pocket_plan_build", &payload)?;
+            emit(json_out, &res, || {
+                format!(
+                    "planned {} ({} files, {} errors, {} warnings)",
+                    res["core_id"].as_str().unwrap_or_default(),
+                    res["files"].as_array().map_or(0, Vec::len),
+                    res.pointer("/lint/errors")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    res.pointer("/lint/warnings")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                )
+            })
+        }
+        "run" => {
+            let pos = positionals(rest);
+            let (spec_arg, out_dir) = if value(rest, "--rbf").is_some() {
+                (
+                    None,
+                    pos.first()
+                        .copied()
+                        .ok_or("usage: apdt build run <out-dir> --rbf <file.rbf> --template <src> --shortname <S> --version <V> [--date YYYY-MM-DD]")?,
+                )
+            } else {
+                let s = pos
+                    .first()
+                    .copied()
+                    .ok_or("usage: apdt build run <spec.json|inline-json|-> <out-dir>")?;
+                let o = pos.get(1).copied().ok_or("missing <out-dir> path")?;
+                (Some(s), o)
+            };
+            let spec = parse_build_spec(rest, spec_arg)?;
+            let res = invoke_with_cli_callbacks(
+                "pocket_build_core",
+                &json!({
+                    "spec": spec,
+                    "out_dir": out_dir,
+                }),
+            )?;
+            emit(json_out, &res, || {
+                format!(
+                    "built {} -> {}",
+                    res.pointer("/plan/core_id")
+                        .or_else(|| res.get("core_id"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    res["zip_path"].as_str().unwrap_or(out_dir)
+                )
+            })
+        }
+        "list" => {
+            let pos = positionals(rest);
+            let dir = pos
+                .first()
+                .copied()
+                .ok_or("usage: apdt build list <builds-dir> [--suggest-next <from>] [--field core_id|shortname|version|file]")?;
+            let mut payload = json!({ "builds_dir": dir });
+            if let Some(next_from) = value(rest, "--suggest-next") {
+                payload["suggest_next_from"] = json!(next_from);
+            }
+            if let Some(field) = value(rest, "--field") {
+                payload["field"] = json!(field);
+            }
+            let res = invoke_with_cli_callbacks("pocket_builds_list", &payload)?;
+            emit(json_out, &res, || {
+                let count = res["entries"].as_array().map_or(0, Vec::len);
+                if let Some(next) = res.pointer("/next_suggestion/next").and_then(Value::as_str) {
+                    format!("{count} builds found · next suggestion: {next}")
+                } else {
+                    format!("{count} builds found in {dir}")
+                }
+            })
+        }
+        "" => Err("usage: apdt build <plan|run|list> ...".into()),
+        other => Err(format!(
+            "unknown build subcommand '{other}' (expected plan, run, list)"
+        )),
+    }
+}
+
+pub fn run_submit(args: &[String], json_out: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let repository = pos.first().copied().ok_or(
+        "usage: apdt submit <owner/repo|url> [--title <name>] [--asset-filter <regex>] [--content-path <path>] --confirm",
+    )?;
+    let mut payload = json!({
+        "repository": repository,
+        "confirm": flag(args, "--confirm"),
+    });
+    if let Some(title) = value(args, "--title") {
+        payload["title"] = json!(title);
+    }
+    if let Some(af) = value(args, "--asset-filter") {
+        payload["asset_filter"] = json!(af);
+    }
+    if let Some(cp) = value(args, "--content-path") {
+        payload["content_path"] = json!(cp);
+    }
+    let res = invoke_with_cli_callbacks("pocket_openfpga_submit", &payload)?;
+    emit(json_out, &res, || {
+        format!(
+            "submitted {} ({})",
+            res["html_url"].as_str().unwrap_or_default(),
+            res["submitted_as"].as_str().unwrap_or_default()
+        )
+    })
+}
+
+fn build_skill_learning_payload(args: &[String], include_id: bool) -> Result<Value, String> {
+    if let Some(raw) = value(args, "--file") {
+        let mut val = read_json_arg(raw, "skill learning draft")?;
+        if include_id && let Some(obj) = val.as_object_mut() {
+            let private = comma_or_repeat_values(args, "--private-patterns");
+            if !private.is_empty() {
+                obj.insert("private_patterns".into(), json!(private));
+            }
+        }
+        return Ok(val);
+    }
+
+    let pos = positionals(args);
+    if include_id && let Some(id) = pos.first().copied() {
+        let mut obj = Map::new();
+        obj.insert("id".into(), json!(id));
+        let private = comma_or_repeat_values(args, "--private-patterns");
+        if !private.is_empty() {
+            obj.insert("private_patterns".into(), json!(private));
+        }
+        return Ok(Value::Object(obj));
+    }
+
+    let kind = value(args, "--kind").unwrap_or("new_entry");
+    let mut obj = Map::new();
+    obj.insert("kind".into(), json!(kind));
+    if let Some(v) = value(args, "--target-kb-id") {
+        obj.insert("target_kb_id".into(), json!(v));
+    }
+    if let Some(v) = value(args, "--title-contains") {
+        obj.insert("title_contains".into(), json!(v));
+    }
+    if let Some(v) = value(args, "--title") {
+        obj.insert("title".into(), json!(v));
+    }
+    if let Some(v) = value(args, "--status") {
+        obj.insert("status".into(), json!(v));
+    }
+    if let Some(v) = value(args, "--confidence") {
+        obj.insert("confidence".into(), json!(v));
+    }
+    let tags = comma_or_repeat_values(args, "--tags");
+    if !tags.is_empty() {
+        obj.insert("tags".into(), json!(tags));
+    }
+    if let Some(v) = value(args, "--applies-to") {
+        obj.insert("applies_to".into(), json!(v));
+    }
+    if let Some(v) = value(args, "--claim") {
+        obj.insert("claim".into(), json!(v));
+    }
+    if let Some(v) = value(args, "--evidence") {
+        obj.insert("evidence".into(), json!(v));
+    } else if !include_id {
+        return Err(
+            "usage: apdt skill learn (--file <draft.json> | --kind <new_entry|evidence_update> --evidence <text> [--title <t>] ...)"
+                .into(),
+        );
+    }
+    if let Some(v) = value(args, "--how-to-validate") {
+        obj.insert("how_to_validate".into(), json!(v));
+    }
+    let sources = comma_or_repeat_values(args, "--sources");
+    if !sources.is_empty() {
+        obj.insert("sources".into(), json!(sources));
+    }
+    if flag(args, "--local-only") {
+        obj.insert("local_only".into(), json!(true));
+    }
+    if let Some(v) = value(args, "--project-note") {
+        obj.insert("project_note".into(), json!(v));
+    }
+    let private = comma_or_repeat_values(args, "--private-patterns");
+    if !private.is_empty() {
+        obj.insert("private_patterns".into(), json!(private));
+    }
+    Ok(Value::Object(obj))
+}
+
+pub fn run_skill(args: &[String], json_out: bool) -> Result<(), String> {
+    if args
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "--help" | "-h" | "help"))
+    {
+        println!(
+            "usage: apdt skill <list|status|sync|search|read|learn|queue|validate|queue-remove|submit-pr> ... [--json]"
+        );
+        return Ok(());
+    }
+    let sub = args.first().map(String::as_str).unwrap_or("status");
+    let rest = if args.is_empty() || sub.starts_with('-') {
+        args
+    } else {
+        &args[1..]
+    };
+    if wants_help(rest) {
+        println!("usage: apdt skill {sub} ... (run `apdt skill --help` for all subcommands)");
+        return Ok(());
+    }
+    match sub {
+        "list" => {
+            let mut obj = Map::new();
+            if let Some(k) = value(rest, "--kind") {
+                obj.insert("kind".into(), json!(k));
+            }
+            if let Some(p) = value(rest, "--prefix") {
+                obj.insert("prefix".into(), json!(p));
+            }
+            if let Some(s) = value(rest, "--status") {
+                obj.insert("status".into(), json!(s));
+            }
+            if let Some(n) = parse_opt_usize(rest, "--limit")? {
+                obj.insert("limit".into(), json!(n));
+            }
+            let res = invoke_with_cli_callbacks("pocket_skill_list", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                res["docs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|d| {
+                        format!(
+                            "{} · {}",
+                            d["path"].as_str().unwrap_or_default(),
+                            d["title"].as_str().unwrap_or_default()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+        }
+        "status" => {
+            let res = invoke_with_cli_callbacks(
+                "pocket_skill_status",
+                &json!({ "check_upstream": flag(rest, "--check-upstream") }),
+            )?;
+            emit(json_out, &res, || {
+                format!(
+                    "{} docs ({} KB) · source={} · queued={}",
+                    res["total_docs"].as_u64().unwrap_or(0),
+                    res["kb_count"].as_u64().unwrap_or(0),
+                    res.pointer("/sync/source")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown"),
+                    res["queued_learnings"].as_u64().unwrap_or(0)
+                )
+            })
+        }
+        "sync" => {
+            let res = invoke_with_cli_callbacks(
+                "pocket_skill_sync",
+                &json!({
+                    "force": flag(rest, "--force"),
+                    "check_only": flag(rest, "--check-only"),
+                }),
+            )?;
+            emit(json_out, &res, || {
+                format!(
+                    "skill sync: {} (commit {})",
+                    res["status"].as_str().unwrap_or("ok"),
+                    res["remote_commit_sha"]
+                        .as_str()
+                        .or_else(|| res["local_commit_sha"].as_str())
+                        .unwrap_or_default()
+                )
+            })
+        }
+        "search" => {
+            let pos = positionals(rest);
+            let query = pos
+                .first()
+                .copied()
+                .ok_or("usage: apdt skill search <query> [--status <s>] [--limit N]")?;
+            let mut obj = Map::new();
+            obj.insert("query".into(), json!(query));
+            if let Some(s) = value(rest, "--status") {
+                obj.insert("status".into(), json!(s));
+            }
+            if let Some(n) = parse_opt_usize(rest, "--limit")? {
+                obj.insert("limit".into(), json!(n));
+            }
+            let res = invoke_with_cli_callbacks("pocket_skill_search", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let hits = res["hits"].as_array().map_or(0, Vec::len);
+                if hits == 0 {
+                    format!("No matches for '{query}'.")
+                } else {
+                    res["hits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|h| {
+                            format!(
+                                "{} · {}",
+                                h["path"].as_str().unwrap_or_default(),
+                                h["title"].as_str().unwrap_or_default()
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            })
+        }
+        "read" => {
+            let pos = positionals(rest);
+            let target = pos
+                .first()
+                .copied()
+                .ok_or("usage: apdt skill read <target>")?;
+            let res = invoke_with_cli_callbacks("pocket_skill_read", &json!({ "target": target }))?;
+            emit(json_out, &res, || {
+                res["content"].as_str().unwrap_or_default().to_string()
+            })
+        }
+        "learn" => {
+            let payload = build_skill_learning_payload(rest, false)?;
+            let res = invoke_with_cli_callbacks("pocket_skill_learn", &payload)?;
+            emit(json_out, &res, || {
+                format!(
+                    "queued {} ({})",
+                    res.pointer("/draft/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    if res.pointer("/draft/local_only").and_then(Value::as_bool) == Some(true) {
+                        "local_only"
+                    } else {
+                        "public draft"
+                    }
+                )
+            })
+        }
+        "queue" => {
+            let mut obj = Map::new();
+            if let Some(f) = value(rest, "--filter") {
+                obj.insert("filter".into(), json!(f));
+            }
+            obj.insert("include_preview".into(), json!(flag(rest, "--preview")));
+            let res = invoke_with_cli_callbacks("pocket_skill_queue_list", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let items = res["items"].as_array().map_or(0, Vec::len);
+                if items == 0 {
+                    "No queued learning drafts.".into()
+                } else {
+                    res["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|it| {
+                            format!(
+                                "{} · {} · {}",
+                                it.pointer("/draft/id")
+                                    .or_else(|| it.get("id"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                                it.pointer("/draft/title")
+                                    .or_else(|| it.get("title"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default(),
+                                if it.pointer("/validation/valid").and_then(Value::as_bool)
+                                    == Some(true)
+                                {
+                                    "valid"
+                                } else {
+                                    "needs attention"
+                                }
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            })
+        }
+        "validate" => {
+            let payload = build_skill_learning_payload(rest, true)?;
+            if payload
+                .as_object()
+                .is_some_and(|o| !o.contains_key("id") && !o.contains_key("evidence"))
+            {
+                return Err("usage: apdt skill validate (<id> | --file <draft.json>)".into());
+            }
+            let res = invoke_with_cli_callbacks("pocket_skill_validate", &payload)?;
+            emit(json_out, &res, || {
+                if res["valid"].as_bool() == Some(true) {
+                    "valid".into()
+                } else {
+                    format!(
+                        "invalid: {}",
+                        res["errors"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                }
+            })
+        }
+        "queue-remove" => {
+            let pos = positionals(rest);
+            let id = pos
+                .first()
+                .copied()
+                .ok_or("usage: apdt skill queue-remove <id> --confirm")?;
+            let res = invoke_with_cli_callbacks(
+                "pocket_skill_queue_remove",
+                &json!({ "id": id, "confirm": flag(rest, "--confirm") }),
+            )?;
+            emit(json_out, &res, || format!("removed {id}"))
+        }
+        "submit-pr" => {
+            let pos = positionals(rest);
+            let id = pos
+                .first()
+                .copied()
+                .ok_or("usage: apdt skill submit-pr <id> --confirm")?;
+            let res = invoke_with_cli_callbacks(
+                "pocket_skill_submit_pr",
+                &json!({ "id": id, "confirm": flag(rest, "--confirm") }),
+            )?;
+            emit(json_out, &res, || {
+                format!("opened PR {}", res["pr_url"].as_str().unwrap_or_default())
+            })
+        }
+        other => Err(format!(
+            "unknown skill subcommand '{other}' (expected list, status, sync, search, read, learn, queue, validate, queue-remove, submit-pr)"
+        )),
+    }
+}
+
+const QUARTUS_FIT_HELP: &str = "\
+apdt quartus-fit — Disconnect-proof SSH Quartus fit runner (shared VM queue)\n\
+\n\
+Subcommands:\n\
+  config   [--host <user@vm>] [--port <n>] [--identity <key>] [--remote-base <dir>]\n\
+           [--quartus-bin <dir>] [--lock-file <p>] [--jobs-dir <dir>] [--exclude <pat>]\n\
+           [--clear] [--test]\n\
+  start    [--local-src <dir>] [--remote-dir <dir>]\n\
+           (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>)\n\
+           [--virtual-pins] [--seed N] [--optimization-mode <mode>]\n\
+           [--set-global KEY=VALUE]... [--verilog <file>]... [--sdc <file>]...\n\
+           [--sanitize-identifiers] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]\n\
+  status   [<job-id>] [--tail N] [--cancel]\n\
+  cancel   <job-id>\n\
+  wait     <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>]\n\
+           [--include-rbf] [--baseline <dir>] [--full]\n\
+  pull     (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>]\n\
+           [--include-rbf] [--baseline <dir>] [--full]\n\
+  run      [all `start` options] [--poll-secs N] [--timeout-secs N]\n\
+           [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full]\n\
+\n\
+Queueing & disconnect safety:\n\
+  `start` (and the launch phase of `run`) uploads a self-contained job script and\n\
+  detaches it on the VM via `setsid` + `nohup` with `trap '' HUP` under `flock -x`.\n\
+  With `--if-busy queue` (the default), queued jobs keep waiting and running on the\n\
+  VM even if SSH drops or your local terminal/shell closes; reconnect and poll with\n\
+  `apdt quartus-fit wait <job-id> --pull <out-dir>`.\n\
+\n\
+Per-call SSH overrides accepted by all subcommands:\n\
+  --host <user@vm>  --port <n>  --identity <key-path>  --json";
+
+const QUARTUS_FIT_START_USAGE: &str = "\
+usage: apdt quartus-fit start [--host <user@vm>] [--port <n>] [--identity <key>]\n\
+         [--local-src <dir>] [--remote-dir <dir>]\n\
+         (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>)\n\
+         [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]\n\
+         [--verilog <file>] [--sdc <file>] [--sanitize-identifiers]\n\
+         [--if-busy queue|refuse] [--label <tag>] [--skip-sync] [--json]\n\
+\n\
+Note: Jobs run detached on the VM (`setsid` + `nohup`, `trap '' HUP`); `--if-busy queue`\n\
+survives SSH or local shell close.";
+
+fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
+    match sub {
+        "config" => {
+            "usage: apdt quartus-fit config [--host <user@vm>] [--port <n>] [--identity <key>] [--remote-base <dir>] [--quartus-bin <dir>] [--lock-file <p>] [--jobs-dir <dir>] [--exclude <pat>] [--clear] [--test] [--json]"
+        }
+        "start" => QUARTUS_FIT_START_USAGE,
+        "status" => {
+            "usage: apdt quartus-fit status [--host <user@vm>] [--port <n>] [--identity <key>] [<job-id>] [--tail N] [--cancel] [--json]"
+        }
+        "cancel" => {
+            "usage: apdt quartus-fit cancel [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]"
+        }
+        "wait" => {
+            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]"
+        }
+        "pull" => {
+            "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]"
+        }
+        "run" => {
+            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>) [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]"
+        }
+        _ => QUARTUS_FIT_HELP,
+    }
+}
+
+fn attach_ssh_overrides(obj: &mut Map<String, Value>, args: &[String]) -> Result<(), String> {
+    if let Some(h) = value(args, "--host") {
+        obj.insert("host".into(), json!(h));
+    }
+    if let Some(p) = value(args, "--port") {
+        let port = p
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| format!("invalid --port '{p}' (expected 1..=65535)"))?;
+        obj.insert("port".into(), json!(port));
+    }
+    if let Some(id) = value(args, "--identity") {
+        obj.insert("identity_file".into(), json!(id));
+    }
+    Ok(())
+}
+
+fn parse_start_payload(args: &[String]) -> Result<Value, String> {
+    if args.is_empty()
+        || (value(args, "--project").is_none()
+            && value(args, "--top").is_none()
+            && value(args, "--cmd").is_none())
+    {
+        return Err(QUARTUS_FIT_START_USAGE.to_string());
+    }
+    let mut obj = Map::new();
+    attach_ssh_overrides(&mut obj, args)?;
+    if let Some(ls) = value(args, "--local-src") {
+        obj.insert("local_src".into(), json!(ls));
+    }
+    if let Some(rd) = value(args, "--remote-dir") {
+        obj.insert("remote_dir".into(), json!(rd));
+    }
+    if let Some(proj) = value(args, "--project") {
+        obj.insert("project".into(), json!(proj));
+    }
+    if let Some(rev) = value(args, "--revision") {
+        obj.insert("revision".into(), json!(rev));
+    }
+    if let Some(cmd) = value(args, "--cmd") {
+        obj.insert("command".into(), json!(cmd));
+    }
+    if let Some(lbl) = value(args, "--label") {
+        obj.insert("label".into(), json!(lbl));
+    }
+    if flag(args, "--skip-sync") {
+        obj.insert("skip_sync".into(), json!(true));
+    }
+    if flag(args, "--virtual-pins") {
+        obj.insert("virtual_pins".into(), json!(true));
+    }
+    if let Some(top) = value(args, "--top") {
+        obj.insert("top_entity".into(), json!(top));
+    }
+    if let Some(seed_raw) = value(args, "--seed") {
+        let seed = seed_raw
+            .trim()
+            .parse::<u32>()
+            .map_err(|_| format!("invalid --seed '{seed_raw}' (expected positive integer >= 1)"))?;
+        if seed == 0 {
+            return Err("invalid --seed '0' (expected positive integer >= 1)".into());
+        }
+        obj.insert("seed".into(), json!(seed));
+    }
+    if let Some(mode) = value(args, "--optimization-mode") {
+        obj.insert("optimization_mode".into(), json!(mode));
+    }
+    let globals = values(args, "--set-global");
+    if !globals.is_empty() {
+        obj.insert("global_assignments".into(), json!(globals));
+    }
+    let verilog = comma_or_repeat_values(args, "--verilog");
+    if !verilog.is_empty() {
+        obj.insert("verilog_files".into(), json!(verilog));
+    }
+    let sdc = comma_or_repeat_values(args, "--sdc");
+    if !sdc.is_empty() {
+        obj.insert("sdc_files".into(), json!(sdc));
+    }
+    if flag(args, "--sanitize-identifiers") {
+        obj.insert("sanitize_identifiers".into(), json!(true));
+    }
+    if let Some(ib) = value(args, "--if-busy") {
+        obj.insert("if_busy".into(), json!(ib));
+    }
+    let excludes = comma_or_repeat_values(args, "--exclude");
+    if !excludes.is_empty() {
+        obj.insert("extra_excludes".into(), json!(excludes));
+    }
+    Ok(Value::Object(obj))
+}
+
+fn build_pull_payload(
+    args: &[String],
+    job_id: Option<&str>,
+    local_out_dir: &str,
+) -> Result<Value, String> {
+    let mut obj = Map::new();
+    attach_ssh_overrides(&mut obj, args)?;
+    if let Some(id) = job_id {
+        obj.insert("job_id".into(), json!(id));
+    }
+    if let Some(rd) = value(args, "--remote-dir") {
+        obj.insert("remote_dir".into(), json!(rd));
+    }
+    if let Some(sub) = value(args, "--output-subdir") {
+        obj.insert("remote_output_subdir".into(), json!(sub));
+    }
+    obj.insert("local_out_dir".into(), json!(local_out_dir));
+    if flag(args, "--include-rbf") {
+        obj.insert("include_rbf".into(), json!(true));
+    }
+    if let Some(base) = value(args, "--baseline") {
+        obj.insert("baseline_dir".into(), json!(base));
+    }
+    if flag(args, "--full") {
+        obj.insert("summary".into(), json!(false));
+    }
+    Ok(Value::Object(obj))
+}
+
+fn wait_for_fit_job(
+    args: &[String],
+    job_id: &str,
+    poll_secs: u64,
+    timeout_secs: u64,
+    json_out: bool,
+) -> Result<Value, String> {
+    let start = std::time::Instant::now();
+    loop {
+        let mut obj = Map::new();
+        attach_ssh_overrides(&mut obj, args)?;
+        obj.insert("job_id".into(), json!(job_id));
+        if let Some(tail) = parse_opt_usize(args, "--tail")? {
+            obj.insert("tail_lines".into(), json!(tail));
+        }
+        let st = invoke_with_cli_callbacks("pocket_quartus_fit_status", &Value::Object(obj))?;
+        let state = st
+            .pointer("/job/state")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if matches!(state, "succeeded" | "failed" | "lost" | "canceled") {
+            return Ok(st);
+        }
+        if start.elapsed().as_secs() >= timeout_secs {
+            return Err(format!(
+                "timed out after {timeout_secs}s waiting for fit job {job_id} (last state: {state})"
+            ));
+        }
+        if !json_out {
+            eprintln!("waiting on {job_id}: state={state}");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(poll_secs.max(1)));
+    }
+}
+
+fn format_pull_summary(res: &Value) -> String {
+    let pulled = res["pulled_files"].as_array().map_or(0, Vec::len);
+    let mut msg = format!(
+        "pulled {pulled} file(s) from {} -> {}",
+        res["remote_output_dir"].as_str().unwrap_or_default(),
+        res["local_out_dir"].as_str().unwrap_or_default()
+    );
+    if let Some(r) = res.get("report").filter(|v| !v.is_null()) {
+        let m10k = r.pointer("/resources/m10k_used").and_then(Value::as_u64);
+        let setup = r
+            .pointer("/timing/worst_setup_slack_ns")
+            .and_then(Value::as_f64);
+        let corner = r
+            .pointer("/timing/worst_setup_corner")
+            .and_then(Value::as_str);
+        let rwarns = r
+            .get("ram_warnings_total")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if let Some(m) = m10k {
+            msg.push_str(&format!(" · M10K={m}"));
+        }
+        if let Some(s) = setup {
+            match corner {
+                Some(cn) => msg.push_str(&format!(" · setup={s:.3}ns ({cn})")),
+                None => msg.push_str(&format!(" · setup={s:.3}ns")),
+            }
+        }
+        msg.push_str(&format!(" · ram_warnings={rwarns}"));
+    }
+    if let Some(hl) = res.pointer("/compare/highlights").and_then(Value::as_array) {
+        for item in hl {
+            if let Some(line) = item.as_str() {
+                msg.push('\n');
+                msg.push_str(line);
+            }
+        }
+    }
+    msg
+}
+
+pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    if matches!(sub, "" | "--help" | "-h" | "help") {
+        println!("{QUARTUS_FIT_HELP}");
+        return Ok(());
+    }
+    if wants_help(rest) {
+        println!("{}", quartus_fit_subcommand_help(sub));
+        return Ok(());
+    }
+    match sub {
+        "config" => {
+            let mut obj = Map::new();
+            attach_ssh_overrides(&mut obj, rest)?;
+            if let Some(rb) = value(rest, "--remote-base") {
+                obj.insert("remote_base_dir".into(), json!(rb));
+            }
+            if let Some(qb) = value(rest, "--quartus-bin") {
+                obj.insert("quartus_bin_dir".into(), json!(qb));
+            }
+            if let Some(lf) = value(rest, "--lock-file") {
+                obj.insert("lock_file".into(), json!(lf));
+            }
+            if let Some(jd) = value(rest, "--jobs-dir") {
+                obj.insert("jobs_dir".into(), json!(jd));
+            }
+            let excludes = comma_or_repeat_values(rest, "--exclude");
+            if !excludes.is_empty() {
+                obj.insert("sync_excludes".into(), json!(excludes));
+            }
+            if flag(rest, "--clear") {
+                obj.insert("clear".into(), json!(true));
+            }
+            if flag(rest, "--test") {
+                obj.insert("test".into(), json!(true));
+            }
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_config", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let host = res
+                    .pointer("/config/host")
+                    .and_then(Value::as_str)
+                    .unwrap_or("(not set)");
+                let mut line = format!(
+                    "VM host={host} · config={}",
+                    res["config_path"].as_str().unwrap_or_default()
+                );
+                if let Some(p) = res.get("probe").filter(|v| !v.is_null()) {
+                    let ok = p["reachable"].as_bool().unwrap_or(false);
+                    let qsh = p["quartus_sh_path"].as_str().unwrap_or("missing");
+                    let flock = p["has_flock"].as_bool().unwrap_or(false);
+                    let rsync = p["has_rsync"].as_bool().unwrap_or(false);
+                    line.push_str(&format!(
+                        " · reachable={ok} · flock={flock} · rsync={rsync} · quartus_sh={qsh}"
+                    ));
+                }
+                line
+            })
+        }
+        "start" => {
+            let payload = parse_start_payload(rest)?;
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_start", &payload)?;
+            emit(json_out, &res, || {
+                let job_id = res["job_id"].as_str().unwrap_or_default();
+                format!(
+                    "queued {job_id} on {} (detached on VM — survives SSH/shell close; remote_dir={}, lock={})\npoll: apdt quartus-fit wait {job_id}",
+                    res["host"].as_str().unwrap_or_default(),
+                    res["remote_dir"].as_str().unwrap_or_default(),
+                    res["lock_file"].as_str().unwrap_or_default()
+                )
+            })
+        }
+        "status" | "cancel" => {
+            let pos = positionals(rest);
+            let cancel = sub == "cancel" || flag(rest, "--cancel");
+            let job_id = pos.first().copied();
+            if sub == "cancel" && job_id.is_none() {
+                return Err("usage: apdt quartus-fit cancel <job-id>".into());
+            }
+            let mut obj = Map::new();
+            attach_ssh_overrides(&mut obj, rest)?;
+            if let Some(id) = job_id {
+                obj.insert("job_id".into(), json!(id));
+            }
+            if let Some(tail) = parse_opt_usize(rest, "--tail")? {
+                obj.insert("tail_lines".into(), json!(tail));
+            }
+            if cancel {
+                obj.insert("cancel".into(), json!(true));
+            }
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_status", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let busy = res["vm_busy"].as_bool().unwrap_or(false);
+                if let Some(job) = res.get("job").filter(|v| !v.is_null()) {
+                    let mut out = format!(
+                        "{} · state={} · vm_busy={busy} · lock_busy={}",
+                        job["job_id"].as_str().unwrap_or_default(),
+                        job["state"].as_str().unwrap_or_default(),
+                        res["lock_busy"].as_bool().unwrap_or(false)
+                    );
+                    if let Some(ec) = job["exit_code"].as_i64() {
+                        out.push_str(&format!(" · exit={ec}"));
+                    }
+                    if let Some(procs) = res["external_quartus_procs"].as_array()
+                        && !procs.is_empty()
+                    {
+                        out.push_str(&format!(" · quartus_procs={}", procs.len()));
+                    }
+                    if let Some(tail) = res["log_tail"].as_array()
+                        && !tail.is_empty()
+                    {
+                        for l in tail {
+                            if let Some(s) = l.as_str() {
+                                out.push('\n');
+                                out.push_str(s);
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    let count = res["recent_jobs"].as_array().map_or(0, Vec::len);
+                    let mut out = format!(
+                        "host={} · vm_busy={busy} · lock_busy={} · recent_jobs={count}",
+                        res["host"].as_str().unwrap_or_default(),
+                        res["lock_busy"].as_bool().unwrap_or(false),
+                    );
+                    if let Some(h) = res["lock_holder"].as_str() {
+                        out.push_str(&format!(" · holder={h}"));
+                    }
+                    if let Some(r) = res.get("resources").filter(|v| v.is_object()) {
+                        let mut parts = Vec::new();
+                        if let Some(l1) = r["load_1m"].as_f64() {
+                            if let Some(cores) = r["cpu_cores"].as_u64() {
+                                parts.push(format!("cpu=load {l1:.2}/{cores}c"));
+                            } else {
+                                parts.push(format!("cpu=load {l1:.2}"));
+                            }
+                        }
+                        if let (Some(used), Some(tot)) =
+                            (r["mem_used_mb"].as_u64(), r["mem_total_mb"].as_u64())
+                        {
+                            parts.push(format!("ram={used}/{tot}MB"));
+                        }
+                        if let (Some(used_kb), Some(tot_kb)) =
+                            (r["disk_used_kb"].as_u64(), r["disk_total_kb"].as_u64())
+                        {
+                            let pct = r["disk_used_percent"].as_u64().unwrap_or(0);
+                            parts.push(format!(
+                                "disk={:.1}/{:.1}GB ({pct}%)",
+                                used_kb as f64 / (1024.0 * 1024.0),
+                                tot_kb as f64 / (1024.0 * 1024.0)
+                            ));
+                        }
+                        if !parts.is_empty() {
+                            out.push_str(&format!("\n  resources: {}", parts.join(" · ")));
+                        }
+                    }
+                    if let Some(aprocs) =
+                        res["active_processes"].as_array().filter(|a| !a.is_empty())
+                    {
+                        for p in aprocs {
+                            let user = p["user"].as_str().unwrap_or("?");
+                            let src = p["source"].as_str().unwrap_or("external");
+                            let tag = match (src, p["job_id"].as_str()) {
+                                ("apdt", Some(jid)) => format!("apdt:{jid}"),
+                                _ => src.to_string(),
+                            };
+                            let pid = p["pid"].as_u64().unwrap_or(0);
+                            let cpu = p["cpu_percent"].as_f64().unwrap_or(0.0);
+                            let mem = p["mem_percent"].as_f64().unwrap_or(0.0);
+                            let cmd = p["command"].as_str().unwrap_or_default();
+                            out.push_str(&format!(
+                                "\n  proc [{tag}] {user} pid={pid} cpu={cpu:.1}% mem={mem:.1}%: {cmd}"
+                            ));
+                        }
+                    } else if let Some(procs) = res["external_quartus_procs"].as_array() {
+                        for p in procs {
+                            if let Some(line) = p.as_str() {
+                                out.push_str(&format!("\n  proc: {line}"));
+                            }
+                        }
+                    }
+                    if let Some(jobs) = res["recent_jobs"].as_array() {
+                        for j in jobs {
+                            out.push_str(&format!(
+                                "\n  {} · {}",
+                                j["job_id"].as_str().unwrap_or_default(),
+                                j["state"].as_str().unwrap_or_default(),
+                            ));
+                        }
+                    }
+                    out
+                }
+            })
+        }
+        "pull" => {
+            let pos = positionals(rest);
+            let (job_id, local_out_dir) = if value(rest, "--remote-dir").is_some() && pos.len() == 1
+            {
+                (None, pos[0])
+            } else {
+                let first = pos.first().copied().ok_or(
+                    "usage: apdt quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full]",
+                )?;
+                let second = pos.get(1).copied().ok_or("missing <local-out-dir> path")?;
+                (Some(first), second)
+            };
+            let payload = build_pull_payload(rest, job_id, local_out_dir)?;
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_pull", &payload)?;
+            emit(json_out, &res, || format_pull_summary(&res))
+        }
+        "wait" => {
+            let pos = positionals(rest);
+            let job_id = pos.first().copied().ok_or(
+                "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full]",
+            )?;
+            let poll_secs = parse_opt_usize(rest, "--poll-secs")?.unwrap_or(10) as u64;
+            let timeout_secs = parse_opt_usize(rest, "--timeout-secs")?.unwrap_or(3600) as u64;
+            let status = wait_for_fit_job(rest, job_id, poll_secs, timeout_secs, json_out)?;
+            let final_state = status
+                .pointer("/job/state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let pull_res = if let Some(out_dir) = value(rest, "--pull") {
+                if final_state == "succeeded" || final_state == "failed" {
+                    let payload = build_pull_payload(rest, Some(job_id), out_dir)?;
+                    Some(invoke_with_cli_callbacks(
+                        "pocket_quartus_fit_pull",
+                        &payload,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let combined = json!({
+                "status": status,
+                "pull": pull_res,
+            });
+            let ok = final_state == "succeeded";
+            emit(json_out, &combined, || {
+                let mut msg = format!("{job_id}: {final_state}");
+                if let Some(ref p) = pull_res {
+                    msg.push('\n');
+                    msg.push_str(&format_pull_summary(p));
+                }
+                msg
+            })?;
+            if !ok {
+                return Err(format!("fit job {job_id} ended with state '{final_state}'"));
+            }
+            Ok(())
+        }
+        "run" => {
+            let start_payload = parse_start_payload(rest)?;
+            let started = invoke_with_cli_callbacks("pocket_quartus_fit_start", &start_payload)?;
+            let job_id = started["job_id"]
+                .as_str()
+                .ok_or("missing job_id from start")?
+                .to_string();
+            if !json_out {
+                eprintln!(
+                    "started {job_id} on {}",
+                    started["host"].as_str().unwrap_or_default()
+                );
+            }
+            let poll_secs = parse_opt_usize(rest, "--poll-secs")?.unwrap_or(10) as u64;
+            let timeout_secs = parse_opt_usize(rest, "--timeout-secs")?.unwrap_or(3600) as u64;
+            let status = wait_for_fit_job(rest, &job_id, poll_secs, timeout_secs, json_out)?;
+            let final_state = status
+                .pointer("/job/state")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let pull_res = if let Some(out_dir) = value(rest, "--pull") {
+                if final_state == "succeeded" || final_state == "failed" {
+                    let payload = build_pull_payload(rest, Some(&job_id), out_dir)?;
+                    Some(invoke_with_cli_callbacks(
+                        "pocket_quartus_fit_pull",
+                        &payload,
+                    )?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let combined = json!({
+                "start": started,
+                "status": status,
+                "pull": pull_res,
+            });
+            emit(json_out, &combined, || {
+                let mut msg = format!("{job_id}: {final_state}");
+                if let Some(ref p) = pull_res {
+                    msg.push('\n');
+                    msg.push_str(&format_pull_summary(p));
+                }
+                msg
+            })?;
+            if final_state != "succeeded" {
+                return Err(format!("fit job {job_id} ended with state '{final_state}'"));
+            }
+            Ok(())
+        }
+        "" => Err("usage: apdt quartus-fit <config|start|status|cancel|wait|pull|run> ...".into()),
+        other => Err(format!(
+            "unknown quartus-fit subcommand '{other}' (expected config, start, status, cancel, wait, pull, run)"
+        )),
+    }
+}

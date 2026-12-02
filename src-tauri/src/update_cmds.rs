@@ -527,12 +527,13 @@ fn install_macos_dmg(
     let _ = fs::remove_dir_all(&staged_old);
     let _ = fs::remove_file(dmg_path);
 
-    let relaunch_path = current_bundle.clone();
+    let relaunch_str = current_bundle.to_string_lossy().into_owned();
     let app_handle = app.clone();
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(350));
-        let _ = Command::new("open").arg("-n").arg(&relaunch_path).spawn();
-        thread::sleep(Duration::from_millis(150));
+        thread::sleep(Duration::from_millis(200));
+        let _ = Command::new("/bin/sh")
+            .args(["-c", "sleep 0.9; open \"$1\"", "_", &relaunch_str])
+            .spawn();
         request_quit(&app_handle);
     });
 

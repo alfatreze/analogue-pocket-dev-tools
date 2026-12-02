@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Analogue Pocket Dev Tools reads and installs openFPGA cores, platforms, and saves on your Analogue Pocket SD card.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Analogue Pocket Dev Tools reads openFPGA core packages, Quartus reports, and build artifacts from your Downloads folder.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Analogue Pocket Dev Tools reads openFPGA projects and manifests from your Documents folder.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Analogue Pocket Dev Tools reads openFPGA packages and artwork from your Desktop folder.</string>
+</dict>
+</plist>
