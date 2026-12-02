@@ -304,7 +304,7 @@
           <span class="upd-dot" aria-hidden="true"></span>
           Update v{updateStatus.latest_version}
         {:else}
-          v{updateStatus?.current_version ?? '0.2.0'} · Updates
+          v{updateStatus?.current_version ?? '0.2.1'} · Updates
         {/if}
       </Button>
       <Button variant="ghost" size="sm" on:click={() => toggleBackground(!runInBackground)}>
@@ -320,7 +320,7 @@
       <div class="update-panel" role="dialog" aria-label="App updates">
         <div class="upd-head">
           <strong>App Updates</strong>
-          <small>Installed v{updateStatus?.current_version ?? '0.2.0'}</small>
+          <small>Installed v{updateStatus?.current_version ?? '0.2.1'}</small>
         </div>
 
         {#if updateStatus?.update_available && updateStatus.latest_version}

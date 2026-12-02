@@ -2549,6 +2549,18 @@ fn quartus_report_enforces_recovery_removal_slack_and_latest_mtime() {
     )
     .unwrap();
 
+    let fit_latin1 = out.join("latin1.fit.rpt");
+    fs::write(
+        &fit_latin1,
+        b"; Fitter Resource Usage Summary ;\n\
+          ; Device                        ; 5CEBA4F23C8 ;\n\
+          ; Logic utilization (in ALMs)   ; 4,321 / 18,480 ( 23 % ) ;\n\
+          ; Total block memory bits       ; 128,000 / 1,802,240 ( 7 % ) ;\n\
+          ; M10K blocks                   ; 18 / 176 ( 10 % ) ;\n\
+          ; Low Junction Temperature      ; 0 \xb0C ;\n",
+    )
+    .unwrap();
+
     let summary =
         apdt_core::quartus_report::analyze(&apdt_core::quartus_report::QuartusReportInput {
             dir: Some(dir.path().to_string_lossy().into_owned()),
@@ -2557,6 +2569,8 @@ fn quartus_report_enforces_recovery_removal_slack_and_latest_mtime() {
             sta_rpt: None,
         })
         .expect("quartus analyze");
+    assert_eq!(summary.resources.alms_used, Some(4_321));
+    assert_eq!(summary.resources.m10k_used, Some(18));
     assert!(
         summary
             .files_parsed

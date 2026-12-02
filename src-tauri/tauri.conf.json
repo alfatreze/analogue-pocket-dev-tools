@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Analogue Pocket Dev Tools",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "identifier": "com.alfatreze.analogue-pocket-dev-tools",
   "build": {
     "beforeDevCommand": {

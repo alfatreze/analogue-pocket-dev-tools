@@ -675,15 +675,15 @@ export function installDevMock(): void {
           return null;
         case 'app_update_status':
           return {
-            current_version: '0.2.0',
-            latest_version: '0.2.0',
+            current_version: '0.2.1',
+            latest_version: '0.2.1',
             update_available: false,
             auto_check: mockAppAutoUpdate,
             release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.0',
+            release_title: 'Analogue Pocket Dev Tools v0.2.1',
             release_notes: 'Running the latest release.',
             published_at: '',
-            asset_name: 'Analogue Pocket Dev Tools_0.2.0_aarch64.dmg',
+            asset_name: 'Analogue Pocket Dev Tools_0.2.1_aarch64.dmg',
             asset_size: 18_500_000,
             can_install_in_place: true,
             checked_at: 1796144000,
@@ -691,15 +691,15 @@ export function installDevMock(): void {
           };
         case 'app_update_check':
           return {
-            current_version: '0.2.0',
-            latest_version: '0.2.0',
+            current_version: '0.2.1',
+            latest_version: '0.2.1',
             update_available: false,
             auto_check: mockAppAutoUpdate,
             release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.0',
+            release_title: 'Analogue Pocket Dev Tools v0.2.1',
             release_notes: 'You are on the latest available release.',
             published_at: '2026-12-01T20:00:00Z',
-            asset_name: 'Analogue Pocket Dev Tools_0.2.0_aarch64.dmg',
+            asset_name: 'Analogue Pocket Dev Tools_0.2.1_aarch64.dmg',
             asset_size: 18_500_000,
             can_install_in_place: true,
             checked_at: 1796144100,
@@ -708,12 +708,12 @@ export function installDevMock(): void {
         case 'app_update_set_auto_check':
           mockAppAutoUpdate = Boolean(args.enabled);
           return {
-            current_version: '0.2.0',
-            latest_version: '0.2.0',
+            current_version: '0.2.1',
+            latest_version: '0.2.1',
             update_available: false,
             auto_check: mockAppAutoUpdate,
             release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.0',
+            release_title: 'Analogue Pocket Dev Tools v0.2.1',
             release_notes: '',
             published_at: '',
             asset_name: null,
@@ -727,7 +727,7 @@ export function installDevMock(): void {
             installed_in_place: false,
             relaunching: false,
             downloaded_path: null,
-            message: 'Already on latest version v0.2.0.',
+            message: 'Already on latest version v0.2.1.',
           };
         default:
           return null;

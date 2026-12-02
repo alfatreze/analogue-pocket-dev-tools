@@ -5,6 +5,7 @@ use crate::{ErrorCode, TauError};
 use std::{
     collections::BTreeSet,
     fs,
+    io::Read as _,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -498,7 +499,21 @@ fn read_capped_rpt(path: &Path) -> Result<String, TauError> {
             ),
         ));
     }
-    Ok(fs::read_to_string(path)?)
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_RPT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RPT_BYTES {
+        return Err(TauError::e(
+            ErrorCode::Io,
+            format!(
+                "Quartus report '{}' exceeds {} MiB limit.",
+                path.display(),
+                MAX_RPT_BYTES >> 20,
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn scan_warnings(text: &str, sdc_set: &mut BTreeSet<String>, crit_set: &mut BTreeSet<String>) {
