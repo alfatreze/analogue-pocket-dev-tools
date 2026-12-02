@@ -11,7 +11,7 @@ use crate::{
     device, diag, diagnostics,
     icon::Fit,
     image_convert::{self, ImageSlot},
-    inspect_card, menu_symptoms, openfpga_submit,
+    inspect_card, inspect_card_core, menu_symptoms, openfpga_submit,
     package_editor::{self, PackagePatch, ScaffoldSpec},
     quartus_fit::{
         self, FitStatusInput, PullFitInput, StartFitInput, SystemSshTransport, VmConfigInput,
@@ -705,6 +705,7 @@ pub fn list_tools() -> Vec<Value> {
                     "remote_output_subdir": { "type": "string", "description": "Output directory inside remote_dir (default 'output_files')." },
                     "local_out_dir": { "type": "string", "description": "Local destination directory where reports/.rbf are written." },
                     "include_rbf": { "type": "boolean", "description": "Also pull *.rbf bitstream files alongside .rpt reports (default false)." },
+                    "extra_files": { "type": "array", "items": { "type": "string" }, "description": "Additional filename/glob patterns relative to remote_output_dir (e.g. 'post_map_sta.log', '*.log') to copy alongside default .map/.fit/.sta/.asm.rpt files." },
                     "baseline_dir": { "type": "string", "description": "Optional baseline Quartus report directory to diff automatically via quartus_report::compare." },
                     "summary": { "type": "boolean", "description": "Use compact summary mode for auto-parsed report (default true)." }
                 }
@@ -780,13 +781,15 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_card_install_plan",
-            "Dry-run installing a package .zip onto a card root, reporting exact file operations, confirmation_token (also aliased as id), and preserved user assets.",
+            "Dry-run installing a package .zip onto a card root, reporting exact file operations, confirmation_token (also aliased as id), and preserved/skipped user assets.",
             json!({
                 "type": "object",
                 "required": ["zip_path", "card_root"],
                 "properties": {
                     "zip_path": { "type": "string", "description": "Path to core package .zip." },
-                    "card_root": { "type": "string", "description": "Mounted SD card root directory." }
+                    "card_root": { "type": "string", "description": "Mounted SD card root directory." },
+                    "preserve_assets": { "type": "boolean", "description": "Keep existing Assets/... files already on the card (skip overwriting them while still installing new assets). Must match between install_plan and install." },
+                    "skip_assets": { "type": "boolean", "description": "Skip all Assets/... entries from the package zip unconditionally (update Cores/ and Platforms/ only). Must match between install_plan and install." }
                 }
             }),
             ToolHints::read_only("Plan Card Package Install"),
@@ -802,7 +805,9 @@ pub fn list_tools() -> Vec<Value> {
                     "card_root": { "type": "string", "description": "Mounted SD card root directory." },
                     "backup_dir": { "type": "string", "description": "Backup directory outside card_root (defaults to system temp apdt-card-backups)." },
                     "confirmation_token": { "type": "string", "description": "Exact plan.confirmation_token (or plan.id) returned by pocket_card_install_plan for this zip and card_root." },
-                    "confirm": { "type": "boolean", "description": "Must be true to execute the SD card write." }
+                    "confirm": { "type": "boolean", "description": "Must be true to execute the SD card write." },
+                    "preserve_assets": { "type": "boolean", "description": "Keep existing Assets/... files already on the card (skip overwriting them while still installing new assets). Must match between install_plan and install." },
+                    "skip_assets": { "type": "boolean", "description": "Skip all Assets/... entries from the package zip unconditionally (update Cores/ and Platforms/ only). Must match between install_plan and install." }
                 }
             }),
             ToolHints::destructive("Install Core Package to Card", false, false),
@@ -1723,6 +1728,7 @@ fn call_tool_inner(
                 remote_output_subdir: opt_str(args, "remote_output_subdir").map(str::to_string),
                 local_out_dir: req_str(args, "local_out_dir")?.to_string(),
                 include_rbf: opt_bool(args, "include_rbf").unwrap_or(false),
+                extra_files: str_vec(args, "extra_files"),
                 baseline_dir: opt_str(args, "baseline_dir").map(str::to_string),
                 summary: opt_bool(args, "summary"),
             };
@@ -1867,16 +1873,16 @@ fn call_tool_inner(
                 .get("only_issues")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let card_info = inspect_card(root)?;
-            let mut reports = Vec::with_capacity(card_info.cores.len());
-            for c in &card_info.cores {
-                if let Some(id) = core_filter
-                    && c.id != id
-                {
-                    continue;
-                }
+            let cores: Vec<_> = if let Some(id) = core_filter {
+                core_install::validate_core_id(id)?;
+                inspect_card_core(root, id)?.into_iter().collect()
+            } else {
+                inspect_card(root)?.cores
+            };
+            let mut reports = Vec::with_capacity(cores.len());
+            for c in &cores {
                 let lint = core_lint::lint_card_core(root, &c.id)?;
-                let symptoms = menu_symptoms::symptoms(root, &c.id);
+                let symptoms = menu_symptoms::symptoms_with_lint(root, &c.id, Some(&lint));
                 if only_issues && lint.errors == 0 && lint.warnings == 0 && symptoms.is_empty() {
                     continue;
                 }
@@ -1898,7 +1904,17 @@ fn call_tool_inner(
         "pocket_card_install_plan" => {
             let zip_path = Path::new(req_str(args, "zip_path")?);
             let root = Path::new(req_str(args, "card_root")?);
-            let plan = core_install::plan_install(zip_path, root)?;
+            let options = core_install::InstallOptions {
+                preserve_assets: args
+                    .get("preserve_assets")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                skip_assets: args
+                    .get("skip_assets")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
+            let plan = core_install::plan_install_with_options(zip_path, root, options)?;
             json_tool_ok(&plan)
         }
         "pocket_card_install" => {
@@ -1916,6 +1932,16 @@ fn call_tool_inner(
             let zip_path = Path::new(req_str(args, "zip_path")?);
             let root = Path::new(req_str(args, "card_root")?);
             let tok = req_str(args, "confirmation_token")?;
+            let options = core_install::InstallOptions {
+                preserve_assets: args
+                    .get("preserve_assets")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                skip_assets: args
+                    .get("skip_assets")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            };
             let backup_dir = opt_str(args, "backup_dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| env::temp_dir().join("apdt-card-backups"));
@@ -1925,19 +1951,15 @@ fn call_tool_inner(
                     "Refused: backup_dir must not be inside card_root.",
                 ));
             }
-            let plan = core_install::plan_install(zip_path, root)?;
-            if tok != plan.confirmation_token && tok != plan.id {
-                return Err(TauError::e(
-                    ErrorCode::ConfirmationMismatch,
-                    format!(
-                        "Install confirmation_token '{tok}' does not match planned confirmation_token '{}'.",
-                        plan.confirmation_token
-                    ),
-                ));
-            }
             let stamp = unix_now().to_string();
-            let report =
-                core_install::execute_install(zip_path, root, &backup_dir, &plan.id, &stamp)?;
+            let report = core_install::execute_install_with_options(
+                zip_path,
+                root,
+                &backup_dir,
+                tok,
+                &stamp,
+                options,
+            )?;
             json_tool_ok(&report)
         }
         "pocket_card_eject" => {

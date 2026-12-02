@@ -698,6 +698,27 @@ fn apdt_version_and_compact_quartus_summary_work_cleanly() {
         .unwrap();
     assert!(!bad_host.status.success());
 
+    let bad_host_json = Command::new(env!("CARGO_BIN_EXE_apdt"))
+        .args([
+            "quartus-fit",
+            "config",
+            "--host",
+            "-oProxyCommand=bad",
+            "--json",
+        ])
+        .env("APDT_CONFIG_DIR", cfg_dir.path())
+        .output()
+        .unwrap();
+    assert!(!bad_host_json.status.success());
+    let err_payload: Value = serde_json::from_slice(&bad_host_json.stdout).expect("json error");
+    assert_eq!(err_payload["ok"], false);
+    assert!(
+        err_payload["error"]
+            .as_str()
+            .is_some_and(|s| s.contains("invalid SSH host")),
+        "{err_payload}"
+    );
+
     // Verify grouped `--ram-warnings` text output & `--all-ram-warnings --json`
     fs::write(
         out_dir.join("core.map.rpt"),
@@ -794,4 +815,61 @@ Warning (14320): Synthesized away node \"gpu|u_ram_unused_0\"
     assert!(cmp_txt.contains("RAM entries (1/1):"), "{cmp_txt}");
     assert!(cmp_txt.contains("[changed] |top|u_ram|mem_0"), "{cmp_txt}");
     assert!(cmp_txt.contains("M10K -> MLAB"), "{cmp_txt}");
+}
+
+#[test]
+fn card_subcommand_help_prints_flags_and_examples() {
+    for (args, expected_snippets) in [
+        (
+            vec!["card", "install-plan", "--help"],
+            vec![
+                "--preserve-assets",
+                "--skip-assets",
+                "--json",
+                "Examples:",
+                "apdt card install-plan",
+            ],
+        ),
+        (
+            vec!["card", "install", "--help"],
+            vec![
+                "--token",
+                "--confirm",
+                "--backup-dir",
+                "--preserve-assets",
+                "--skip-assets",
+                "Examples:",
+                "apdt card install",
+            ],
+        ),
+        (
+            vec!["card", "eject", "--help"],
+            vec!["--confirm", "--json", "Examples:", "apdt card eject"],
+        ),
+        (
+            vec!["card", "help", "install"],
+            vec!["--token", "--preserve-assets", "--skip-assets", "Examples:"],
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_apdt"))
+            .args(&args)
+            .output()
+            .expect("run apdt card help");
+        assert!(
+            out.status.success(),
+            "args={args:?} failed: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("(run `apdt card --help` for all subcommands)"),
+            "stub help printed for {args:?}: {stdout}"
+        );
+        for snippet in expected_snippets {
+            assert!(
+                stdout.contains(snippet),
+                "missing '{snippet}' in {args:?} help:\n{stdout}"
+            );
+        }
+    }
 }

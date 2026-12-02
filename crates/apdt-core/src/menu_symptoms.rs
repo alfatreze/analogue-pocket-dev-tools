@@ -44,6 +44,16 @@ fn newest(dir: &Path, depth: u8) -> Option<SystemTime> {
 
 /// Why `id` might not be in the menu, most likely first. An empty list means none of the usual causes was found.
 pub fn symptoms(card: &Path, id: &str) -> Vec<Finding> {
+    symptoms_with_lint(card, id, None)
+}
+
+/// Same as [`symptoms`], reusing a precomputed [`crate::core_lint::LintReport`] when available so callers
+/// (such as `pocket_check_card` and `check_installed`) do not walk the card a second time.
+pub fn symptoms_with_lint(
+    card: &Path,
+    id: &str,
+    precomputed_lint: Option<&crate::core_lint::LintReport>,
+) -> Vec<Finding> {
     let mut out = Vec::new();
     let live = card.join("Cores").join(id);
     if !live.join("core.json").is_file() {
@@ -99,7 +109,15 @@ pub fn symptoms(card: &Path, id: &str) -> Vec<Finding> {
             out.push(finding("M5", Severity::Warning, format!("{field} is {n} characters; the documented limit is {max}. An over-long field has been seen to make a core vanish."), format!("Shorten {field} to {max} characters or fewer.")));
         }
     }
-    if let Ok(l) = crate::core_lint::lint_card_core(card, id) {
+    let owned_lint;
+    let lint_ref = match precomputed_lint {
+        Some(l) => Some(l),
+        None => {
+            owned_lint = crate::core_lint::lint_card_core(card, id).ok();
+            owned_lint.as_ref()
+        }
+    };
+    if let Some(l) = lint_ref {
         for f in l.findings.iter().filter(|f| f.severity == Severity::Error) {
             out.push(Finding {
                 id: format!("M6:{}", f.id),

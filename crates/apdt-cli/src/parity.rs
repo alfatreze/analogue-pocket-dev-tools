@@ -88,11 +88,11 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ),
     (
         "pocket_card_install_plan",
-        "card install-plan <package.zip> <card-root>",
+        "card install-plan <package.zip> <card-root> [--preserve-assets] [--skip-assets]",
     ),
     (
         "pocket_card_install",
-        "card install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>]",
+        "card install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>] [--preserve-assets] [--skip-assets]",
     ),
     ("pocket_card_eject", "card eject <card-root> --confirm"),
     ("pocket_card_role", "role <card-root> [real|test]"),
@@ -371,15 +371,120 @@ pub fn run_verify_bitstream(args: &[String], json_out: bool) -> Result<(), Strin
     })
 }
 
+const CARD_HELP: &str = "\
+apdt card — Discover mounted Pocket SD cards, lint cores, install packages, and eject volumes
+
+Subcommands:
+  list          Discover mounted Analogue Pocket SD cards / removable volumes [--json]
+  check         Lint installed cores and diagnose menu-visibility symptoms:
+                  <card-root> [--core-id <id>] [--only-issues] [--json]
+  install-plan  Dry-run installing a core .zip and compute a zip-bound confirmation token:
+                  <package.zip> <card-root> [--preserve-assets] [--skip-assets] [--json]
+  install       Install a core .zip onto a card with backup and SHA-256 read-back verification:
+                  <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>]
+                  [--preserve-assets] [--skip-assets] [--json]
+  eject         Safely eject a mounted removable SD card volume:
+                  <card-root> --confirm [--json]
+  role          Read or set a card's .omega-role safeguard:
+                  <card-root> [real|test] [--json]
+
+Run `apdt card <subcommand> --help` (or `apdt card help <subcommand>`) for flags and examples.";
+
+fn card_subcommand_help(sub: &str) -> &'static str {
+    match sub {
+        "list" => "\
+usage: apdt card list [--json]
+
+Discover mounted Analogue Pocket SD cards or removable volumes containing
+Cores/, Assets/, or Platforms/. Surfaces macOS TCC-blocked volumes fast.
+
+Examples:
+  apdt card list
+  apdt card list --json",
+        "check" => "\
+usage: apdt card check <card-root> [--core-id <id>] [--only-issues] [--json]
+
+Scan an Analogue Pocket SD card root, lint installed cores, and report menu symptoms.
+(Alias for `apdt check-card`.)
+
+Options:
+  --core-id <id>   Inspect only the named installed core (Author.Shortname)
+  --only-issues    Return only cores with lint errors/warnings or menu symptoms
+  --json           Emit structured JSON output
+
+Examples:
+  apdt card check /Volumes/POCKET
+  apdt card check /Volumes/POCKET --core-id alfatreze.SpectrumDeck --only-issues --json",
+        "install-plan" => "\
+usage: apdt card install-plan <package.zip> <card-root> [--preserve-assets] [--skip-assets] [--json]
+
+Dry-run installing a core package .zip onto a card root and return exact counts,
+skipped asset paths, and a bound `confirmation_token` for `apdt card install`.
+
+Options:
+  --preserve-assets  Keep existing Assets/... files already on the card while
+                     still installing new assets from the zip
+  --skip-assets      Skip all Assets/... entries from the zip (update Cores/ and
+                     Platforms/ only; protects custom catalogs and artwork)
+  --json             Emit structured JSON output
+
+Examples:
+  apdt card install-plan ./core.zip /Volumes/POCKET --preserve-assets --json
+  apdt card install-plan ./core.zip /Volumes/POCKET --skip-assets",
+        "install" => "\
+usage: apdt card install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>] [--preserve-assets] [--skip-assets] [--json]
+
+Install a vetted core .zip onto a Pocket SD card with backup of Cores/<id>,
+per-file SHA-256 read-back verification, and /System/*_cache.bin clearing.
+
+Options:
+  --token <token>    Exact confirmation_token (or id) returned by `apdt card install-plan`
+                     for this zip, card_root, and asset-preservation flags
+  --confirm          Required confirmation flag to execute SD card writes
+  --backup-dir <dir> Backup directory outside card_root (defaults to temp apdt-card-backups)
+  --preserve-assets  Keep existing Assets/... files already on the card (must match install-plan)
+  --skip-assets      Skip all Assets/... entries from the zip (must match install-plan)
+  --json             Emit structured JSON output
+
+Examples:
+  apdt card install ./core.zip /Volumes/POCKET --token <TOK> --confirm --preserve-assets
+  apdt card install ./core.zip /Volumes/POCKET --token <TOK> --confirm --skip-assets --json",
+        "eject" => "\
+usage: apdt card eject <card-root> --confirm [--json]
+
+Safely unmount/eject a mounted removable Analogue Pocket SD card volume after
+acquiring the card-write lock. Refuses non-removable or system directories.
+
+Options:
+  --confirm          Required confirmation flag to execute volume ejection
+  --json             Emit structured JSON output
+
+Examples:
+  apdt card eject /Volumes/POCKET --confirm
+  apdt card eject /Volumes/POCKET --confirm --json",
+        "role" => "\
+usage: apdt card role <card-root> [real|test] [--json]
+
+Read or set a card's .omega-role safeguard ('real' clears the marker; 'test' marks it).
+
+Examples:
+  apdt card role /Volumes/POCKET
+  apdt card role /Volumes/POCKET test --json",
+        _ => CARD_HELP,
+    }
+}
+
 pub fn run_card(args: &[String], json_out: bool) -> Result<(), String> {
-    if args
-        .first()
-        .is_some_and(|s| matches!(s.as_str(), "--help" | "-h" | "help"))
-    {
-        println!(
-            "usage: apdt card <list|check|install-plan|install|eject|role> ...\n  list\n  check <card-root> [--core-id <id>] [--only-issues]\n  install-plan <package.zip> <card-root>\n  install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>]\n  eject <card-root> --confirm\n  role <card-root> [real|test]"
-        );
-        return Ok(());
+    if let Some(first) = args.first().map(String::as_str) {
+        if matches!(first, "--help" | "-h") {
+            println!("{CARD_HELP}");
+            return Ok(());
+        }
+        if first == "help" {
+            let target = args.get(1).map(String::as_str).unwrap_or("");
+            println!("{}", card_subcommand_help(target));
+            return Ok(());
+        }
     }
     let sub = args.first().map(String::as_str).unwrap_or("list");
     let rest = if args.is_empty() || sub.starts_with('-') {
@@ -388,7 +493,7 @@ pub fn run_card(args: &[String], json_out: bool) -> Result<(), String> {
         &args[1..]
     };
     if wants_help(rest) {
-        println!("usage: apdt card {sub} ... (run `apdt card --help` for all subcommands)");
+        println!("{}", card_subcommand_help(sub));
         return Ok(());
     }
     match sub {
@@ -416,29 +521,38 @@ pub fn run_card(args: &[String], json_out: bool) -> Result<(), String> {
         "check" => run_check_card_parity(rest, json_out),
         "install-plan" => {
             let pos = positionals(rest);
-            let zip_path = pos
-                .first()
-                .copied()
-                .ok_or("usage: apdt card install-plan <package.zip> <card-root>")?;
-            let card_root = pos.get(1).copied().ok_or("missing <card-root> path")?;
-            let res = invoke_with_cli_callbacks(
-                "pocket_card_install_plan",
-                &json!({ "zip_path": zip_path, "card_root": card_root }),
+            let zip_path = pos.first().copied().ok_or(
+                "usage: apdt card install-plan <package.zip> <card-root> [--preserve-assets] [--skip-assets]",
             )?;
+            let card_root = pos.get(1).copied().ok_or("missing <card-root> path")?;
+            let mut payload = json!({ "zip_path": zip_path, "card_root": card_root });
+            if flag(rest, "--preserve-assets") {
+                payload["preserve_assets"] = json!(true);
+            }
+            if flag(rest, "--skip-assets") {
+                payload["skip_assets"] = json!(true);
+            }
+            let res = invoke_with_cli_callbacks("pocket_card_install_plan", &payload)?;
             emit(json_out, &res, || {
-                format!(
+                let skipped = res["skipped_asset_files"].as_array().map_or(0, Vec::len);
+                let base = format!(
                     "{} -> {} · {} files · confirmation_token={}",
                     res["core_id"].as_str().unwrap_or_default(),
                     card_root,
                     res["files"].as_u64().unwrap_or(0),
                     res["confirmation_token"].as_str().unwrap_or_default()
-                )
+                );
+                if skipped > 0 {
+                    format!("{base} · skipping {skipped} asset(s)")
+                } else {
+                    base
+                }
             })
         }
         "install" => {
             let pos = positionals(rest);
             let zip_path = pos.first().copied().ok_or(
-                "usage: apdt card install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>]",
+                "usage: apdt card install <package.zip> <card-root> --token <token> --confirm [--backup-dir <dir>] [--preserve-assets] [--skip-assets]",
             )?;
             let card_root = pos.get(1).copied().ok_or("missing <card-root> path")?;
             let token = value(rest, "--token")
@@ -452,13 +566,25 @@ pub fn run_card(args: &[String], json_out: bool) -> Result<(), String> {
             if let Some(bdir) = value(rest, "--backup-dir") {
                 payload["backup_dir"] = json!(bdir);
             }
+            if flag(rest, "--preserve-assets") {
+                payload["preserve_assets"] = json!(true);
+            }
+            if flag(rest, "--skip-assets") {
+                payload["skip_assets"] = json!(true);
+            }
             let res = invoke_with_cli_callbacks("pocket_card_install", &payload)?;
             emit(json_out, &res, || {
-                format!(
+                let skipped = res["skipped_assets"].as_array().map_or(0, Vec::len);
+                let base = format!(
                     "installed {} onto {card_root} (verified {} files)",
                     res["core_id"].as_str().unwrap_or_default(),
                     res["verified_files"].as_u64().unwrap_or(0)
-                )
+                );
+                if skipped > 0 {
+                    format!("{base} · skipped {skipped} asset(s)")
+                } else {
+                    base
+                }
             })
         }
         "eject" => {
@@ -1034,11 +1160,11 @@ Subcommands:\n\
   status   [<job-id>] [--tail N] [--cancel]\n\
   cancel   <job-id>\n\
   wait     <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>]\n\
-           [--include-rbf] [--baseline <dir>] [--full]\n\
+           [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
   pull     (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>]\n\
-           [--include-rbf] [--baseline <dir>] [--full]\n\
+           [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
   run      [all `start` options] [--poll-secs N] [--timeout-secs N]\n\
-           [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full]\n\
+           [--pull <out-dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
 \n\
 Queueing & disconnect safety:\n\
   `start` (and the launch phase of `run`) uploads a self-contained job script and\n\
@@ -1074,13 +1200,13 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
             "usage: apdt quartus-fit cancel [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]"
         }
         "wait" => {
-            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         "pull" => {
-            "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         "run" => {
-            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>) [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>) [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         _ => QUARTUS_FIT_HELP,
     }
@@ -1197,6 +1323,11 @@ fn build_pull_payload(
     obj.insert("local_out_dir".into(), json!(local_out_dir));
     if flag(args, "--include-rbf") {
         obj.insert("include_rbf".into(), json!(true));
+    }
+    let mut extra_files = comma_or_repeat_values(args, "--extra-file");
+    extra_files.extend(comma_or_repeat_values(args, "--glob"));
+    if !extra_files.is_empty() {
+        obj.insert("extra_files".into(), json!(extra_files));
     }
     if let Some(base) = value(args, "--baseline") {
         obj.insert("baseline_dir".into(), json!(base));

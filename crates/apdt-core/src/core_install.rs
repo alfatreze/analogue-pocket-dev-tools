@@ -1,7 +1,7 @@
 //! Standalone Pocket core package installer & older-build remover for
 //! Analogue Pocket Dev Tools (`BuildsView` / `UpdatePlanView`).
 
-use crate::{ErrorCode, TauError, core_pack, core_package::Limits, core_preview, update};
+use crate::{ErrorCode, TauError, core_pack, core_package::Limits, update};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -41,6 +41,17 @@ pub fn validate_core_id(core_id: &str) -> Result<(), TauError> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InstallOptions {
+    /// Keep any existing `Assets/...` file already present on the card; still install new assets that do not yet exist.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub preserve_assets: bool,
+    /// Skip all `Assets/...` entries from the package unconditionally (firmware/core + platform update only).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skip_assets: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InstallPlan {
@@ -53,6 +64,14 @@ pub struct InstallPlan {
     pub files: usize,
     pub asset_files: usize,
     pub uncompressed_bytes: u64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub preserve_assets: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skip_assets: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub files_to_write: usize,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skipped_asset_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,6 +88,8 @@ pub struct InstallReport {
     pub cleared_caches: Vec<String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub bitstream_sha256s: BTreeMap<String, String>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub skipped_assets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,7 +121,22 @@ fn confirm_token(tag: &str, card: &Path, core_id: &str, extra: &str) -> String {
     format!("{:x}", h.finalize())[..16].to_string()
 }
 
+fn is_asset_path(rel: &Path) -> bool {
+    rel.components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|first| first.eq_ignore_ascii_case("Assets"))
+}
+
 pub fn plan_install(zip_path: &Path, card: &Path) -> Result<InstallPlan, TauError> {
+    plan_install_with_options(zip_path, card, InstallOptions::default())
+}
+
+pub fn plan_install_with_options(
+    zip_path: &Path,
+    card: &Path,
+    options: InstallOptions,
+) -> Result<InstallPlan, TauError> {
     if !card.is_dir() {
         return Err(TauError::e(
             ErrorCode::InvalidPathReference,
@@ -108,10 +144,41 @@ pub fn plan_install(zip_path: &Path, card: &Path) -> Result<InstallPlan, TauErro
         ));
     }
     let vetted = core_pack::vet_any(zip_path, Limits::default())?;
-    let _preview = core_preview::preview(zip_path, &vetted)?;
     let zip_sha256 = crate::sync::sha256_file(zip_path)?;
     let already_installed = card.join("Cores").join(&vetted.core_id).is_dir();
-    let token = confirm_token("install", card, &vetted.core_id, &zip_sha256);
+
+    let mut skipped_asset_files = Vec::new();
+    if options.skip_assets || options.preserve_assets {
+        let file = fs::File::open(zip_path)?;
+        let mut archive = ZipArchive::new(file)
+            .map_err(|e| TauError::e(ErrorCode::InstallRefused, e.to_string()))?;
+        for i in 0..archive.len() {
+            let entry = archive
+                .by_index(i)
+                .map_err(|e| TauError::e(ErrorCode::InstallRefused, e.to_string()))?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(rel) = safe_rel(entry.name()) else {
+                continue;
+            };
+            if is_asset_path(&rel) && (options.skip_assets || card.join(&rel).exists()) {
+                skipped_asset_files.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        skipped_asset_files.sort();
+    }
+
+    let files_to_write = vetted.files.saturating_sub(skipped_asset_files.len());
+    let token_extra = if !options.skip_assets && !options.preserve_assets {
+        zip_sha256
+    } else {
+        format!(
+            "{zip_sha256}|skip_assets={}|preserve_assets={}",
+            options.skip_assets, options.preserve_assets
+        )
+    };
+    let token = confirm_token("install", card, &vetted.core_id, &token_extra);
     Ok(InstallPlan {
         id: token.clone(),
         confirmation_token: token,
@@ -121,6 +188,10 @@ pub fn plan_install(zip_path: &Path, card: &Path) -> Result<InstallPlan, TauErro
         files: vetted.files,
         asset_files: vetted.asset_files,
         uncompressed_bytes: vetted.uncompressed_bytes,
+        preserve_assets: options.preserve_assets,
+        skip_assets: options.skip_assets,
+        files_to_write,
+        skipped_asset_files,
     })
 }
 
@@ -131,11 +202,29 @@ pub fn execute_install(
     confirmation: &str,
     stamp: &str,
 ) -> Result<InstallReport, TauError> {
-    let plan = plan_install(zip_path, card)?;
+    execute_install_with_options(
+        zip_path,
+        card,
+        backup_root,
+        confirmation,
+        stamp,
+        InstallOptions::default(),
+    )
+}
+
+pub fn execute_install_with_options(
+    zip_path: &Path,
+    card: &Path,
+    backup_root: &Path,
+    confirmation: &str,
+    stamp: &str,
+    options: InstallOptions,
+) -> Result<InstallReport, TauError> {
+    let plan = plan_install_with_options(zip_path, card, options)?;
     if plan.id != confirmation {
         return Err(TauError::e(
             ErrorCode::ConfirmationMismatch,
-            "Install confirmation token mismatch.",
+            "Install confirmation token mismatch (if --preserve-assets or --skip-assets was used in install-plan, pass the same flag(s) to install).",
         ));
     }
     let safe_stamp: String = stamp
@@ -158,6 +247,7 @@ pub fn execute_install(
     let mut bytes_written = 0u64;
     let mut verified_files = 0u64;
     let mut bitstream_sha256s = BTreeMap::new();
+    let mut skipped_assets = Vec::new();
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -167,6 +257,17 @@ pub fn execute_install(
             continue;
         };
         let dest = card.join(&rel);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if is_asset_path(&rel) {
+            if entry.is_dir() {
+                if options.skip_assets {
+                    continue;
+                }
+            } else if options.skip_assets || (options.preserve_assets && dest.exists()) {
+                skipped_assets.push(rel_str);
+                continue;
+            }
+        }
         if entry.is_dir() {
             fs::create_dir_all(&dest)?;
             continue;
@@ -194,12 +295,12 @@ pub fn execute_install(
             ));
         }
         verified_files += 1;
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
         if rel_str.to_ascii_lowercase().ends_with(".rbf_r") {
             bitstream_sha256s.insert(rel_str, actual_sha);
         }
         files_written += 1;
     }
+    skipped_assets.sort();
 
     let mut cleared_caches = Vec::new();
     for rel in update::CATALOG_CACHES {
@@ -218,6 +319,7 @@ pub fn execute_install(
         verified_files,
         cleared_caches,
         bitstream_sha256s,
+        skipped_assets,
     })
 }
 

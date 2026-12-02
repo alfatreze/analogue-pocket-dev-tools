@@ -189,16 +189,16 @@ apdt quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs
 
 #### `apdt quartus-fit`
 
-Disconnect-proof remote Quartus fit orchestrator for any SSH-accessible Linux VM (including UTM Linux guests running Quartus). Uses `rsync` for source sync, detects both active `flock` holds and external manual `quartus_*` processes (`--if-busy queue|refuse`), reports live VM resource telemetry (`resources` CPU/load, RAM, disk, and folder usage) and per-process owner attribution (`active_processes` distinguishing `apdt` vs `external` jobs) in `quartus-fit status`, detaches each job on the VM via `setsid` + `nohup` (`trap '' HUP`) so `--if-busy queue` keeps waiting/running even if SSH drops or the local shell closes, optionally injects `VIRTUAL_PIN ON` (`--virtual-pins`), sets `--top`, `--seed`, `--optimization-mode`, repeatable `--set-global KEY=VALUE`, explicit `--verilog` / `--sdc`, and sanitizes Clash IEEE-1364 escaped identifiers on VM copies (`--sanitize-identifiers`). Run `apdt quartus-fit --help` or `apdt quartus-fit <subcommand> --help` for full syntax.
+Disconnect-proof remote Quartus fit orchestrator for any SSH-accessible Linux VM (including UTM Linux guests running Quartus). Uses `rsync` for source sync into per-job isolated `remote_dir` directories (`<remote_base_dir>/<job_id>` unless `--remote-dir` is set), detects both active `flock` holds and external manual `quartus_*` processes (`--if-busy queue|refuse`), reports live VM resource telemetry (`resources` CPU/load, RAM, disk, and folder usage) and per-process owner attribution (`active_processes` distinguishing `apdt` vs `external` jobs) in `quartus-fit status`, detaches each job on the VM via `setsid` + `nohup` (`trap '' HUP`) so `--if-busy queue` keeps waiting/running even if SSH drops or the local shell closes, automatically `cd`s into relative `--project` subdirectories (e.g. `src/fpga/ap_core.qpf`), optionally injects `VIRTUAL_PIN ON` (`--virtual-pins`), sets `--top`, `--seed`, `--optimization-mode`, repeatable `--set-global KEY=VALUE`, explicit `--verilog` / `--sdc`, sanitizes Clash IEEE-1364 escaped identifiers on VM copies (`--sanitize-identifiers`), and supports `--extra-file` / `--glob` patterns when pulling outputs (alongside `.map/.fit/.sta/.asm.rpt`). Run `apdt quartus-fit --help` or `apdt quartus-fit <subcommand> --help` for full syntax.
 
 ```bash
 apdt quartus-fit config [--host <user@vm>] [--port <n>] [--identity <key>] [--remote-base <dir>] [--quartus-bin <dir>] [--test] [--json]
 apdt quartus-fit start  [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>) [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]... [--verilog <file>]... [--sdc <file>]... [--sanitize-identifiers] [--if-busy queue|refuse] [--label <tag>] [--skip-sync] [--json]
 apdt quartus-fit status [<job-id>] [--tail N] [--cancel] [--json]
 apdt quartus-fit cancel <job-id> [--json]
-apdt quartus-fit wait   <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]
-apdt quartus-fit pull   (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]
-apdt quartus-fit run    [all `start` options] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full] [--json]
+apdt quartus-fit wait   <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]
+apdt quartus-fit pull   (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]
+apdt quartus-fit run    [all `start` options] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]
 ```
 
 ---
@@ -213,11 +213,13 @@ Discover mounted Pocket SD cards (`list`), check installed cores (`check` / `che
 apdt card list [--json]
 apdt card check <card-root> [--core-id <id>] [--only-issues] [--json]
 apdt check-card <card-root> [--core-id <id>] [--only-issues] [--json]
-apdt card install-plan <package.zip> <card-root> [--json]
-apdt card install <package.zip> <card-root> --token <confirmation_token> --confirm [--backup-dir <dir>] [--json]
+apdt card install-plan <package.zip> <card-root> [--preserve-assets] [--skip-assets] [--json]
+apdt card install <package.zip> <card-root> --token <confirmation_token> --confirm [--backup-dir <dir>] [--preserve-assets] [--skip-assets] [--json]
 apdt card eject <card-root> --confirm [--json]
 apdt card role <card-root> [real|test] [--json]
 ```
+
+Each subcommand supports detailed per-subcommand usage and examples via `apdt card <subcommand> --help` (e.g. `apdt card install --help`).
 
 #### `apdt report-code`
 
@@ -463,7 +465,7 @@ All fields optional; omitted fields stay untouched:
 | `pocket_quartus_fit_config` | **W/Idem** | *(none)* | `host`, `port`, `identity_file`, `remote_base_dir`, `quartus_bin_dir`, `lock_file`, `jobs_dir`, `sync_excludes`, `clear`, `test`. Reads, saves, clears, or SSH-probes (`flock`, `rsync`, `quartus_sh`) the shared SSH Linux VM configuration (`quartus_vm.json`). |
 | `pocket_quartus_fit_start` | **W** | *(one of `project`, `top_entity`, `command`)* | `host`, `port`, `identity_file`, `local_src`, `remote_dir`, `project`, `revision`, `command`, `label`, `skip_sync`, `extra_excludes`, `if_busy` (`"queue"` \| `"refuse"`), `virtual_pins`, `top_entity`, `seed`, `optimization_mode`, `global_assignments` (`KEY=VALUE[]`), `verilog_files`, `sdc_files`, `sanitize_identifiers`. Syncs sources over `rsync` and launches a detached `flock`-queued job on the VM. |
 | `pocket_quartus_fit_status` | **RO** | *(none)* | `host`, `port`, `identity_file`, `job_id`, `tail_lines`, `cancel`. Checks single-job state (`queued`/`running`/`succeeded`/`failed`/`canceled`/`lost`) + `log_tail`, cancels a job, or lists recent jobs, `lock_holder`, `active_processes` (with OS owner & `apdt`/`external` attribution), and `resources` (CPU cores/load, RAM/swap, disk usage, top folder `du` sizes). |
-| `pocket_quartus_fit_pull` | **W/Idem** | `local_out_dir` (+ `job_id` or `remote_dir`) | `host`, `port`, `identity_file`, `remote_output_subdir`, `include_rbf`, `baseline_dir`, `summary`. Downloads finished `.rpt` reports (and optionally `.rbf`) from the VM and automatically runs `quartus_report::analyze` (plus `compare` if `baseline_dir` is set). |
+| `pocket_quartus_fit_pull` | **W/Idem** | `local_out_dir` (+ `job_id` or `remote_dir`) | `host`, `port`, `identity_file`, `remote_output_subdir`, `include_rbf`, `extra_files` (`string[]` extra globs/files alongside `.map/.fit/.sta/.asm.rpt`), `baseline_dir`, `summary`. Downloads finished reports from the VM and automatically runs `quartus_report::analyze` (plus `compare` if `baseline_dir` is set). |
 | `pocket_verify_bitstream` | **RO** | `source_path` | `target_rbf_r` **or** (`card_root` + `core_id` + optional `bitstream_filename`). `source_path` accepts `.rbf`, `.rbf_r`, or `.build.json`. Compares SHA-256 (`match`, `missing`, `unreversed_raw_on_target`, `mismatch`). Rejects path traversal in `core_id` / `bitstream_filename`. |
 
 ---
@@ -494,8 +496,8 @@ All fields optional; omitted fields stay untouched:
 | --- | --- | --- | --- |
 | `pocket_list_mounted_cards` | **RO** | *(none)* | Discovers mounted removable volumes / SD cards containing `Cores/`, `Assets/`, or `Platforms/`, returning `{ count, cards, blocked_volumes }`. *(On macOS, TCC-protected volumes fail fast with `blocked_volumes` guidance instead of hanging.)* |
 | `pocket_check_card` | **RO** | `card_root` | `core_id` (filter to one installed core), `only_issues` (`boolean`, returns only cores with lint errors/warnings or menu symptoms). Also returns `card_role` (`Real` \| `Test`). |
-| `pocket_card_install_plan` | **RO** | `zip_path`, `card_root` | Dry-runs installing a package `.zip` onto `card_root`. Returns file copy list, preserved user paths, and a zip-bound `confirmation_token` (also returned as `id` for compatibility) required by `pocket_card_install`. |
-| `pocket_card_install` | **D** | `zip_path`, `card_root`, `confirmation_token`, `confirm` | `backup_dir` (must be outside `card_root`, defaults to temp `apdt-card-backups`). Acquires exclusive card-write lock, verifies `confirmation_token == plan.confirmation_token` (or `plan.id`), backs up existing files, writes files with SHA-256 read-back verification, and clears `/System/*_cache.bin`. |
+| `pocket_card_install_plan` | **RO** | `zip_path`, `card_root` | `preserve_assets` (`boolean`, keep existing `Assets/...` files on card while still installing new ones), `skip_assets` (`boolean`, skip all `Assets/...` entries in the zip). Dry-runs installing a package `.zip` onto `card_root` and returns file counts, `skipped_asset_files`, and a bound `confirmation_token` (also returned as `id` for compatibility) required by `pocket_card_install`. |
+| `pocket_card_install` | **D** | `zip_path`, `card_root`, `confirmation_token`, `confirm` | `backup_dir` (must be outside `card_root`, defaults to temp `apdt-card-backups`), `preserve_assets`, `skip_assets` (must match `install_plan`). Acquires exclusive card-write lock, verifies `confirmation_token == plan.confirmation_token` (or `plan.id`), backs up existing `Cores/<id>`, writes files with SHA-256 read-back verification, returns `skipped_assets`, and clears `/System/*_cache.bin`. |
 | `pocket_card_eject` | **D** | `card_root`, `confirm` | Safely unmounts/ejects a mounted removable SD card volume (`diskutil eject` / `umount` / Windows Shell eject) after acquiring the card-write lock. Refuses non-removable/system directories and requires `confirm: true`. |
 
 ---

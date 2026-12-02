@@ -1893,6 +1893,81 @@ where
     (pairs, out_rem_base, out_rem_cand)
 }
 
+fn normalize_single_file_ref(raw_path: &str) -> String {
+    let slash_path = raw_path.trim().replace('\\', "/");
+    if let Some(pos) = slash_path.find("/src/") {
+        return format!("src/{}", &slash_path[pos + 5..]);
+    }
+    let is_abs = slash_path.starts_with('/')
+        || (slash_path.len() >= 3
+            && slash_path.as_bytes()[0].is_ascii_alphabetic()
+            && slash_path.as_bytes()[1] == b':'
+            && slash_path.as_bytes()[2] == b'/');
+    if is_abs {
+        let segs: Vec<&str> = slash_path.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.len() > 3 {
+            return segs[segs.len() - 3..].join("/");
+        }
+    }
+    slash_path
+}
+
+fn normalize_warning_file_paths(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(idx) = rest.find("File:") {
+        let before = &rest[..idx];
+        out.push_str(before);
+        out.push_str("File:");
+        let after = &rest[idx + "File:".len()..];
+        let trimmed_start_len = after.len() - after.trim_start().len();
+        out.push_str(&after[..trimmed_start_len]);
+        let path_region = &after[trimmed_start_len..];
+        let line_marker = path_region
+            .find(" Line:")
+            .or_else(|| path_region.to_ascii_lowercase().find(" line:"));
+        match line_marker {
+            Some(end_idx) => {
+                let raw_path = &path_region[..end_idx];
+                out.push_str(&normalize_single_file_ref(raw_path));
+                rest = &path_region[end_idx..];
+            }
+            None => {
+                out.push_str(&normalize_single_file_ref(path_region));
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn diff_warning_sets(
+    base_set: &BTreeSet<String>,
+    cand_set: &BTreeSet<String>,
+) -> (Vec<String>, usize) {
+    let base_norm: BTreeSet<String> = base_set
+        .iter()
+        .map(|l| normalize_warning_file_paths(l))
+        .collect();
+    let mut cand_norm: BTreeMap<String, String> = BTreeMap::new();
+    for line in cand_set {
+        cand_norm
+            .entry(normalize_warning_file_paths(line))
+            .or_insert_with(|| line.clone());
+    }
+    let resolved = base_norm
+        .iter()
+        .filter(|k| !cand_norm.contains_key(*k))
+        .count();
+    let new_lines: Vec<String> = cand_norm
+        .into_iter()
+        .filter(|(k, _)| !base_norm.contains(k))
+        .map(|(_, orig)| orig)
+        .collect();
+    (new_lines, resolved)
+}
+
 pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, TauError> {
     let mut base_in = input.baseline.clone();
     base_in.summary = false;
@@ -2346,20 +2421,19 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         entries_truncated,
     };
 
-    let new_critical_warnings: Vec<String> =
-        cand_crit.difference(&base_crit).take(20).cloned().collect();
-    let resolved_critical_warnings_count = base_crit.difference(&cand_crit).count();
-    let new_sdc_warnings: Vec<String> = cand_sdc.difference(&base_sdc).take(20).cloned().collect();
-    let resolved_sdc_warnings_count = base_sdc.difference(&cand_sdc).count();
-    let mut new_ram_sorted: Vec<String> =
-        cand_ram_warn.difference(&base_ram_warn).cloned().collect();
+    let (new_crit_all, resolved_critical_warnings_count) =
+        diff_warning_sets(&base_crit, &cand_crit);
+    let new_critical_warnings: Vec<String> = new_crit_all.into_iter().take(20).collect();
+    let (new_sdc_all, resolved_sdc_warnings_count) = diff_warning_sets(&base_sdc, &cand_sdc);
+    let new_sdc_warnings: Vec<String> = new_sdc_all.into_iter().take(20).collect();
+    let (mut new_ram_sorted, resolved_ram_warnings_count) =
+        diff_warning_sets(&base_ram_warn, &cand_ram_warn);
     new_ram_sorted.sort_by(|a, b| {
         warning_group_priority(&extract_message_id(a))
             .cmp(&warning_group_priority(&extract_message_id(b)))
             .then_with(|| a.cmp(b))
     });
     let new_ram_warnings: Vec<String> = new_ram_sorted.into_iter().take(20).collect();
-    let resolved_ram_warnings_count = base_ram_warn.difference(&cand_ram_warn).count();
 
     let warnings = WarningCompare {
         critical_baseline: base_crit.len(),

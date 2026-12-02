@@ -80,6 +80,7 @@
 
   $: currentVersion = updateStatus?.current_version ?? '0.3.0';
   $: isUpdateAvailable = Boolean(updateStatus?.update_available && updateStatus?.latest_version);
+  $: hasCompatibleAsset = Boolean(updateStatus?.asset_name);
   $: hasReleaseNotes = Boolean(isUpdateAvailable && updateStatus?.release_notes?.trim());
   $: parsedNotes = hasReleaseNotes
     ? parseReleaseNotes(updateStatus?.release_notes ?? '', { maxBlocks: 8 })
@@ -105,8 +106,10 @@
     <div class="upd-head">
       <div class="upd-title-group">
         <strong>App Updates</strong>
-        {#if isUpdateAvailable}
+        {#if isUpdateAvailable && hasCompatibleAsset}
           <Badge tone="accent" size="sm">Update ready</Badge>
+        {:else if isUpdateAvailable}
+          <Badge tone="warn" size="sm">Release building</Badge>
         {:else}
           <Badge tone="neutral" size="sm">v{currentVersion}</Badge>
         {/if}
@@ -135,13 +138,13 @@
             <Icon name="package" size={13} />
             {#if updateStatus.asset_name}
               <code class="upd-asset" title={updateStatus.asset_name}>{updateStatus.asset_name}</code>
+              <span class="upd-verified">
+                <Icon name="check" size={11} />
+                SHA-256
+              </span>
             {:else}
-              <span class="upd-asset-label">Verified desktop release</span>
+              <span class="upd-asset-label">Release assets uploading for this platform…</span>
             {/if}
-            <span class="upd-verified">
-              <Icon name="check" size={11} />
-              SHA-256
-            </span>
           </div>
         </section>
 
@@ -178,6 +181,8 @@
                       {#each block.tokens as tok}
                         {#if tok.kind === 'code'}
                           <code>{tok.text}</code>
+                        {:else if tok.kind === 'bold-code'}
+                          <strong><code>{tok.text}</code></strong>
                         {:else if tok.kind === 'bold'}
                           <strong>{tok.text}</strong>
                         {:else}
@@ -191,6 +196,8 @@
                     {#each block.tokens as tok}
                       {#if tok.kind === 'code'}
                         <code>{tok.text}</code>
+                      {:else if tok.kind === 'bold-code'}
+                        <strong><code>{tok.text}</code></strong>
                       {:else if tok.kind === 'bold'}
                         <strong>{tok.text}</strong>
                       {:else}
@@ -260,11 +267,15 @@
           variant="primary"
           size="sm"
           className="upd-primary"
-          disabled={updateBusy}
+          disabled={updateBusy || !hasCompatibleAsset}
           on:click={onInstall}
         >
           <Icon name="download-simple" size={14} />
-          {updateStatus.can_install_in_place ? 'Update & Restart' : 'Download Installer'}
+          {#if !hasCompatibleAsset}
+            Waiting for installer…
+          {:else}
+            {updateStatus.can_install_in_place ? 'Update & Restart' : 'Download Installer'}
+          {/if}
         </Button>
         <Button
           variant="secondary"

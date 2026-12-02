@@ -9,11 +9,12 @@ use crate::{
     tcc_guard,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Write as _,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -81,6 +82,7 @@ pub trait SshTransport {
         remote_output_dir: &str,
         local_out_dir: &Path,
         include_rbf: bool,
+        extra_files: &[String],
     ) -> Result<Vec<String>, TauError>;
 }
 
@@ -129,16 +131,22 @@ fn push_ssh_args(cmd: &mut Command, conn: &SshConn, port_flag: &str) {
     }
 }
 
-fn collect_pulled_files(local_out_dir: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(rd) = fs::read_dir(local_out_dir) {
+fn collect_pulled_files_rec(dir: &Path, out: &mut Vec<String>) {
+    if let Ok(rd) = fs::read_dir(dir) {
         for entry in rd.flatten() {
             let p = entry.path();
             if p.is_file() {
                 out.push(p.to_string_lossy().into_owned());
+            } else if p.is_dir() {
+                collect_pulled_files_rec(&p, out);
             }
         }
     }
+}
+
+fn collect_pulled_files(local_out_dir: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    collect_pulled_files_rec(local_out_dir, &mut out);
     out.sort();
     out
 }
@@ -226,6 +234,7 @@ impl SshTransport for SystemSshTransport {
         remote_output_dir: &str,
         local_out_dir: &Path,
         include_rbf: bool,
+        extra_files: &[String],
     ) -> Result<Vec<String>, TauError> {
         fs::create_dir_all(local_out_dir)?;
         let rsh = build_rsh_cmd(conn);
@@ -239,18 +248,49 @@ impl SshTransport for SystemSshTransport {
             "--include=*.map.rpt",
             "--include=*.fit.rpt",
             "--include=*.sta.rpt",
+            "--include=*.asm.rpt",
         ]);
         if include_rbf {
             cmd.arg("--include=*.rbf");
+        }
+        let mut parent_dirs = BTreeSet::new();
+        for pat in extra_files {
+            if pat.contains('/') {
+                let mut acc = String::new();
+                let parts: Vec<&str> = pat.split('/').collect();
+                for dir_seg in parts.iter().take(parts.len().saturating_sub(1)) {
+                    if !dir_seg.is_empty() {
+                        if !acc.is_empty() {
+                            acc.push('/');
+                        }
+                        acc.push_str(dir_seg);
+                        parent_dirs.insert(format!("{acc}/"));
+                    }
+                }
+            }
+        }
+        for dir_inc in parent_dirs {
+            cmd.arg(format!("--include={dir_inc}"));
+        }
+        for pat in extra_files {
+            cmd.arg(format!("--include={pat}"));
         }
         cmd.args(["--exclude=*", &src_arg])
             .arg(local_out_dir.as_os_str());
         let rsync_ok = cmd.output().is_ok_and(|o| o.status.success());
         if !rsync_ok {
             // Fallback to scp per pattern in case rsync is absent on the guest VM.
-            let mut patterns = vec!["*.map.rpt", "*.fit.rpt", "*.sta.rpt"];
+            let mut patterns = vec![
+                "*.map.rpt".to_string(),
+                "*.fit.rpt".to_string(),
+                "*.sta.rpt".to_string(),
+                "*.asm.rpt".to_string(),
+            ];
             if include_rbf {
-                patterns.push("*.rbf");
+                patterns.push("*.rbf".to_string());
+            }
+            for pat in extra_files {
+                patterns.push(pat.clone());
             }
             for pat in patterns {
                 let mut scp = Command::new("scp");
@@ -453,6 +493,47 @@ pub fn validate_relative_input_path(raw: &str, what: &str) -> Result<String, Tau
     Ok(p.to_string())
 }
 
+pub fn validate_pull_glob(raw: &str) -> Result<String, TauError> {
+    let p = raw.trim();
+    if p.is_empty()
+        || p.starts_with('/')
+        || p.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    ';' | '|'
+                        | '&'
+                        | '$'
+                        | '`'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '{'
+                        | '}'
+                        | '\''
+                        | '"'
+                        | '\\'
+                        | '['
+                        | ']'
+                )
+        })
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid pull glob/file '{p}'."),
+        ));
+    }
+    if p.split('/').any(|seg| seg == "..") {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid pull glob/file '{p}': '..' is disallowed."),
+        ));
+    }
+    Ok(p.to_string())
+}
+
 fn sanitize_slug(raw: &str) -> String {
     let mut s: String = raw
         .trim()
@@ -495,15 +576,39 @@ pub fn read_vm_config(cfg_dir: &Path) -> Result<QuartusVmConfig, TauError> {
 }
 
 pub fn write_vm_config(cfg_dir: &Path, cfg: &QuartusVmConfig) -> Result<(), TauError> {
-    fs::create_dir_all(cfg_dir)?;
+    fs::create_dir_all(cfg_dir).map_err(|e| {
+        TauError::e(
+            ErrorCode::Io,
+            format!(
+                "cannot prepare Quartus VM config directory '{}': {e} (check permissions or override with APDT_CONFIG_DIR)",
+                cfg_dir.display()
+            ),
+        )
+    })?;
     let path = vm_config_path(cfg_dir);
     let body = serde_json::to_string_pretty(cfg)
         .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
-    fs::write(&path, body)?;
+    fs::write(&path, body).map_err(|e| {
+        TauError::e(
+            ErrorCode::Io,
+            format!(
+                "cannot write Quartus VM config '{}': {e} (check permissions or override with APDT_CONFIG_DIR)",
+                path.display()
+            ),
+        )
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            TauError::e(
+                ErrorCode::Io,
+                format!(
+                    "cannot set permissions on Quartus VM config '{}': {e}",
+                    path.display()
+                ),
+            )
+        })?;
     }
     Ok(())
 }
@@ -604,7 +709,7 @@ pub fn probe_vm<T: SshTransport>(
          if command -v rsync >/dev/null 2>&1; then echo \"RSYNC=1\"; else echo \"RSYNC=0\"; fi\n\
          QSH=$(command -v quartus_sh 2>/dev/null || true)\n\
          echo \"QSH=$QSH\"\n\
-         if [ -n \"$QSH\" ]; then QVER=$($QSH --version 2>/dev/null | head -n 1); echo \"QVER=$QVER\"; fi\n"
+         if [ -n \"$QSH\" ]; then QVER=$($QSH --version 2>/dev/null | awk 'NR==1{{first=$0}} /^[Vv]ersion /{{print; found=1; exit}} END{{if(!found && first) print first}}'); echo \"QVER=$QVER\"; fi\n"
     );
     let out = match transport.run_ssh(conn, &script) {
         Ok(o) => o,
@@ -767,11 +872,36 @@ pub struct StartFitResult {
     pub synced: bool,
 }
 
+static JOB_ID_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
+
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn next_job_id(label: &str) -> Result<String, TauError> {
+    let ts = unix_secs();
+    let slug = sanitize_slug(label);
+    let seq = {
+        let mut guard = JOB_ID_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.0 == ts {
+            guard.1 += 1;
+        } else {
+            guard.0 = ts;
+            guard.1 = 1;
+        }
+        guard.1
+    };
+    let raw = if seq == 1 {
+        format!("fit-{ts}-{slug}")
+    } else {
+        format!("fit-{ts}-{seq}-{slug}")
+    };
+    validate_job_id(&raw)
 }
 
 const QUARTUS_PROC_REGEX: &str = "[q]uartus_(sh|map|fit|sta|asm|syn|eda|cdb|pow|tan)";
@@ -1080,6 +1210,7 @@ pub fn render_run_script(
     job_id: &str,
     remote_job_dir: &str,
     remote_dir: &str,
+    project_subdir: Option<&str>,
     lock_file: &str,
     holder_file: &str,
     label: &str,
@@ -1097,7 +1228,7 @@ pub fn render_run_script(
              :\n\
              {sanitize_snippet}\n\
              {qsf_prep}\n\
-             ) >> \"$JOB_DIR/fit.log\" 2>&1 || {{ EC=$?; rm -f \"$HOLDER_FILE\"; printf '%s\\n' \"$EC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"; FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ); write_meta failed; exit \"$EC\"; }}\n"
+             ) >> \"$JOB_DIR/fit.log\" 2>&1 || {{ EC=$?; OWNED_LOCK=0; rm -f \"$HOLDER_FILE\"; printf '%s\\n' \"$EC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"; FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ); write_meta failed; exit \"$EC\"; }}\n"
         )
     };
 
@@ -1107,9 +1238,12 @@ pub fn render_run_script(
          JOB_ID={qid}\n\
          JOB_DIR={qjob_dir}\n\
          REMOTE_DIR={qrdir}\n\
+         PROJECT_SUBDIR={qsubdir}\n\
          LOCK_FILE={qlock}\n\
          HOLDER_FILE={qholder}\n\
          LABEL={qlabel}\n\
+         OWNED_LOCK=0\n\
+         trap 'if [ \"$OWNED_LOCK\" = \"1\" ]; then rm -f \"$HOLDER_FILE\"; fi' EXIT\n\
          QUEUED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
          STARTED_AT=''\n\
          FINISHED_AT=''\n\
@@ -1119,6 +1253,7 @@ pub fn render_run_script(
          STATE=$1\n\
          LABEL=$LABEL\n\
          REMOTE_DIR=$REMOTE_DIR\n\
+         PROJECT_SUBDIR=$PROJECT_SUBDIR\n\
          QUEUED_AT=$QUEUED_AT\n\
          STARTED_AT=$STARTED_AT\n\
          FINISHED_AT=$FINISHED_AT\n\
@@ -1140,10 +1275,12 @@ pub fn render_run_script(
            exit 0\n\
          fi\n\
          STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+         OWNED_LOCK=1\n\
          echo \"$JOB_ID $LABEL $STARTED_AT $$\" > \"$HOLDER_FILE\"\n\
          write_meta running\n\
          {qpath}\n\
          cd \"$REMOTE_DIR\" || exit 1\n\
+         if [ -n \"$PROJECT_SUBDIR\" ]; then cd \"$PROJECT_SUBDIR\" || exit 1; fi\n\
          {prep_block}\
          set +e\n\
          ({compile_cmd}) >> \"$JOB_DIR/fit.log\" 2>&1 &\n\
@@ -1151,6 +1288,7 @@ pub fn render_run_script(
          echo \"$CPID\" > \"$JOB_DIR/child.pid\"\n\
          wait \"$CPID\"\n\
          EC=$?\n\
+         OWNED_LOCK=0\n\
          rm -f \"$JOB_DIR/child.pid\" \"$HOLDER_FILE\"\n\
          printf '%s\\n' \"$EC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"\n\
          FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
@@ -1164,6 +1302,7 @@ pub fn render_run_script(
         qid = shell_quote(job_id),
         qjob_dir = shell_quote(remote_job_dir),
         qrdir = shell_quote(remote_dir),
+        qsubdir = shell_quote(project_subdir.unwrap_or("")),
         qlock = shell_quote(lock_file),
         qholder = shell_quote(holder_file),
         qlabel = shell_quote(label),
@@ -1220,11 +1359,26 @@ pub fn start_fit<T: SshTransport>(
         input.identity_file.as_deref(),
     )?;
 
-    let clean_proj = input
-        .project
-        .as_deref()
-        .map(|p| validate_project_name(p, "project"))
-        .transpose()?;
+    let (project_subdir, proj_file): (Option<String>, Option<String>) =
+        match input.project.as_deref() {
+            Some(raw) => {
+                let clean = validate_relative_input_path(raw, "project")?;
+                let clean = validate_project_name(&clean, "project")?;
+                if let Some((dir, file)) = clean.rsplit_once('/') {
+                    let dir_clean = dir.trim_matches('/');
+                    if file.is_empty() || dir_clean.is_empty() {
+                        return Err(TauError::e(
+                            ErrorCode::InvalidPathReference,
+                            format!("invalid project path '{raw}'."),
+                        ));
+                    }
+                    (Some(dir_clean.to_string()), Some(file.to_string()))
+                } else {
+                    (None, Some(clean))
+                }
+            }
+            None => (None, None),
+        };
     let clean_rev = input
         .revision
         .as_deref()
@@ -1240,7 +1394,7 @@ pub fn start_fit<T: SshTransport>(
             ));
         }
         trimmed.to_string()
-    } else if let Some(ref p) = clean_proj {
+    } else if let Some(ref p) = proj_file {
         if let Some(ref r) = clean_rev {
             format!(
                 "quartus_sh --flow compile {} -c {}",
@@ -1266,11 +1420,19 @@ pub fn start_fit<T: SshTransport>(
         .and_then(|p| Path::new(p).file_name())
         .and_then(|n| n.to_str())
         .map(sanitize_slug);
-    let proj_leaf = clean_proj
+    let proj_leaf = proj_file
         .as_deref()
         .or(clean_top.as_deref())
         .map(|p| p.trim_end_matches(".qpf"))
         .map(sanitize_slug);
+
+    let label = input
+        .label
+        .clone()
+        .or_else(|| proj_leaf.clone())
+        .or(local_leaf)
+        .unwrap_or_else(|| "fit".into());
+    let job_id = next_job_id(&label)?;
 
     let remote_dir = if let Some(ref rd) = input.remote_dir {
         validate_remote_path(rd, "remote_dir")?
@@ -1280,11 +1442,7 @@ pub fn start_fit<T: SshTransport>(
             .as_deref()
             .unwrap_or("/tmp/apdt-quartus-builds")
             .trim_end_matches('/');
-        let leaf = local_leaf
-            .clone()
-            .or_else(|| proj_leaf.clone())
-            .unwrap_or_else(|| "default".into());
-        format!("{base}/{leaf}")
+        format!("{base}/{job_id}")
     };
 
     let lock_file = validate_remote_path(
@@ -1374,14 +1532,6 @@ pub fn start_fit<T: SshTransport>(
         synced = true;
     }
 
-    let label = input
-        .label
-        .clone()
-        .or_else(|| proj_leaf.clone())
-        .or(local_leaf)
-        .unwrap_or_else(|| "fit".into());
-    let job_id = format!("fit-{}-{}", unix_secs(), sanitize_slug(&label));
-    let job_id = validate_job_id(&job_id)?;
     let remote_job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
     let sanitize_snippet = if input.sanitize_identifiers {
         build_sanitize_identifiers_snippet(&clean_verilog)
@@ -1389,7 +1539,7 @@ pub fn start_fit<T: SshTransport>(
         String::new()
     };
     let qsf_prep = build_qsf_prep_snippet(
-        clean_proj.as_deref(),
+        proj_file.as_deref(),
         clean_rev.as_deref(),
         clean_top.as_deref(),
         input.virtual_pins,
@@ -1404,6 +1554,7 @@ pub fn start_fit<T: SshTransport>(
         &job_id,
         &remote_job_dir,
         &remote_dir,
+        project_subdir.as_deref(),
         &lock_file,
         &holder_file,
         &label,
@@ -2131,6 +2282,7 @@ pub struct PullFitInput {
     pub remote_output_subdir: Option<String>,
     pub local_out_dir: String,
     pub include_rbf: bool,
+    pub extra_files: Vec<String>,
     pub baseline_dir: Option<String>,
     pub summary: Option<bool>,
 }
@@ -2170,46 +2322,79 @@ pub fn pull_fit<T: SshTransport>(
     }
     tcc_guard::check_path_accessible_default(local_out)?;
 
-    let remote_dir = if let Some(ref rd) = input.remote_dir {
-        validate_remote_path(rd, "remote_dir")?
-    } else if let Some(ref raw_id) = input.job_id {
-        let job_id = validate_job_id(raw_id)?;
-        let jobs_dir = validate_remote_path(
-            cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
-            "jobs_dir",
-        )?;
-        let meta_path = format!("{}/{job_id}/meta.env", jobs_dir.trim_end_matches('/'));
-        let out = transport.run_ssh(
-            &conn,
-            &format!(
-                "awk -F= '/^REMOTE_DIR=/{{print $2}}' {} 2>/dev/null",
-                shell_quote(&meta_path)
-            ),
-        )?;
-        let resolved = out.stdout.trim();
-        if out.status != 0 || resolved.is_empty() {
-            return Err(TauError::e(
-                ErrorCode::NotFound,
-                format!(
-                    "could not resolve remote_dir for job '{job_id}' on {}.",
-                    conn.host
-                ),
-            ));
-        }
-        validate_remote_path(resolved, "remote_dir")?
-    } else {
-        return Err(TauError::e(
-            ErrorCode::InvalidPathReference,
-            "provide either `job_id` or `remote_dir` to pull Quartus outputs.",
-        ));
-    };
+    let mut clean_extra_files = Vec::with_capacity(input.extra_files.len());
+    for pat in &input.extra_files {
+        clean_extra_files.push(validate_pull_glob(pat)?);
+    }
 
+    let (remote_dir, resolved_proj_subdir): (String, Option<String>) =
+        if let Some(ref rd) = input.remote_dir {
+            (validate_remote_path(rd, "remote_dir")?, None)
+        } else if let Some(ref raw_id) = input.job_id {
+            let job_id = validate_job_id(raw_id)?;
+            let jobs_dir = validate_remote_path(
+                cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
+                "jobs_dir",
+            )?;
+            let meta_path = format!("{}/{job_id}/meta.env", jobs_dir.trim_end_matches('/'));
+            let out = transport.run_ssh(
+                &conn,
+                &format!("cat {} 2>/dev/null || true", shell_quote(&meta_path)),
+            )?;
+            if out.status != 0 {
+                return Err(TauError::e(
+                    ErrorCode::NotFound,
+                    format!(
+                        "could not resolve remote_dir for job '{job_id}' on {}.",
+                        conn.host
+                    ),
+                ));
+            }
+            let lines: Vec<&str> = out.stdout.lines().collect();
+            let kv = parse_env_kv(&lines);
+            let raw_rd = kv
+                .get("REMOTE_DIR")
+                .map(String::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    lines
+                        .iter()
+                        .copied()
+                        .map(str::trim)
+                        .find(|l| !l.is_empty() && !l.contains('='))
+                });
+            let Some(rd) = raw_rd else {
+                return Err(TauError::e(
+                    ErrorCode::NotFound,
+                    format!(
+                        "could not resolve remote_dir for job '{job_id}' on {}.",
+                        conn.host
+                    ),
+                ));
+            };
+            let proj_sub = kv
+                .get("PROJECT_SUBDIR")
+                .map(|s| s.trim_matches('/'))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (validate_remote_path(rd, "remote_dir")?, proj_sub)
+        } else {
+            return Err(TauError::e(
+                ErrorCode::InvalidPathReference,
+                "provide either `job_id` or `remote_dir` to pull Quartus outputs.",
+            ));
+        };
+
+    let default_subdir = match resolved_proj_subdir {
+        Some(ref ps) => format!("{ps}/{DEFAULT_OUTPUT_SUBDIR}"),
+        None => DEFAULT_OUTPUT_SUBDIR.to_string(),
+    };
     let subdir = input
         .remote_output_subdir
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_OUTPUT_SUBDIR)
+        .unwrap_or(&default_subdir)
         .trim_matches('/');
     let remote_output_dir = if subdir.is_empty() {
         remote_dir
@@ -2217,8 +2402,13 @@ pub fn pull_fit<T: SshTransport>(
         format!("{}/{subdir}", remote_dir.trim_end_matches('/'))
     };
 
-    let pulled_files =
-        transport.pull_outputs(&conn, &remote_output_dir, local_out, input.include_rbf)?;
+    let pulled_files = transport.pull_outputs(
+        &conn,
+        &remote_output_dir,
+        local_out,
+        input.include_rbf,
+        &clean_extra_files,
+    )?;
 
     let has_rpt = pulled_files.iter().any(|p| p.ends_with(".rpt"));
     let report = if has_rpt {

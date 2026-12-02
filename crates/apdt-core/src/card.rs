@@ -107,6 +107,18 @@ pub fn inspect_card(root: impl AsRef<Path>) -> Result<Card, TauError> {
     })
 }
 
+/// Reads metadata for a single installed core (`Cores/<core_id>`) without scanning every other core on the card.
+pub fn inspect_card_core(root: impl AsRef<Path>, core_id: &str) -> Result<Option<Core>, TauError> {
+    crate::core_install::validate_core_id(core_id)?;
+    let root = root.as_ref().canonicalize().map_err(TauError::from)?;
+    let folder = root.join("Cores").join(core_id);
+    if !folder.is_dir() {
+        return Ok(None);
+    }
+    let mut warnings = Vec::new();
+    read_core_folder(&root, core_id.to_string(), &folder, &mut warnings)
+}
+
 /// Reads one core folder (`Cores/<id>` or `Disabled Cores/<id>`) into a [`Core`]; `None` (with a warning) when it has no `core.json`.
 fn read_core_folder(
     root: &Path,
@@ -145,7 +157,11 @@ fn read_core_folder(
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     let library_capable = data_value.as_ref().map(slots_have_library).unwrap_or(false);
     let media_platform = cardlayout::media_platform(&platforms, data_value.as_ref());
-    let index_status = index_status_for(root, &media_platform);
+    let index_status = if library_capable {
+        index_status_for(root, &media_platform)
+    } else {
+        IndexStatus::NoIndex
+    };
     let platform_category = platform_category_for(root, &platform);
     let playlist = cardlayout::playlist_support(data_value.as_ref(), library_capable, &id);
     Ok(Some(Core {

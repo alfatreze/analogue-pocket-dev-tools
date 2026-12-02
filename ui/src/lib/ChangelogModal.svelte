@@ -69,18 +69,31 @@
     {#if updateStatus?.update_available && updateStatus.latest_version}
       <div class="cl-banner">
         <div class="cl-banner-copy">
-          <strong>Update v{updateStatus.latest_version} is ready</strong>
+          <strong>
+            {updateStatus.asset_name
+              ? `Update v${updateStatus.latest_version} is ready`
+              : `Release v${updateStatus.latest_version} is building`}
+          </strong>
           <small>
             {#if updateStatus.asset_name}
               Verified SHA-256 package: <code>{updateStatus.asset_name}</code>
             {:else}
-              Ready to install with SHA-256 verification.
+              Release assets are still uploading for this platform…
             {/if}
           </small>
         </div>
-        <Button variant="primary" size="xs" disabled={updateBusy} on:click={onInstall}>
+        <Button
+          variant="primary"
+          size="xs"
+          disabled={updateBusy || !updateStatus.asset_name}
+          on:click={onInstall}
+        >
           <Icon name="download-simple" size={13} />
-          {updateStatus.can_install_in_place ? 'Update & Restart' : 'Download Installer'}
+          {#if !updateStatus.asset_name}
+            Waiting for installer…
+          {:else}
+            {updateStatus.can_install_in_place ? 'Update & Restart' : 'Download Installer'}
+          {/if}
         </Button>
       </div>
     {/if}
@@ -156,6 +169,8 @@
                         {#each block.tokens as tok}
                           {#if tok.kind === 'code'}
                             <code>{tok.text}</code>
+                          {:else if tok.kind === 'bold-code'}
+                            <strong><code>{tok.text}</code></strong>
                           {:else if tok.kind === 'bold'}
                             <strong>{tok.text}</strong>
                           {:else}
@@ -169,6 +184,8 @@
                       {#each block.tokens as tok}
                         {#if tok.kind === 'code'}
                           <code>{tok.text}</code>
+                        {:else if tok.kind === 'bold-code'}
+                          <strong><code>{tok.text}</code></strong>
                         {:else if tok.kind === 'bold'}
                           <strong>{tok.text}</strong>
                         {:else}

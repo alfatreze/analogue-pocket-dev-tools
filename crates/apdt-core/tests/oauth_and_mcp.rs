@@ -3966,7 +3966,7 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
     struct MockTransport {
         scripts: RefCell<Vec<String>>,
         uploads: RefCell<Vec<(String, Vec<String>)>>,
-        pull_calls: RefCell<Vec<(String, bool)>>,
+        pull_calls: RefCell<Vec<(String, bool, Vec<String>)>>,
         next_ssh_stdout: RefCell<String>,
         write_pulled_rpts: RefCell<bool>,
     }
@@ -4001,10 +4001,13 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
             remote_output_dir: &str,
             local_out_dir: &Path,
             include_rbf: bool,
+            extra_files: &[String],
         ) -> Result<Vec<String>, TauError> {
-            self.pull_calls
-                .borrow_mut()
-                .push((remote_output_dir.to_string(), include_rbf));
+            self.pull_calls.borrow_mut().push((
+                remote_output_dir.to_string(),
+                include_rbf,
+                extra_files.to_vec(),
+            ));
             fs::create_dir_all(local_out_dir).unwrap();
             let mut pulled = Vec::new();
             if *self.write_pulled_rpts.borrow() {
@@ -4619,6 +4622,7 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
         "fit-1796220000-core",
         "/tmp/apdt-quartus-jobs/fit-1796220000-core",
         "/home/taualpha/builds/core",
+        None,
         "/tmp/apdt-quartus-fit.lock",
         "/tmp/apdt-quartus-fit.lock.holder",
         "core",
@@ -4631,6 +4635,7 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
         !bare_script.contains("(\n\n)"),
         "empty subshell causes POSIX sh syntax error:\n{bare_script}"
     );
+    assert!(bare_script.contains("OWNED_LOCK=0"));
 
     let full_san = build_sanitize_identifiers_snippet(&["rtl/top.v".into()]);
     let full_prep = build_qsf_prep_snippet(
@@ -4648,6 +4653,7 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
         "fit-1796220001-gpu",
         "/tmp/apdt-quartus-jobs/fit-1796220001-gpu",
         "/home/taualpha/builds/gpu",
+        Some("src/fpga"),
         "/tmp/apdt-quartus-fit.lock",
         "/tmp/apdt-quartus-fit.lock.holder",
         "gpu",
@@ -4656,6 +4662,8 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
         &full_prep,
         "quartus_sh --flow compile 'gpu_int5.qpf'",
     );
+    assert!(full_script.contains("TOP_LEVEL_ENTITY gpu_int5"));
+    assert!(full_script.contains("PROJECT_SUBDIR='src/fpga'"));
 
     #[cfg(unix)]
     {
@@ -4768,6 +4776,7 @@ DISK_MOUNT=/
             _remote_output_dir: &str,
             _local_out_dir: &Path,
             _include_rbf: bool,
+            _extra_files: &[String],
         ) -> Result<Vec<String>, apdt_core::TauError> {
             Ok(Vec::new())
         }
@@ -4911,5 +4920,476 @@ fn quartus_compare_detects_clash_chain_shift_and_dimension_renames() {
     assert!(
         hl.contains("top: |gpu_int5n|t_2_RAM_rtl_0|altsyncram_cc33 +1 M10K"),
         "{hl}"
+    );
+}
+
+#[test]
+fn quartus_fit_isolates_remote_dir_handles_relative_project_and_extra_pull_files() {
+    use apdt_core::quartus_fit::{
+        CmdOut, PullFitInput, QuartusVmConfig, SshConn, SshTransport, StartFitInput, pull_fit,
+        start_fit, validate_pull_glob, write_vm_config,
+    };
+    use std::cell::RefCell;
+
+    struct IsolationMock {
+        scripts: RefCell<Vec<String>>,
+        uploads: RefCell<Vec<String>>,
+        pulls: RefCell<Vec<(String, Vec<String>)>>,
+        meta_reply: RefCell<String>,
+    }
+
+    impl SshTransport for IsolationMock {
+        fn run_ssh(
+            &self,
+            _conn: &SshConn,
+            remote_script: &str,
+        ) -> Result<CmdOut, apdt_core::TauError> {
+            self.scripts.borrow_mut().push(remote_script.to_string());
+            Ok(CmdOut {
+                status: 0,
+                stdout: self.meta_reply.borrow().clone(),
+                stderr: String::new(),
+            })
+        }
+
+        fn rsync_upload(
+            &self,
+            _conn: &SshConn,
+            _local_dir: &Path,
+            remote_dir: &str,
+            _excludes: &[String],
+        ) -> Result<(), apdt_core::TauError> {
+            self.uploads.borrow_mut().push(remote_dir.to_string());
+            Ok(())
+        }
+
+        fn pull_outputs(
+            &self,
+            _conn: &SshConn,
+            remote_output_dir: &str,
+            local_out_dir: &Path,
+            _include_rbf: bool,
+            extra_files: &[String],
+        ) -> Result<Vec<String>, apdt_core::TauError> {
+            self.pulls
+                .borrow_mut()
+                .push((remote_output_dir.to_string(), extra_files.to_vec()));
+            fs::create_dir_all(local_out_dir).unwrap();
+            let log_p = local_out_dir.join("post_map_sta.log");
+            fs::write(&log_p, "STA ok\n").unwrap();
+            Ok(vec![log_p.to_string_lossy().into_owned()])
+        }
+    }
+
+    let cfg_dir = ScratchDir::new("apdt-qfit-iso-cfg");
+    let local_proj = ScratchDir::new("apdt-qfit-iso-proj");
+    let out_dir = ScratchDir::new("apdt-qfit-iso-out");
+    write_vm_config(
+        cfg_dir.path(),
+        &QuartusVmConfig {
+            host: Some("taualpha@127.0.0.1".into()),
+            remote_base_dir: Some("/home/taualpha/builds".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let tr = IsolationMock {
+        scripts: RefCell::new(Vec::new()),
+        uploads: RefCell::new(Vec::new()),
+        pulls: RefCell::new(Vec::new()),
+        meta_reply: RefCell::new(String::new()),
+    };
+
+    // 1. Two consecutive jobs from the same local_src get isolated per-job remote_dir values
+    let a = start_fit(
+        &tr,
+        cfg_dir.path(),
+        &StartFitInput {
+            local_src: Some(local_proj.path().to_string_lossy().into_owned()),
+            project: Some("src/fpga/ap_core.qpf".into()),
+            ..Default::default()
+        },
+    )
+    .expect("start fit A");
+    let b = start_fit(
+        &tr,
+        cfg_dir.path(),
+        &StartFitInput {
+            local_src: Some(local_proj.path().to_string_lossy().into_owned()),
+            project: Some("src/fpga/ap_core.qpf".into()),
+            ..Default::default()
+        },
+    )
+    .expect("start fit B");
+    assert_ne!(a.job_id, b.job_id);
+    assert_ne!(a.remote_dir, b.remote_dir);
+    assert!(a.remote_dir.ends_with(&a.job_id), "{}", a.remote_dir);
+    assert!(b.remote_dir.ends_with(&b.job_id), "{}", b.remote_dir);
+    assert_eq!(a.command, "quartus_sh --flow compile 'ap_core.qpf'");
+    let script_a = tr.scripts.borrow()[0].clone();
+    assert!(script_a.contains("PROJECT_SUBDIR='src/fpga'"), "{script_a}");
+    assert!(
+        script_a.contains("cd \"$PROJECT_SUBDIR\" || exit 1"),
+        "{script_a}"
+    );
+
+    // 2. pull_fit resolves PROJECT_SUBDIR from meta.env and forwards validated extra_files globs
+    *tr.meta_reply.borrow_mut() = format!(
+        "JOB_ID={}\nREMOTE_DIR={}\nPROJECT_SUBDIR=src/fpga\n",
+        a.job_id, a.remote_dir
+    );
+    let pulled = pull_fit(
+        &tr,
+        cfg_dir.path(),
+        &PullFitInput {
+            job_id: Some(a.job_id.clone()),
+            local_out_dir: out_dir.path().to_string_lossy().into_owned(),
+            extra_files: vec!["post_map_sta.log".into(), "*.log".into()],
+            ..Default::default()
+        },
+    )
+    .expect("pull extra files");
+    assert_eq!(
+        pulled.remote_output_dir,
+        format!("{}/src/fpga/output_files", a.remote_dir)
+    );
+    assert_eq!(
+        tr.pulls.borrow()[0].1,
+        vec!["post_map_sta.log".to_string(), "*.log".to_string()]
+    );
+
+    assert!(validate_pull_glob("../secret.log").is_err());
+    assert!(validate_pull_glob("/etc/passwd").is_err());
+    assert!(validate_pull_glob("foo;rm").is_err());
+    assert!(validate_pull_glob("sub/post_map_sta.log").is_ok());
+}
+
+#[test]
+fn quartus_compare_normalizes_file_paths_in_ram_and_sdc_warnings() {
+    let base = ScratchDir::new("apdt-q-pathnorm-base");
+    let cand = ScratchDir::new("apdt-q-pathnorm-cand");
+    fs::create_dir_all(base.path().join("output_files")).unwrap();
+    fs::create_dir_all(cand.path().join("output_files")).unwrap();
+
+    fs::write(
+        base.path().join("output_files/core.map.rpt"),
+        "\
+Info (276014): Found 1 instances of uninferred RAM logic File: /tmp/apdt-quartus-builds/fit-100/src/fpga/gpu.v Line: 42
+Warning (332060): Node \"clk\" was determined to be a clock but was found without an associated clock assignment. File: /tmp/apdt-quartus-builds/fit-100/src/fpga/core.sdc Line: 7
+",
+    )
+    .unwrap();
+    fs::write(
+        cand.path().join("output_files/core.map.rpt"),
+        "\
+Info (276014): Found 1 instances of uninferred RAM logic File: /tmp/apdt-quartus-builds/fit-200/src/fpga/gpu.v Line: 42
+Warning (332060): Node \"clk\" was determined to be a clock but was found without an associated clock assignment. File: /tmp/apdt-quartus-builds/fit-200/src/fpga/core.sdc Line: 7
+",
+    )
+    .unwrap();
+
+    let cmp = tool_call(
+        8,
+        "pocket_quartus_compare",
+        json!({ "baseline_dir": base.path(), "candidate_dir": cand.path() }),
+        None,
+    );
+    assert_eq!(cmp["isError"], false);
+    let sc = &cmp["structuredContent"];
+    assert_eq!(sc["warnings"]["new_ram_warnings"], json!([]), "{sc}");
+    assert_eq!(sc["warnings"]["resolved_ram_warnings_count"], 0, "{sc}");
+    assert_eq!(sc["warnings"]["new_sdc_warnings"], json!([]), "{sc}");
+    assert_eq!(sc["warnings"]["resolved_sdc_warnings_count"], 0, "{sc}");
+}
+
+#[test]
+fn pocket_card_install_preserves_and_skips_assets() {
+    let dir = ScratchDir::new("apdt-card-preserve-assets");
+    let raw = dir.path().join("core.rbf");
+    fs::write(&raw, vec![0xA5u8; 512]).unwrap();
+
+    // First build a baseline scaffold zip, then repackage with custom Assets entries.
+    let base_zip = dir.path().join("base.zip");
+    let pkg_zip = dir.path().join("alfatreze.SpectrumDeck.zip");
+    let sc = tool_call(
+        1,
+        "pocket_package_scaffold",
+        json!({
+            "spec": {
+                "author": "alfatreze",
+                "shortname": "SpectrumDeck",
+                "platform_id": "spectrumdeck",
+                "version": "1.2.0",
+                "date_release": "2026-12-02",
+                "rbf_path": raw
+            },
+            "dest": base_zip
+        }),
+        None,
+    );
+    assert_eq!(sc["isError"], false);
+
+    {
+        let src_file = fs::File::open(&base_zip).unwrap();
+        let mut src = zip::ZipArchive::new(src_file).unwrap();
+        let dst_file = fs::File::create(&pkg_zip).unwrap();
+        let mut dst = zip::ZipWriter::new(dst_file);
+        let opts = zip::write::SimpleFileOptions::default();
+        for i in 0..src.len() {
+            let mut e = src.by_index(i).unwrap();
+            if e.is_dir() {
+                continue;
+            }
+            let mut buf = Vec::new();
+            e.read_to_end(&mut buf).unwrap();
+            dst.start_file(e.name(), opts).unwrap();
+            dst.write_all(&buf).unwrap();
+        }
+        for (rel, bytes) in [
+            (
+                "Assets/spectrumdeck/alfatreze.SpectrumDeck/index.bin",
+                b"synthetic-index".as_slice(),
+            ),
+            (
+                "Assets/spectrumdeck/alfatreze.SpectrumDeck/artwork.bin",
+                b"synthetic-artwork".as_slice(),
+            ),
+            (
+                "Assets/spectrumdeck/alfatreze.SpectrumDeck/new_asset.bin",
+                b"brand-new-asset".as_slice(),
+            ),
+        ] {
+            dst.start_file(rel, opts).unwrap();
+            dst.write_all(bytes).unwrap();
+        }
+        dst.finish().unwrap();
+    }
+
+    let card = dir.path().join("Card");
+    let asset_dir = card.join("Assets/spectrumdeck/alfatreze.SpectrumDeck");
+    fs::create_dir_all(card.join("Cores")).unwrap();
+    fs::create_dir_all(card.join("Platforms")).unwrap();
+    fs::create_dir_all(&asset_dir).unwrap();
+    fs::write(asset_dir.join("index.bin"), b"custom-real-index").unwrap();
+    fs::write(asset_dir.join("artwork.bin"), b"custom-real-artwork").unwrap();
+
+    let _card_guard = CARD_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+
+    // 1. preserve_assets: keeps existing index.bin + artwork.bin, installs new_asset.bin & Cores/
+    let plan_preserve = tool_call(
+        2,
+        "pocket_card_install_plan",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card,
+            "preserve_assets": true,
+        }),
+        None,
+    );
+    assert_eq!(plan_preserve["isError"], false);
+    let ps = &plan_preserve["structuredContent"];
+    assert_eq!(ps["preserve_assets"], true);
+    assert_eq!(ps["skip_assets"], false);
+    assert_eq!(
+        ps["skipped_asset_files"],
+        json!([
+            "Assets/spectrumdeck/alfatreze.SpectrumDeck/artwork.bin",
+            "Assets/spectrumdeck/alfatreze.SpectrumDeck/index.bin",
+        ])
+    );
+    let tok_preserve = ps["confirmation_token"].as_str().unwrap().to_string();
+
+    // Omitting preserve_assets on install must refuse with ConfirmationMismatch.
+    let mismatch = tool_call(
+        3,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card,
+            "backup_dir": dir.path().join("BakMismatch"),
+            "confirmation_token": tok_preserve,
+            "confirm": true,
+        }),
+        None,
+    );
+    assert_eq!(mismatch["isError"], true);
+
+    let inst_preserve = tool_call(
+        4,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card,
+            "backup_dir": dir.path().join("BakPreserve"),
+            "confirmation_token": tok_preserve,
+            "confirm": true,
+            "preserve_assets": true,
+        }),
+        None,
+    );
+    assert_eq!(inst_preserve["isError"], false, "{inst_preserve}");
+    assert_eq!(
+        fs::read(asset_dir.join("index.bin")).unwrap(),
+        b"custom-real-index"
+    );
+    assert_eq!(
+        fs::read(asset_dir.join("artwork.bin")).unwrap(),
+        b"custom-real-artwork"
+    );
+    assert_eq!(
+        fs::read(asset_dir.join("new_asset.bin")).unwrap(),
+        b"brand-new-asset"
+    );
+    assert!(
+        card.join("Cores/alfatreze.SpectrumDeck/core.json")
+            .is_file()
+    );
+    assert_eq!(
+        inst_preserve["structuredContent"]["skipped_assets"],
+        json!([
+            "Assets/spectrumdeck/alfatreze.SpectrumDeck/artwork.bin",
+            "Assets/spectrumdeck/alfatreze.SpectrumDeck/index.bin",
+        ])
+    );
+
+    // 2. skip_assets: skips ALL Assets/... entries unconditionally (even new_asset.bin after removal).
+    fs::remove_file(asset_dir.join("new_asset.bin")).unwrap();
+    let plan_skip = tool_call(
+        5,
+        "pocket_card_install_plan",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card,
+            "skip_assets": true,
+        }),
+        None,
+    );
+    assert_eq!(plan_skip["isError"], false);
+    assert_eq!(
+        plan_skip["structuredContent"]["skipped_asset_files"],
+        json!([
+            "Assets/spectrumdeck/alfatreze.SpectrumDeck/artwork.bin",
+            "Assets/spectrumdeck/alfatreze.SpectrumDeck/index.bin",
+            "Assets/spectrumdeck/alfatreze.SpectrumDeck/new_asset.bin",
+        ])
+    );
+    let tok_skip = plan_skip["structuredContent"]["confirmation_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let inst_skip = tool_call(
+        6,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card,
+            "backup_dir": dir.path().join("BakSkip"),
+            "confirmation_token": tok_skip,
+            "confirm": true,
+            "skip_assets": true,
+        }),
+        None,
+    );
+    assert_eq!(inst_skip["isError"], false, "{inst_skip}");
+    assert_eq!(
+        fs::read(asset_dir.join("index.bin")).unwrap(),
+        b"custom-real-index"
+    );
+    assert!(!asset_dir.join("new_asset.bin").exists());
+}
+
+#[test]
+fn pocket_check_card_skips_common_assets_and_filters_single_core() {
+    let dir = ScratchDir::new("apdt-card-fast-scan");
+    let raw = dir.path().join("core.rbf");
+    fs::write(&raw, vec![0x5Au8; 512]).unwrap();
+    let pkg_zip = dir.path().join("dev.FastCore.zip");
+
+    let sc = tool_call(
+        1,
+        "pocket_package_scaffold",
+        json!({
+            "spec": {
+                "author": "dev",
+                "shortname": "FastCore",
+                "platform_id": "fastplat",
+                "version": "1.0.0",
+                "date_release": "2026-12-02",
+                "rbf_path": raw
+            },
+            "dest": pkg_zip
+        }),
+        None,
+    );
+    assert_eq!(sc["isError"], false);
+
+    let card = dir.path().join("Card");
+    fs::create_dir_all(card.join("Cores")).unwrap();
+    fs::create_dir_all(card.join("Platforms")).unwrap();
+
+    let _card_guard = CARD_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+    let plan = tool_call(
+        2,
+        "pocket_card_install_plan",
+        json!({ "zip_path": pkg_zip, "card_root": card }),
+        None,
+    );
+    let tok = plan["structuredContent"]["confirmation_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inst = tool_call(
+        3,
+        "pocket_card_install",
+        json!({
+            "zip_path": pkg_zip,
+            "card_root": card,
+            "backup_dir": dir.path().join("Bak"),
+            "confirmation_token": tok,
+            "confirm": true,
+        }),
+        None,
+    );
+    assert_eq!(inst["isError"], false);
+
+    // Populate heavy/illegal-name user content inside common/ directories and a second broken core.
+    let nested_common = card.join("Assets/fastplat/dev.FastCore/common/sub/deep");
+    fs::create_dir_all(&nested_common).unwrap();
+    fs::write(nested_common.join("._junk_in_common"), b"junk").unwrap();
+    fs::write(nested_common.join("user_rom.bin"), b"rom").unwrap();
+    let plat_common = card.join("Assets/fastplat/common");
+    fs::create_dir_all(&plat_common).unwrap();
+    fs::write(plat_common.join("big_catalog.bin"), b"catalog").unwrap();
+
+    // Also place a broken second core folder that should be untouched when filtering core_id.
+    let other_core = card.join("Cores/dev.OtherBroken");
+    fs::create_dir_all(&other_core).unwrap();
+    fs::write(other_core.join("core.json"), b"{invalid-json").unwrap();
+
+    let lint = apdt_core::core_lint::lint_card_core(&card, "dev.FastCore").unwrap();
+    assert_eq!(lint.errors, 0, "{:?}", lint.findings);
+    assert!(
+        !lint.has("L14") && !lint.has("L16"),
+        "expected common/ junk to be skipped: {:?}",
+        lint.findings
+    );
+
+    let checked = tool_call(
+        4,
+        "pocket_check_card",
+        json!({ "card_root": card, "core_id": "dev.FastCore" }),
+        None,
+    );
+    assert_eq!(checked["isError"], false, "{checked}");
+    assert_eq!(checked["structuredContent"]["core_count"], 1);
+    assert_eq!(
+        checked["structuredContent"]["cores"][0]["id"],
+        "dev.FastCore"
+    );
+    assert_eq!(
+        checked["structuredContent"]["cores"][0]["lint"]["errors"],
+        0
     );
 }

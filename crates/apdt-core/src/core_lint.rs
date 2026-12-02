@@ -148,7 +148,14 @@ impl CardFiles {
     fn open(card: &Path, id: &str) -> Result<Self, TauError> {
         let core_dir = crate::corehub::core_dir(card, id)?;
         let mut names = Vec::new();
-        collect(&core_dir, &format!("Cores/{id}"), &mut names);
+        collect_bounded(
+            &core_dir,
+            &format!("Cores/{id}"),
+            &mut names,
+            8,
+            2048,
+            false,
+        );
         let platforms = fs::read(core_dir.join("core.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
@@ -164,7 +171,7 @@ impl CardFiles {
                 }
             }
             let own = format!("Assets/{p}/{id}");
-            collect(&card.join(&own), &own, &mut names);
+            collect_bounded(&card.join(&own), &own, &mut names, 2, 256, true);
         }
         Ok(Self {
             root: card.to_path_buf(),
@@ -173,14 +180,58 @@ impl CardFiles {
     }
 }
 
-fn collect(dir: &Path, rel: &str, out: &mut Vec<String>) {
+fn collect_bounded(
+    dir: &Path,
+    rel: &str,
+    out: &mut Vec<String>,
+    max_depth: usize,
+    max_entries: usize,
+    skip_common: bool,
+) {
+    let mut remaining = max_entries;
+    collect_bounded_inner(dir, rel, out, 0, max_depth, &mut remaining, skip_common);
+}
+
+fn collect_bounded_inner(
+    dir: &Path,
+    rel: &str,
+    out: &mut Vec<String>,
+    depth: usize,
+    max_depth: usize,
+    remaining: &mut usize,
+    skip_common: bool,
+) {
+    if *remaining == 0 {
+        return;
+    }
     let Ok(read) = fs::read_dir(dir) else { return };
     for e in read.flatten() {
+        if *remaining == 0 {
+            break;
+        }
         let name = e.file_name().to_string_lossy().to_string();
         let r = format!("{rel}/{name}");
         match e.file_type() {
-            Ok(t) if t.is_dir() => collect(&e.path(), &r, out),
-            Ok(t) if t.is_file() => out.push(r),
+            Ok(t) if t.is_dir() => {
+                if skip_common && name.eq_ignore_ascii_case("common") {
+                    continue;
+                }
+                if depth < max_depth {
+                    collect_bounded_inner(
+                        &e.path(),
+                        &r,
+                        out,
+                        depth + 1,
+                        max_depth,
+                        remaining,
+                        skip_common,
+                    );
+                }
+            }
+            Ok(t) if t.is_file() => {
+                out.push(r);
+                *remaining -= 1;
+            }
             _ => {}
         }
     }

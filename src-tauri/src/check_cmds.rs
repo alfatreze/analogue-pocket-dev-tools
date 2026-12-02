@@ -48,11 +48,12 @@ pub fn check_source(app: tauri::AppHandle, path: String) -> Result<CheckResult, 
 pub fn check_installed(card: String, core_id: String) -> Result<CheckResult, TauError> {
     let card = Path::new(&card);
     // a core that is not under Cores (disabled, or not installed) has no lint, only the symptom that says so
-    let lint = core_lint::lint_card_core(card, &core_id).unwrap_or_default();
+    let lint_opt = core_lint::lint_card_core(card, &core_id).ok();
+    let symptoms = menu_symptoms::symptoms_with_lint(card, &core_id, lint_opt.as_ref());
     Ok(CheckResult {
-        title: core_id.clone(),
-        lint,
-        symptoms: menu_symptoms::symptoms(card, &core_id),
+        title: core_id,
+        lint: lint_opt.unwrap_or_default(),
+        symptoms,
     })
 }
 

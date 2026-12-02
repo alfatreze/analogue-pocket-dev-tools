@@ -1,4 +1,4 @@
-export type InlineToken = { kind: 'text' | 'code' | 'bold'; text: string };
+export type InlineToken = { kind: 'text' | 'code' | 'bold' | 'bold-code'; text: string };
 
 export type NoteBlock =
   | { kind: 'heading'; text: string }
@@ -10,7 +10,7 @@ export interface ParsedReleaseNotes {
   truncated: boolean;
 }
 
-/** Tokenize inline `` `code` `` and `**bold**` spans into safe plain-text tokens. */
+/** Tokenize inline `` `code` `` and `**bold**` spans (including nested `` `code` `` inside bold) into safe plain-text tokens. */
 export function tokenizeInline(line: string): InlineToken[] {
   const out: InlineToken[] = [];
   const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
@@ -24,7 +24,22 @@ export function tokenizeInline(line: string): InlineToken[] {
     if (raw.startsWith('`') && raw.endsWith('`')) {
       out.push({ kind: 'code', text: raw.slice(1, -1) });
     } else if (raw.startsWith('**') && raw.endsWith('**')) {
-      out.push({ kind: 'bold', text: raw.slice(2, -2) });
+      const inner = raw.slice(2, -2);
+      const innerCodePattern = /(`[^`]+`)/g;
+      let innerIdx = 0;
+      for (const cm of inner.matchAll(innerCodePattern)) {
+        const cPos = cm.index ?? 0;
+        if (cPos > innerIdx) {
+          out.push({ kind: 'bold', text: inner.slice(innerIdx, cPos) });
+        }
+        out.push({ kind: 'bold-code', text: cm[0].slice(1, -1) });
+        innerIdx = cPos + cm[0].length;
+      }
+      if (innerIdx < inner.length) {
+        out.push({ kind: 'bold', text: inner.slice(innerIdx) });
+      } else if (innerIdx === 0) {
+        out.push({ kind: 'bold', text: inner });
+      }
     }
     lastIndex = idx + raw.length;
   }

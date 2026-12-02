@@ -1338,10 +1338,22 @@ fn dispatch() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    let want_json = env::args().skip(1).any(|a| a == "--json");
     match dispatch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            if want_json {
+                let payload = json!({
+                    "ok": false,
+                    "error": msg,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
+                );
+            } else {
+                eprintln!("error: {msg}");
+            }
             ExitCode::FAILURE
         }
     }
