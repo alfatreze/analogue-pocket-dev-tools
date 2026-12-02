@@ -675,15 +675,15 @@ export function installDevMock(): void {
           return null;
         case 'app_update_status':
           return {
-            current_version: '0.2.1',
-            latest_version: '0.2.1',
+            current_version: '0.2.2',
+            latest_version: '0.2.2',
             update_available: false,
             auto_check: mockAppAutoUpdate,
             release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.1',
+            release_title: 'Analogue Pocket Dev Tools v0.2.2',
             release_notes: 'Running the latest release.',
             published_at: '',
-            asset_name: 'Analogue Pocket Dev Tools_0.2.1_aarch64.dmg',
+            asset_name: 'Analogue Pocket Dev Tools_0.2.2_aarch64.dmg',
             asset_size: 18_500_000,
             can_install_in_place: true,
             checked_at: 1796144000,
@@ -691,15 +691,15 @@ export function installDevMock(): void {
           };
         case 'app_update_check':
           return {
-            current_version: '0.2.1',
-            latest_version: '0.2.1',
+            current_version: '0.2.2',
+            latest_version: '0.2.2',
             update_available: false,
             auto_check: mockAppAutoUpdate,
             release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.1',
+            release_title: 'Analogue Pocket Dev Tools v0.2.2',
             release_notes: 'You are on the latest available release.',
-            published_at: '2026-12-01T20:00:00Z',
-            asset_name: 'Analogue Pocket Dev Tools_0.2.1_aarch64.dmg',
+            published_at: '2026-12-02T09:45:00Z',
+            asset_name: 'Analogue Pocket Dev Tools_0.2.2_aarch64.dmg',
             asset_size: 18_500_000,
             can_install_in_place: true,
             checked_at: 1796144100,
@@ -708,12 +708,12 @@ export function installDevMock(): void {
         case 'app_update_set_auto_check':
           mockAppAutoUpdate = Boolean(args.enabled);
           return {
-            current_version: '0.2.1',
-            latest_version: '0.2.1',
+            current_version: '0.2.2',
+            latest_version: '0.2.2',
             update_available: false,
             auto_check: mockAppAutoUpdate,
             release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.1',
+            release_title: 'Analogue Pocket Dev Tools v0.2.2',
             release_notes: '',
             published_at: '',
             asset_name: null,
@@ -722,12 +722,38 @@ export function installDevMock(): void {
             checked_at: 1796144100,
             error: null,
           };
+        case 'app_update_history':
+          return [
+            {
+              tag_name: 'v0.2.2',
+              version: '0.2.2',
+              title: 'Analogue Pocket Dev Tools v0.2.2',
+              notes:
+                '### Highlights\n- In-app Release History & Changelog viewer inside App Updates\n- macOS TCC fast-fail guard for `~/Downloads`, `~/Desktop`, `~/Documents`, and `/Volumes/*`\n- Multi-resolution `pocket-testkit` report-code decoding (`pocket_decode_report_code`) and `pocket_card_eject`',
+              html_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.2',
+              published_at: '2026-12-02T09:45:00Z',
+              prerelease: false,
+              is_current: true,
+              is_newer: false,
+            },
+            {
+              tag_name: 'v0.2.1',
+              version: '0.2.1',
+              title: 'Analogue Pocket Dev Tools v0.2.1',
+              notes: '### Bug Fixes\n- Support Latin-1 characters in Quartus `.rpt` reports',
+              html_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.1',
+              published_at: '2026-12-02T05:00:00Z',
+              prerelease: false,
+              is_current: false,
+              is_newer: false,
+            },
+          ];
         case 'app_update_install':
           return {
             installed_in_place: false,
             relaunching: false,
             downloaded_path: null,
-            message: 'Already on latest version v0.2.1.',
+            message: 'Already on latest version v0.2.2.',
           };
         default:
           return null;

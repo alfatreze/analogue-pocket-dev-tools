@@ -46,6 +46,7 @@ pub mod skill_kb;
 pub mod storage;
 pub mod taud;
 pub mod taxonomy;
+pub mod tcc_guard;
 pub mod tpg;
 
 pub use card::*;

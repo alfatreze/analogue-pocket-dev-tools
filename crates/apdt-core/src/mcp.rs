@@ -15,7 +15,7 @@ use crate::{
     package_editor::{self, PackagePatch, ScaffoldSpec},
     quartus_report::{self, QuartusReportInput},
     skill_kb::{self, LearningDraft, LearningKind},
-    taud,
+    taud, tpg,
 };
 use serde_json::{Map, Value, json};
 use std::{
@@ -601,7 +601,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_card_install_plan",
-            "Dry-run installing a package .zip onto a card root, reporting exact file operations and preserved user assets.",
+            "Dry-run installing a package .zip onto a card root, reporting exact file operations, confirmation_token (also aliased as id), and preserved user assets.",
             json!({
                 "type": "object",
                 "required": ["zip_path", "card_root"],
@@ -614,7 +614,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_card_install",
-            "Install a vetted core .zip onto a Pocket SD card with backup, per-file SHA-256 read-back verification, and /System/*_cache.bin clearing. Requires confirm: true and confirmation_token matching plan.id.",
+            "Install a vetted core .zip onto a Pocket SD card with backup, per-file SHA-256 read-back verification, and /System/*_cache.bin clearing. Requires confirm: true and confirmation_token matching plan.confirmation_token (or plan.id).",
             json!({
                 "type": "object",
                 "required": ["zip_path", "card_root", "confirmation_token", "confirm"],
@@ -622,11 +622,24 @@ pub fn list_tools() -> Vec<Value> {
                     "zip_path": { "type": "string", "description": "Path to core package .zip." },
                     "card_root": { "type": "string", "description": "Mounted SD card root directory." },
                     "backup_dir": { "type": "string", "description": "Backup directory outside card_root (defaults to system temp apdt-card-backups)." },
-                    "confirmation_token": { "type": "string", "description": "Exact plan.id token returned by pocket_card_install_plan for this zip and card_root." },
+                    "confirmation_token": { "type": "string", "description": "Exact plan.confirmation_token (or plan.id) returned by pocket_card_install_plan for this zip and card_root." },
                     "confirm": { "type": "boolean", "description": "Must be true to execute the SD card write." }
                 }
             }),
             ToolHints::destructive("Install Core Package to Card", false, false),
+        ),
+        tool_def(
+            "pocket_card_eject",
+            "Safely eject a mounted removable Analogue Pocket SD card volume after acquiring the card-write lock. Refuses non-removable/system directories and requires confirm: true.",
+            json!({
+                "type": "object",
+                "required": ["card_root", "confirm"],
+                "properties": {
+                    "card_root": { "type": "string", "description": "Mounted removable SD card root directory (e.g. /Volumes/POCKET)." },
+                    "confirm": { "type": "boolean", "description": "Must be true to execute the volume eject." }
+                }
+            }),
+            ToolHints::destructive("Eject Mounted Pocket SD Card", false, false),
         ),
         tool_def(
             "pocket_card_role",
@@ -650,6 +663,21 @@ pub fn list_tools() -> Vec<Value> {
                 "properties": { "png_path": { "type": "string" } }
             }),
             ToolHints::read_only("Decode Tau Screenshot Report"),
+        ),
+        tool_def(
+            "pocket_decode_report_code",
+            "Decode a pocket-testkit or Tau Alpha report code from a PNG/JPEG screenshot or photo (any screen size: Tier L lossless grid, Tier R robust grid with optional native_width/native_height, Tier Q QR with 1x-4x upscaling, plus Analogue Pocket PNG trailer metadata), or decode a pasted TAUD1:... text string or 36-char Tau Alpha short code.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "image_path": { "type": "string", "description": "Path to PNG or JPEG screenshot/photo." },
+                    "native_width": { "type": "integer", "description": "Original framebuffer width when decoding a resized Tier R grid (requires native_height)." },
+                    "native_height": { "type": "integer", "description": "Original framebuffer height when decoding a resized Tier R grid (requires native_width)." },
+                    "text": { "type": "string", "description": "Direct TAUD1:... payload text to parse." },
+                    "short_code": { "type": "string", "description": "Direct 36-character Tau Alpha short code (XXXXXX-...)." }
+                }
+            }),
+            ToolHints::read_only("Decode Pocket Report Code"),
         ),
         tool_def(
             "pocket_read_persisted_settings",
@@ -1302,6 +1330,7 @@ fn call_tool_inner(
     args: &Value,
     callbacks: Option<&McpCallbacks>,
 ) -> Result<Value, TauError> {
+    crate::tcc_guard::check_mcp_args_tcc(args)?;
     match name {
         "pocket_reverse_bitstream" => {
             let src = Path::new(req_str(args, "src_rbf")?);
@@ -1524,10 +1553,11 @@ fn call_tool_inner(
             json_tool_ok(&res)
         }
         "pocket_list_mounted_cards" => {
-            let cards = device::discover_mounted_cards();
+            let report = device::discover_mounted_cards_report();
             json_tool_ok(&json!({
-                "count": cards.len(),
-                "cards": cards,
+                "count": report.cards.len(),
+                "cards": report.cards,
+                "blocked_volumes": report.blocked_volumes,
             }))
         }
         "pocket_check_card" => {
@@ -1596,18 +1626,34 @@ fn call_tool_inner(
                 ));
             }
             let plan = core_install::plan_install(zip_path, root)?;
-            if tok != plan.id {
+            if tok != plan.confirmation_token && tok != plan.id {
                 return Err(TauError::e(
                     ErrorCode::ConfirmationMismatch,
                     format!(
-                        "Install confirmation_token '{tok}' does not match planned install id '{}'.",
-                        plan.id
+                        "Install confirmation_token '{tok}' does not match planned confirmation_token '{}'.",
+                        plan.confirmation_token
                     ),
                 ));
             }
             let stamp = unix_now().to_string();
             let report =
                 core_install::execute_install(zip_path, root, &backup_dir, &plan.id, &stamp)?;
+            json_tool_ok(&report)
+        }
+        "pocket_card_eject" => {
+            let confirm = args
+                .get("confirm")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !confirm {
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    "Refused: pass confirm=true to eject a mounted Pocket SD card volume.",
+                ));
+            }
+            let _card_lock = core_install::try_lock_card_write()?;
+            let root = Path::new(req_str(args, "card_root")?);
+            let report = device::eject_mounted_card(root)?;
             json_tool_ok(&report)
         }
         "pocket_card_role" => {
@@ -1639,6 +1685,65 @@ fn call_tool_inner(
             let p = req_str(args, "png_path")?;
             let report = taud::read_screenshot_report(p)?;
             json_tool_ok(&report)
+        }
+        "pocket_decode_report_code" => {
+            if let Some(img_path) = opt_str(args, "image_path") {
+                let nw = args.get("native_width").and_then(Value::as_u64);
+                let nh = args.get("native_height").and_then(Value::as_u64);
+                let native = match (nw, nh) {
+                    (Some(w), Some(h)) => {
+                        if !(16..=4096).contains(&w) || !(16..=4096).contains(&h) {
+                            return Err(TauError::e(
+                                ErrorCode::InvalidPathReference,
+                                "native_width and native_height must each be between 16 and 4096.",
+                            ));
+                        }
+                        Some((w as usize, h as usize))
+                    }
+                    (None, None) => None,
+                    _ => {
+                        return Err(TauError::e(
+                            ErrorCode::InvalidPathReference,
+                            "both native_width and native_height must be specified together.",
+                        ));
+                    }
+                };
+                let opts = tpg::DecodeOptions {
+                    native,
+                    ..tpg::DecodeOptions::default()
+                };
+                let decoded = tpg::decode_report_code_file(Path::new(img_path), &opts)?;
+                json_tool_ok(&json!({
+                    "kind": "image_report_code",
+                    "tier": decoded.tier.as_str(),
+                    "width": decoded.width,
+                    "height": decoded.height,
+                    "bytes_len": decoded.bytes_len,
+                    "payload_utf8": decoded.payload_utf8,
+                    "payload_json": decoded.payload_json,
+                    "payload_base64": decoded.payload_base64,
+                    "taud_report": decoded.taud_report,
+                    "pocket_meta": decoded.pocket_meta,
+                }))
+            } else if let Some(text) = opt_str(args, "text") {
+                let report = taud::parse_text(text)?;
+                json_tool_ok(&json!({
+                    "kind": "taud_text",
+                    "taud_report": report,
+                }))
+            } else if let Some(code) = opt_str(args, "short_code") {
+                let sc = taud::parse_short_code(code)?;
+                json_tool_ok(&json!({
+                    "kind": "tau_short_code",
+                    "bitstream": sc.bitstream,
+                    "check": sc.check,
+                }))
+            } else {
+                Err(TauError::e(
+                    ErrorCode::InvalidPathReference,
+                    "provide one of 'image_path', 'text', or 'short_code'.",
+                ))
+            }
         }
         "pocket_read_persisted_settings" => {
             let p = req_str(args, "path")?;

@@ -17,7 +17,7 @@ use apdt_core::{
         EcosystemSignals, PackagePatch, PreviousCoreRef, UpdatersMeta, apply_patch, open_package,
         save_package_zip, save_package_zip_with_known,
     },
-    taud,
+    taud, tpg,
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
@@ -970,4 +970,316 @@ fn package_editor_raw_rbf_replacement_known_hash_rejection_and_extra_files() {
             "expected InstallRefused for dest {bad_dest:?}"
         );
     }
+}
+
+fn encode_tpg2_l_png(w: usize, h: usize, payload: &[u8]) -> Vec<u8> {
+    let side = tpg::ladder_l(w, h)
+        .into_iter()
+        .find(|&s| s * s * 2 >= tpg::HDR + payload.len())
+        .expect("payload fits in Tier L");
+    let crc = crc32fast::hash(payload);
+    let mut stream = Vec::with_capacity(tpg::HDR + payload.len());
+    stream.extend_from_slice(b"TPG2");
+    stream.push(tpg::MODE_L);
+    stream.extend_from_slice(&[0, 0, 0]);
+    stream.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    stream.extend_from_slice(&crc.to_be_bytes());
+    stream.extend_from_slice(payload);
+
+    let mut rgb = vec![0u8; w * h * 3];
+    let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+    for (idx, chunk) in stream.chunks(2).enumerate() {
+        let hi = chunk[0];
+        let lo = *chunk.get(1).unwrap_or(&0);
+        let val = ((hi as u16) << 8) | (lo as u16);
+        let r5 = ((val >> 11) & 0x1F) as u8;
+        let g6 = ((val >> 5) & 0x3F) as u8;
+        let b5 = (val & 0x1F) as u8;
+        let x = x0 + (idx % side);
+        let y = y0 + (idx / side);
+        let off = (y * w + x) * 3;
+        rgb[off] = (r5 << 3) | (r5 >> 2);
+        rgb[off + 1] = (g6 << 2) | (g6 >> 4);
+        rgb[off + 2] = (b5 << 3) | (b5 >> 2);
+    }
+
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&rgb).unwrap();
+    }
+    png_bytes
+}
+
+fn encode_tpg2_r_rgb(w: usize, h: usize, cell: usize, payload: &[u8]) -> Vec<u8> {
+    let side = tpg::ladder_r(w, h, cell)
+        .expect("cell fits")
+        .into_iter()
+        .find(|&s| s * s * 6 / 8 >= tpg::HDR + payload.len())
+        .expect("payload fits in Tier R");
+    let crc = crc32fast::hash(payload);
+    let mut stream = Vec::with_capacity(tpg::HDR + payload.len());
+    stream.extend_from_slice(b"TPG2");
+    stream.push(tpg::MODE_R);
+    stream.push(if cell == 4 { 0 } else { cell as u8 });
+    stream.extend_from_slice(&[0, 0]);
+    stream.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    stream.extend_from_slice(&crc.to_be_bytes());
+    stream.extend_from_slice(payload);
+
+    let px = side * cell;
+    let (x0, y0) = ((w - px) / 2, (h - px) / 2);
+    let mut bits = Vec::with_capacity(stream.len() * 8);
+    for b in stream {
+        for bit in (0..8).rev() {
+            bits.push((b >> bit) & 1);
+        }
+    }
+    while !bits.len().is_multiple_of(6) {
+        bits.push(0);
+    }
+
+    let mut rgb = vec![0u8; w * h * 3];
+    for (ci, chunk) in bits.as_chunks::<6>().0.iter().enumerate() {
+        let cx = ci % side;
+        let cy = ci / side;
+        let lv = [
+            ((chunk[0] << 1) | chunk[1]) * 85,
+            ((chunk[2] << 1) | chunk[3]) * 85,
+            ((chunk[4] << 1) | chunk[5]) * 85,
+        ];
+        for dy in 0..cell {
+            for dx in 0..cell {
+                let off = ((y0 + cy * cell + dy) * w + (x0 + cx * cell + dx)) * 3;
+                rgb[off..off + 3].copy_from_slice(&lv);
+            }
+        }
+    }
+    rgb
+}
+
+fn append_pocket_trailer(png_bytes: &mut Vec<u8>, author: &str, core: &str, version: &str) {
+    let png_len = png_bytes.len() as u32;
+    let (wa, ha): (u16, u16) = (4, 4);
+    let (wb, hb): (u16, u16) = (8, 8);
+    let a_size = 8 + (wa as usize) * (ha as usize) * 4;
+    let b_size = 8 + (wb as usize) * (hb as usize) * 4;
+
+    png_bytes.extend_from_slice(b" IPA");
+    png_bytes.extend_from_slice(&wa.to_le_bytes());
+    png_bytes.extend_from_slice(&ha.to_le_bytes());
+    png_bytes.extend(vec![0xFFu8; (wa as usize) * (ha as usize) * 4]);
+
+    let off_b = png_len + a_size as u32;
+    png_bytes.extend_from_slice(b" IPA");
+    png_bytes.extend_from_slice(&wb.to_le_bytes());
+    png_bytes.extend_from_slice(&hb.to_le_bytes());
+    png_bytes.extend(vec![0xAAu8; (wb as usize) * (hb as usize) * 4]);
+
+    let mut foot = vec![0u8; 600];
+    foot[0..4].copy_from_slice(b"\x01RPA");
+    foot[4..8].copy_from_slice(&png_len.to_le_bytes());
+    foot[8..12].copy_from_slice(&off_b.to_le_bytes());
+    foot[12..16].copy_from_slice(&(b_size as u32).to_le_bytes());
+    let put = |buf: &mut [u8], off: usize, s: &str| {
+        let bytes = s.as_bytes();
+        buf[off..off + bytes.len()].copy_from_slice(bytes);
+    };
+    put(&mut foot, 72, author);
+    put(&mut foot, 104, core);
+    put(&mut foot, 136, version);
+    put(&mut foot, 168, "core.rbf_r");
+    put(&mut foot, 424, "spectrum");
+    put(&mut foot, 440, "ZX Spectrum");
+    png_bytes.extend_from_slice(&foot);
+}
+
+#[test]
+fn tpg2_multires_tier_l_r_resized_crc_and_pocket_trailer_roundtrip() {
+    let dir = ScratchDir::new("apdt-tpg2-testkit");
+
+    // 1. 160x144 (Game Boy) Tier L with arbitrary JSON payload + Pocket trailer
+    let payload = br#"{"suite":"pocket-testkit","resolution":"160x144","ok":true}"#;
+    let mut png_l = encode_tpg2_l_png(160, 144, payload);
+    append_pocket_trailer(&mut png_l, "alfatreze", "SpectrumDeck", "0.3.0-m2");
+    let shot_l = dir.path().join("gb_tier_l.png");
+    fs::write(&shot_l, &png_l).unwrap();
+
+    let decoded = tpg::decode_report_code_file(&shot_l, &tpg::DecodeOptions::default())
+        .expect("decode 160x144 TPG2 Tier L");
+    assert_eq!(decoded.tier, tpg::CarrierTier::L);
+    assert_eq!((decoded.width, decoded.height), (160, 144));
+    assert_eq!(
+        decoded.payload_json.as_ref().unwrap()["suite"],
+        "pocket-testkit"
+    );
+    assert!(decoded.taud_report.is_none());
+    let meta = decoded.pocket_meta.expect("Pocket trailer metadata");
+    assert_eq!(meta.author, "alfatreze");
+    assert_eq!(meta.core, "SpectrumDeck");
+    assert_eq!(meta.version, "0.3.0-m2");
+    assert_eq!(meta.platform_id, "spectrum");
+    assert_eq!(meta.platform_name, "ZX Spectrum");
+    assert!(meta.consistent);
+
+    // 2. 320x240 Tier R with custom cell=8, resized by 0.75x to 240x180 and decoded via native=(320,240)
+    let r_payload = b"PKT1 PASS cell=8 resized=0.75";
+    let native_rgb = encode_tpg2_r_rgb(320, 240, 8, r_payload);
+    let (dw, dh) = (240usize, 180usize);
+    let mut scaled_rgb = vec![0u8; dw * dh * 3];
+    for y in 0..dh {
+        for x in 0..dw {
+            let sx = x * 320 / dw;
+            let sy = y * 240 / dh;
+            let src = (sy * 320 + sx) * 3;
+            let dst = (y * dw + x) * 3;
+            scaled_rgb[dst..dst + 3].copy_from_slice(&native_rgb[src..src + 3]);
+        }
+    }
+    let shot_r = dir.path().join("resized_tier_r.png");
+    {
+        let mut enc = png::Encoder::new(fs::File::create(&shot_r).unwrap(), dw as u32, dh as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&scaled_rgb)
+            .unwrap();
+    }
+    let decoded_r = tpg::decode_report_code_file(
+        &shot_r,
+        &tpg::DecodeOptions {
+            native: Some((320, 240)),
+            ..tpg::DecodeOptions::default()
+        },
+    )
+    .expect("decode resized 320x240 Tier R cell=8");
+    assert_eq!(decoded_r.tier, tpg::CarrierTier::R);
+    assert_eq!(
+        decoded_r.payload_utf8.as_deref(),
+        Some("PKT1 PASS cell=8 resized=0.75")
+    );
+
+    // 3. Corrupt pixel payload inside TPG2 Tier L block -> loud CRC failure (never guessed)
+    let mut bad_rgb = vec![0u8; 160 * 144 * 3];
+    let (x0, y0) = ((160 - 64) / 2, (144 - 64) / 2);
+    // Write valid header bytes for 16-byte payload + wrong CRC
+    let bad_head = [
+        b'T', b'P', b'G', b'2', 0, 0, 0, 0, 0, 0, 0, 16, 0x12, 0x34, 0x56, 0x78,
+    ];
+    for (idx, chunk) in bad_head.chunks(2).enumerate() {
+        let v = ((chunk[0] as u16) << 8) | (chunk[1] as u16);
+        let x = x0 + (idx % 64);
+        let y = y0 + (idx / 64);
+        let off = (y * 160 + x) * 3;
+        bad_rgb[off] = (((v >> 11) & 0x1F) as u8) << 3;
+        bad_rgb[off + 1] = (((v >> 5) & 0x3F) as u8) << 2;
+        bad_rgb[off + 2] = ((v & 0x1F) as u8) << 3;
+    }
+    let bad_path = dir.path().join("damaged.png");
+    {
+        let mut enc = png::Encoder::new(fs::File::create(&bad_path).unwrap(), 160, 144);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header()
+            .unwrap()
+            .write_image_data(&bad_rgb)
+            .unwrap();
+    }
+    let err = tpg::decode_report_code_file(&bad_path, &tpg::DecodeOptions::default())
+        .expect_err("damaged CRC must fail loudly");
+    assert_eq!(err.code(), ErrorCode::Io);
+}
+
+#[test]
+fn taud_extended_tags_ct_trk_and_short_code_parity() {
+    // 1. TAUD1 record with CT_TRK failure + tags 15, 17, 18, 28
+    let mut rec = vec![b'T', b'D', 1, 3]; // STANDARD profile
+
+    // Tag 3 (CT_TRK id=11, FAIL=1): changes=4, queue_len=120, lib_src=true, skip_req_pending=true
+    let trk_val: u32 = 4 | (120 << 8) | (1 << 24) | (1 << 25);
+    rec.extend_from_slice(&[3, 6, 11, 1]);
+    rec.extend_from_slice(&trk_val.to_le_bytes());
+
+    // Tag 15: blit_test (op=4 BLIT, level=3, res=0 PASS, stall=2%, ops_done=900)
+    rec.extend_from_slice(&[15, 6, 4, 3, 0, 2]);
+    rec.extend_from_slice(&900u16.to_le_bytes());
+
+    // Tag 17: wviz_cfg (scope, preset=2, bands=16, ease=3 spring, hold=450ms)
+    rec.extend_from_slice(&[17, 13, 1, 2, 16, 3, 5, 6, 1, 1]);
+    rec.extend_from_slice(&450u16.to_le_bytes());
+    rec.extend_from_slice(&[4, 2, 3]);
+
+    // Tag 18: meter_sweep (id=14 CHLADNI, busy=320, stall=12, cpu=44, under=0, growth=1, full=1)
+    rec.extend_from_slice(&[18, 9, 14]);
+    rec.extend_from_slice(&320u16.to_le_bytes());
+    rec.extend_from_slice(&12u16.to_le_bytes());
+    rec.extend_from_slice(&[44, 0, 1, 1]);
+
+    // Tag 28: track_info (which=0 playing, field=1, "codec\0FLAC 24/96")
+    let ti = b"\x00\x01codec\0FLAC 24/96";
+    rec.extend_from_slice(&[28, ti.len() as u8]);
+    rec.extend_from_slice(ti);
+
+    let crc = crc32fast::hash(&rec);
+    rec.extend_from_slice(&crc.to_le_bytes());
+
+    let parsed = taud::parse_record(&rec).expect("parse extended TAUD1 tags");
+    assert_eq!(parsed.tests[0].id, 11);
+    assert_eq!(parsed.tests[0].result, "FAIL");
+    assert_eq!(parsed.tests[0].changes_done, Some(4));
+    assert_eq!(parsed.tests[0].queue_len, Some(120));
+    assert_eq!(parsed.tests[0].lib_src, Some(true));
+    assert_eq!(parsed.tests[0].skip_req_pending, Some(true));
+
+    assert_eq!(parsed.entries.blit_test.len(), 1);
+    assert_eq!(parsed.entries.blit_test[0].op, "BLIT");
+    assert_eq!(parsed.entries.blit_test[0].ops_done, 900);
+
+    let wviz = parsed.entries.wviz_cfg.expect("wviz_cfg present");
+    assert_eq!(wviz.mode, "scope");
+    assert_eq!(wviz.preset, Some(2));
+    assert_eq!(wviz.ease_mode, "spring");
+    assert_eq!(wviz.peak_hold_ms, 450);
+
+    assert_eq!(parsed.entries.meter_sweep[0].meter, "CHLADNI");
+    assert_eq!(parsed.entries.meter_sweep[0].sdram_busy_permille, 320);
+
+    assert_eq!(parsed.entries.track_info[0].which, "playing");
+    assert_eq!(parsed.entries.track_info[0].label, "codec");
+    assert_eq!(parsed.entries.track_info[0].value, "FLAC 24/96");
+
+    // 2. 36-char Crockford Base32 short code round-trip + typo rejection
+    let words = [
+        1 | (2 << 4) | (3 << 7) | (1 << 15),
+        (1 << 0) | (1 << 13),
+        12 | (45 << 9),
+        15 | (7 << 24),
+    ];
+    let code = taud::encode_short_code(words, 0xDEAD_BEEF);
+    assert_eq!(code.len(), 36);
+    // Group with dashes & lowercase + ambiguous O/I/L substitutions
+    let noisy = format!(
+        "{}-{}-{}-{}",
+        code[..9].to_ascii_lowercase().replace('0', "o"),
+        code[9..18].replace('1', "i"),
+        code[18..27].replace('1', "l"),
+        &code[27..]
+    );
+    let sc = taud::parse_short_code(&noisy).expect("parse normalized short code");
+    assert_eq!(sc.bitstream, "DEADBEEF");
+    assert_eq!(sc.check.profile, "QUICK");
+    assert_eq!(
+        sc.check.passed,
+        vec!["SDRAM window test", "Blit storm (30 s)"]
+    );
+
+    let mut bad = code.as_bytes().to_vec();
+    bad[0] = if bad[0] == b'0' { b'2' } else { b'0' };
+    let bad_err =
+        taud::parse_short_code(&String::from_utf8(bad).unwrap()).expect_err("typo fails CRC16");
+    assert_eq!(bad_err.code(), ErrorCode::InvalidTaudRecord);
 }

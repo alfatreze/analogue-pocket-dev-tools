@@ -8,7 +8,7 @@ use apdt_core::{
     mcp_http::{self, McpHttpConfig, McpHttpServer},
     openfpga_submit, package_editor, screenshots,
     skill_kb::{self, SkillGitHubApi},
-    taud,
+    taud, tpg,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -62,6 +62,9 @@ fn positionals(args: &[String]) -> Vec<&str> {
                 | "--banner"
                 | "--port"
                 | "--host"
+                | "--native"
+                | "--text"
+                | "--code"
         ) {
             skip_next = true;
             continue;
@@ -179,15 +182,76 @@ fn run_check_card(args: &[String], json: bool) -> Result<(), String> {
     })
 }
 
+fn parse_native_dims(raw: &str) -> Result<(usize, usize), String> {
+    let (w, h) = raw
+        .trim()
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("invalid --native '{raw}' (expected WxH like 400x360)"))?;
+    let width: usize = w
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --native width '{w}'"))?;
+    let height: usize = h
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid --native height '{h}'"))?;
+    if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) {
+        return Err(format!(
+            "--native dimensions {width}x{height} must be between 16 and 4096"
+        ));
+    }
+    Ok((width, height))
+}
+
 fn run_report_code(args: &[String], json: bool) -> Result<(), String> {
+    if let Some(text) = value(args, "--text") {
+        let r = taud::parse_text(text).map_err(|e| e.to_string())?;
+        return emit(json, &r, || {
+            format!("{} · {} · {} tests", r.profile, r.verdict, r.tests.len())
+        });
+    }
+    if let Some(code) = value(args, "--code") {
+        let sc = taud::parse_short_code(code).map_err(|e| e.to_string())?;
+        return emit(json, &sc, || {
+            format!(
+                "{} · {} · bitstream {}",
+                sc.check.profile, sc.check.verdict, sc.bitstream
+            )
+        });
+    }
     let pos = positionals(args);
-    let img = pos
-        .first()
-        .copied()
-        .ok_or("usage: apdt report-code <screenshot.png>")?;
-    let r = taud::read_screenshot_report(img).map_err(|e| e.to_string())?;
-    emit(json, &r, || {
-        format!("{} · {} · {} tests", r.profile, r.verdict, r.tests.len())
+    let img = pos.first().copied().ok_or(
+        "usage: apdt report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...'",
+    )?;
+    let native = value(args, "--native").map(parse_native_dims).transpose()?;
+    let opts = tpg::DecodeOptions {
+        native,
+        ..tpg::DecodeOptions::default()
+    };
+    let decoded = tpg::decode_report_code_file(Path::new(img), &opts).map_err(|e| e.to_string())?;
+    emit(json, &decoded, || {
+        let mut line = format!(
+            "tier {} · {}x{} · {} bytes",
+            decoded.tier.as_str(),
+            decoded.width,
+            decoded.height,
+            decoded.bytes_len
+        );
+        if let Some(ref tau) = decoded.taud_report {
+            line.push_str(&format!(
+                " · {} · {} ({} tests)",
+                tau.profile,
+                tau.verdict,
+                tau.tests.len()
+            ));
+        }
+        if let Some(ref meta) = decoded.pocket_meta {
+            line.push_str(&format!(
+                " · {}.{} {}",
+                meta.author, meta.core, meta.version
+            ));
+        }
+        line
     })
 }
 
@@ -875,7 +939,7 @@ fn help() {
            decode-bin <src.bin> <dest.png> [--json]\n\
            lint <package.zip|core-dir> [--json]\n\
            check-card <card-root> [--json]\n\
-           report-code <screenshot.png> [--json]\n\
+           report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]\n\
            settings <interact_persist.json> [--json]\n\
            screenshots <card-root> [--json]\n\
            role <card-root> [real|test] [--json]\n\

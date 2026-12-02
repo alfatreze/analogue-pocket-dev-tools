@@ -14,7 +14,7 @@
 
 use crate::{ErrorCode, TauError};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use std::{fs::File, io::BufReader, path::Path};
+use std::path::Path;
 
 const FORMAT: u8 = 1;
 
@@ -53,6 +53,27 @@ const TESTS: [&str; 15] = [
     "Blit storm (30 s)",
     "Cold frame (30 s)",
 ];
+const BLIT_OPS: [&str; 8] = [
+    "RUN", "RECT", "CHAR", "COPY", "BLIT", "BAR", "SBLIT", "CBLIT",
+];
+const VIZ_NAMES: [&str; 15] = [
+    "BARS",
+    "WATERFALL",
+    "-",
+    "PHASE SCOPE",
+    "OSCILLOSCOPE",
+    "VU",
+    "WAVEFORM",
+    "-",
+    "PEAK DOTS",
+    "-",
+    "SPECTRUM",
+    "-",
+    "WINAMP BARS",
+    "WINAMP SCOPE",
+    "CHLADNI",
+];
+const B32: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 fn test_name(id: u8) -> String {
     TESTS
@@ -89,6 +110,30 @@ pub struct TaudTest {
     /// Only set for the Blit storm test: whether playback ran for the
     /// whole window without dropping out.
     pub audio_full: Option<bool>,
+    /// Only set when `CT_TRK` (test id 11) failed: completed track changes before failure.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub changes_done: Option<u8>,
+    /// Only set when `CT_TRK` (test id 11) failed: active queue length.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub queue_len: Option<u16>,
+    /// Only set when `CT_TRK` (test id 11) failed: whether playback came from the library.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub lib_src: Option<bool>,
+    /// Only set when `CT_TRK` (test id 11) failed: whether a skip request was still pending.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub skip_req_pending: Option<bool>,
 }
 
 /// Firmware build identity (entry tag 1).
@@ -270,6 +315,66 @@ pub struct TaudTraceFrame {
     pub wave: Vec<i8>,
 }
 
+/// One Blit Test entry (entry tag 15, repeatable): opcode, level, result, stall %, ops completed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaudBlitTestEntry {
+    pub op: String,
+    pub level: u8,
+    pub result: String,
+    pub stall_pct: u8,
+    pub ops_done: u16,
+}
+
+/// Live Winamp Bars/Scope configuration snapshot (entry tag 17, `SR_T_WVIZCFG`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaudWvizConfig {
+    pub mode: String,
+    pub preset: Option<u8>,
+    pub bands: u8,
+    pub ease_mode: String,
+    pub attack: u8,
+    pub release: u8,
+    pub peak_on: bool,
+    pub peak_gravity: bool,
+    pub peak_hold_ms: u16,
+    pub peak_fall: u8,
+    pub scope_smooth: u8,
+    pub scope_trail: u8,
+}
+
+/// One entry from a Meter cost sweep (entry tag 18, repeatable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaudMeterSweepEntry {
+    pub meter: String,
+    pub sdram_busy_permille: u16,
+    pub draw_stall_ms: u16,
+    pub cpu_pct: u8,
+    pub late_underruns: u8,
+    pub yield_worst_growth_s: u8,
+    pub audio_full: bool,
+}
+
+/// One track-details row (entry tag 28, `SR_T_TRACKINFO`, repeatable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TaudTrackInfoRow {
+    pub which: String,
+    pub field: u8,
+    pub label: String,
+    pub value: String,
+}
+
+/// Decoded 36-character Crockford Base32 Tau Alpha short code.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ShortCodeReport {
+    pub bitstream: String,
+    pub check: crate::diag::CheckSummary,
+}
+
 /// Everything outside the per-test `tests` list, keyed the same way as
 /// `tau-alpha`'s own `entries` dict. A tag whose value doesn't match one of
 /// the known structured shapes falls back to its raw little-endian values
@@ -277,6 +382,7 @@ pub struct TaudTraceFrame {
 /// of the structured dict).
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct TaudEntries {
     pub build: Option<TaudBuild>,
     pub memory: Vec<u64>,
@@ -295,8 +401,11 @@ pub struct TaudEntries {
     pub decode_profile: Option<TaudDecodeProfile>,
     pub decode_profile_raw: Vec<u64>,
     pub decode_sweep: Vec<TaudDecodeSweepEntry>,
+    pub blit_test: Vec<TaudBlitTestEntry>,
     pub stack: Option<TaudStack>,
     pub stack_raw: Vec<u64>,
+    pub wviz_cfg: Option<TaudWvizConfig>,
+    pub meter_sweep: Vec<TaudMeterSweepEntry>,
     pub decode_profile2: Option<TaudDecodeProfile2>,
     pub decode_profile2_raw: Vec<u64>,
     pub info_export: Option<TaudInfoExport>,
@@ -310,6 +419,7 @@ pub struct TaudEntries {
     pub load2_raw: Vec<u64>,
     pub info_rows: Vec<TaudInfoRow>,
     pub now_playing: Option<TaudNowPlaying>,
+    pub track_info: Vec<TaudTrackInfoRow>,
 }
 
 /// An entry whose tag this decoder does not recognise -- kept, not dropped,
@@ -414,11 +524,20 @@ pub fn parse_record(record: &[u8]) -> Result<TaudReport, TauError> {
                     value: raw,
                     busy_permille: None,
                     audio_full: None,
+                    changes_done: None,
+                    queue_len: None,
+                    lib_src: None,
+                    skip_req_pending: None,
                 };
                 if id == 13 {
                     let busy = raw & 0xFFFF;
                     test.busy_permille = if busy == 0xFFFF { None } else { Some(busy) };
                     test.audio_full = Some(raw & 0x1_0000 != 0);
+                } else if id == 11 && result == 1 {
+                    test.changes_done = Some((raw & 0xFF) as u8);
+                    test.queue_len = Some(((raw >> 8) & 0xFFFF) as u16);
+                    test.lib_src = Some(raw & (1 << 24) != 0);
+                    test.skip_req_pending = Some(raw & (1 << 25) != 0);
                 }
                 tests.push(test);
             }
@@ -431,6 +550,59 @@ pub fn parse_record(record: &[u8]) -> Result<TaudReport, TauError> {
                     s_pct: u16::from_le_bytes([value[6], value[7]]),
                     r_pct: u16::from_le_bytes([value[8], value[9]]),
                     title: String::from_utf8_lossy(&value[10..n]).into_owned(),
+                });
+            }
+            15 if n == 6 => {
+                let op_id = value[0] as usize;
+                let op = BLIT_OPS
+                    .get(op_id)
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| format!("op{op_id}"));
+                entries.blit_test.push(TaudBlitTestEntry {
+                    op,
+                    level: value[1],
+                    result: result_name(value[2]),
+                    stall_pct: value[3],
+                    ops_done: u16::from_le_bytes([value[4], value[5]]),
+                });
+            }
+            17 if n == 13 => {
+                let ease_mode = match value[3] {
+                    0 => "instant".to_string(),
+                    1 => "linear".to_string(),
+                    2 => "exponential".to_string(),
+                    3 => "spring".to_string(),
+                    other => other.to_string(),
+                };
+                entries.wviz_cfg = Some(TaudWvizConfig {
+                    mode: if value[0] != 0 { "scope" } else { "bars" }.to_string(),
+                    preset: (value[1] != 0xFF).then_some(value[1]),
+                    bands: value[2],
+                    ease_mode,
+                    attack: value[4],
+                    release: value[5],
+                    peak_on: value[6] != 0,
+                    peak_gravity: value[7] != 0,
+                    peak_hold_ms: u16::from_le_bytes([value[8], value[9]]),
+                    peak_fall: value[10],
+                    scope_smooth: value[11],
+                    scope_trail: value[12],
+                });
+            }
+            18 if n == 9 => {
+                let meter_id = value[0] as usize;
+                let meter = VIZ_NAMES
+                    .get(meter_id)
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| format!("viz{meter_id}"));
+                entries.meter_sweep.push(TaudMeterSweepEntry {
+                    meter,
+                    sdram_busy_permille: u16::from_le_bytes([value[1], value[2]]),
+                    draw_stall_ms: u16::from_le_bytes([value[3], value[4]]),
+                    cpu_pct: value[5],
+                    late_underruns: value[6],
+                    yield_worst_growth_s: value[7],
+                    audio_full: value[8] != 0,
                 });
             }
             19 if n == 20 => {
@@ -488,6 +660,15 @@ pub fn parse_record(record: &[u8]) -> Result<TaudReport, TauError> {
                     title,
                     artist,
                     album,
+                });
+            }
+            28 if n >= 4 && value[2..].contains(&0) => {
+                let z = 2 + value[2..].iter().position(|b| *b == 0).expect("checked");
+                entries.track_info.push(TaudTrackInfoRow {
+                    which: if value[0] == 0 { "playing" } else { "previous" }.to_string(),
+                    field: value[1],
+                    label: String::from_utf8_lossy(&value[2..z]).into_owned(),
+                    value: String::from_utf8_lossy(&value[z + 1..]).into_owned(),
                 });
             }
             1 => {
@@ -697,27 +878,117 @@ pub fn parse_text(text: &str) -> Result<TaudReport, TauError> {
     parse_record(&from_text(text)?)
 }
 
-/// Locates a QR code in a PNG screenshot and returns its decoded text,
-/// without parsing it as a `TAUD1` record (in case the QR carries something
-/// else). Tries every grid the detector finds, in case a screenshot happens
-/// to contain more than one. Real screenshots only, not a resized or
-/// recompressed copy -- the same caveat `decode_tau_suite.py --qr` documents.
-pub fn read_qr_text(path: impl AsRef<Path>) -> Result<String, TauError> {
-    let (width, height, grey) = decode_png_greyscale(path.as_ref())?;
-    let mut prepared =
-        rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| grey[y * width + x]);
-    for grid in prepared.detect_grids() {
-        if let Ok((_meta, text)) = grid.decode() {
-            return Ok(text);
+fn crc16_ccitt(bytes: &[u8]) -> u16 {
+    let mut c: u16 = 0xFFFF;
+    for &b in bytes {
+        c ^= (b as u16) << 8;
+        for _ in 0..8 {
+            c = if c & 0x8000 != 0 {
+                (c << 1) ^ 0x1021
+            } else {
+                c << 1
+            };
         }
     }
-    Err(TauError::e(
-        ErrorCode::NoQrCodeFound,
-        "no decodable QR code found in this image",
-    ))
+    c
 }
 
-/// Reads a PNG screenshot of a Check QR page and returns the fully decoded
+/// Encodes four persist summary words and a 32-bit bitstream revision into a 36-char
+/// Crockford Base32 Tau Alpha short code (grouped cleanly without hyphens).
+pub fn encode_short_code(words: [u32; 4], bitstream: u32) -> String {
+    let mut body = Vec::with_capacity(22);
+    for w in words {
+        body.extend_from_slice(&w.to_le_bytes());
+    }
+    body.extend_from_slice(&bitstream.to_le_bytes());
+    let crc = crc16_ccitt(&body);
+    body.extend_from_slice(&crc.to_le_bytes());
+
+    let mut acc: u32 = 0;
+    let mut nb: u32 = 0;
+    let mut out = String::with_capacity(36);
+    for x in body {
+        acc = (acc << 8) | (x as u32);
+        nb += 8;
+        while nb >= 5 {
+            out.push(B32[((acc >> (nb - 5)) & 31) as usize] as char);
+            nb -= 5;
+        }
+        acc &= (1 << nb) - 1;
+    }
+    if nb > 0 {
+        out.push(B32[((acc << (5 - nb)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// Decodes a 36-character Tau Alpha short code (`XXXXXX-...`), verifying its CRC-16 checksum
+/// and unpacking the 4-word Check summary plus 32-bit bitstream revision.
+pub fn parse_short_code(code: &str) -> Result<ShortCodeReport, TauError> {
+    let normalized: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .map(|c| match c.to_ascii_uppercase() {
+            'O' => '0',
+            'I' | 'L' => '1',
+            other => other,
+        })
+        .collect();
+    if normalized.len() != 36 || !normalized.as_bytes().iter().all(|b| B32.contains(b)) {
+        return Err(bad_record(
+            "a Tau short code must be 36 Crockford Base32 characters (0-9 A-Z, no I/L/O/U)",
+        ));
+    }
+
+    let mut acc: u32 = 0;
+    let mut nb: u32 = 0;
+    let mut raw = Vec::with_capacity(22);
+    for ch in normalized.as_bytes() {
+        let idx = B32.iter().position(|b| b == ch).expect("checked") as u32;
+        acc = (acc << 5) | idx;
+        nb += 5;
+        if nb >= 8 {
+            raw.push(((acc >> (nb - 8)) & 255) as u8);
+            nb -= 8;
+            acc &= (1 << nb) - 1;
+        }
+    }
+    if raw.len() < 22 {
+        return Err(bad_record("short code decoded to fewer than 22 bytes"));
+    }
+    let b = &raw[..22];
+    let expected_crc = u16::from_le_bytes([b[20], b[21]]);
+    if crc16_ccitt(&b[..20]) != expected_crc {
+        return Err(bad_record("short code checksum mismatch (typo?)"));
+    }
+    let words = [
+        u32::from_le_bytes(b[0..4].try_into().expect("4 bytes")),
+        u32::from_le_bytes(b[4..8].try_into().expect("4 bytes")),
+        u32::from_le_bytes(b[8..12].try_into().expect("4 bytes")),
+        u32::from_le_bytes(b[12..16].try_into().expect("4 bytes")),
+    ];
+    let bs = u32::from_le_bytes(b[16..20].try_into().expect("4 bytes"));
+    let check = crate::diag::decode_check_summary(words)?;
+    Ok(ShortCodeReport {
+        bitstream: format!("{bs:08X}"),
+        check,
+    })
+}
+
+/// Locates a QR code in a PNG or JPEG image (using 1×–4× nearest-neighbor upscaling for
+/// dense 2 px-module screenshots) and returns its decoded text.
+pub fn read_qr_text(path: impl AsRef<Path>) -> Result<String, TauError> {
+    let (width, height, rgb, _) = crate::tpg::read_image_rgb(path.as_ref())?;
+    let payload = crate::tpg::decode_qr_rgb(width, height, &rgb)?.ok_or_else(|| {
+        TauError::e(
+            ErrorCode::NoQrCodeFound,
+            "no decodable QR code found in this image",
+        )
+    })?;
+    Ok(String::from_utf8_lossy(&payload).into_owned())
+}
+
+/// Reads a PNG or JPEG screenshot of a Check QR page and returns the fully decoded
 /// report: [`read_qr_text`] then [`parse_text`].
 pub fn read_qr_report(path: impl AsRef<Path>) -> Result<TaudReport, TauError> {
     parse_text(&read_qr_text(path)?)
@@ -732,44 +1003,4 @@ pub fn read_screenshot_report(path: impl AsRef<Path>) -> Result<TaudReport, TauE
         return parse_record(&record);
     }
     read_qr_report(path)
-}
-
-fn decode_png_greyscale(path: &Path) -> Result<(usize, usize, Vec<u8>), TauError> {
-    let file = File::open(path)?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder
-        .read_info()
-        .map_err(|error| TauError::e(ErrorCode::Io, format!("invalid PNG: {error}")))?;
-    let buffer_size = reader
-        .output_buffer_size()
-        .ok_or_else(|| TauError::e(ErrorCode::Io, "PNG frame too large to decode"))?;
-    let mut buffer = vec![0u8; buffer_size];
-    let info = reader
-        .next_frame(&mut buffer)
-        .map_err(|error| TauError::e(ErrorCode::Io, format!("invalid PNG frame: {error}")))?;
-    let channels = match info.color_type {
-        png::ColorType::Grayscale => 1,
-        png::ColorType::GrayscaleAlpha => 2,
-        png::ColorType::Rgb => 3,
-        png::ColorType::Rgba => 4,
-        png::ColorType::Indexed => {
-            return Err(TauError::e(
-                ErrorCode::Io,
-                "indexed PNG was not expanded to a plain colour type",
-            ));
-        }
-    };
-    let width = info.width as usize;
-    let height = info.height as usize;
-    let mut grey = Vec::with_capacity(width * height);
-    for pixel in buffer[..info.buffer_size()].chunks_exact(channels) {
-        let luma = if channels <= 2 {
-            pixel[0]
-        } else {
-            ((pixel[0] as u16 + pixel[1] as u16 + pixel[2] as u16) / 3) as u8
-        };
-        grey.push(luma);
-    }
-    Ok((width, height, grey))
 }

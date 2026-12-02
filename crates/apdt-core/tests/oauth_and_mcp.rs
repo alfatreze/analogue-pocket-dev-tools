@@ -340,13 +340,15 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 34);
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "pocket_list_mounted_cards",
         "pocket_quartus_report",
         "pocket_verify_bitstream",
         "pocket_card_install",
+        "pocket_card_eject",
+        "pocket_decode_report_code",
         "pocket_skill_list",
         "pocket_skill_status",
         "pocket_skill_sync",
@@ -1819,6 +1821,12 @@ Critical Warning (332012): Synopsys Design Constraints File file not found: 'ext
         .as_str()
         .expect("plan.id")
         .to_string();
+    let plan_token = plan_res["structuredContent"]["confirmation_token"]
+        .as_str()
+        .expect("plan.confirmation_token")
+        .to_string();
+    assert!(!plan_token.is_empty());
+    assert_eq!(plan_token, plan_id);
 
     // Refuse install without confirm=true
     let inst_refused = tool_call(
@@ -1827,7 +1835,7 @@ Critical Warning (332012): Synopsys Design Constraints File file not found: 'ext
         json!({
             "zip_path": pkg_zip,
             "card_root": card_root,
-            "confirmation_token": plan_id,
+            "confirmation_token": plan_token,
             "confirm": false
         }),
         None,
@@ -2092,7 +2100,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     assert_eq!(health["protocolVersion"], PROTOCOL_VERSION);
     assert_eq!(health["originPolicy"], "localhost-only");
     assert_eq!(health["authRequired"], false);
-    assert_eq!(health["tools"], 32);
+    assert_eq!(health["tools"], 34);
     assert_eq!(health["resources"], 5);
     assert_eq!(health["resourceTemplates"], 2);
     assert_eq!(health["prompts"], 5);
@@ -2177,7 +2185,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
         Some(sid1.as_str())
     );
     let list_resp: Value = serde_json::from_slice(&body).expect("tools/list json");
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 32);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 34);
 
     // 8. POST /mcp tools/call pocket_skill_search
     let call_req = serde_json::to_string(&json!({
@@ -2268,7 +2276,7 @@ fn assert_no_disallowed_schema_constructs(val: &Value, path: &str) {
 #[test]
 fn mcp_tool_schemas_are_flat_and_typed_for_all_sdk_clients() {
     let tools = mcp::list_tools();
-    assert_eq!(tools.len(), 32);
+    assert_eq!(tools.len(), 34);
     for tool in &tools {
         let name = tool["name"].as_str().unwrap_or("<unnamed>");
         assert_no_disallowed_schema_constructs(&tool["inputSchema"], name);
@@ -2749,8 +2757,8 @@ fn mcp_http_hardening_sessions_headers_and_lan_bearer_auth() {
 fn app_update_semver_assets_checksums_and_url_allowlist() {
     use apdt_core::app_update::{
         ReleaseAsset, StreamHasher, find_checksum_asset, is_newer, parse_github_release,
-        parse_semver, parse_sha256_for_asset, select_asset, sha256_file, validate_download_url,
-        verify_sha256,
+        parse_github_releases_history, parse_semver, parse_sha256_for_asset, select_asset,
+        sha256_file, validate_download_url, verify_sha256,
     };
 
     assert!(parse_semver("v0.2.0").is_some());
@@ -2835,4 +2843,598 @@ fn app_update_semver_assets_checksums_and_url_allowlist() {
     h.update(b"hello-");
     h.update(b"apdt-update");
     assert_eq!(h.finalize_hex(), sha256_file(&f).unwrap());
+
+    // Release history parser skips drafts, flags newer/current/prerelease, and obeys limit
+    let history = parse_github_releases_history(
+        &json!([
+            {
+                "tag_name": "v0.2.3",
+                "name": "Draft Release",
+                "body": "Should be skipped",
+                "draft": true
+            },
+            {
+                "tag_name": "v0.2.2",
+                "name": "Analogue Pocket Dev Tools v0.2.2",
+                "body": "### Highlights\n- In-app changelog",
+                "html_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.2",
+                "published_at": "2026-12-02T09:00:00Z",
+                "draft": false,
+                "prerelease": false
+            },
+            {
+                "tag_name": "v0.2.1",
+                "name": "Analogue Pocket Dev Tools v0.2.1",
+                "body": "Quartus Latin-1 fix",
+                "html_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.1",
+                "published_at": "2026-12-02T04:00:00Z",
+                "draft": false,
+                "prerelease": false
+            },
+            {
+                "tag_name": "v0.2.0-rc.1",
+                "name": "Preview RC",
+                "body": "Pre-release test",
+                "html_url": "https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.0-rc.1",
+                "published_at": "2026-12-01T12:00:00Z",
+                "draft": false,
+                "prerelease": true
+            }
+        ]),
+        "0.2.1",
+        3,
+    )
+    .expect("parse release history");
+    assert_eq!(history.len(), 3);
+    assert_eq!(history[0].version, "0.2.2");
+    assert!(history[0].is_newer);
+    assert!(!history[0].is_current);
+    assert_eq!(history[1].version, "0.2.1");
+    assert!(history[1].is_current);
+    assert!(!history[1].is_newer);
+    assert!(history[2].prerelease);
+    assert!(!history[2].is_newer);
+}
+
+#[test]
+fn tcc_guard_classifies_paths_and_fails_fast_on_stalled_or_denied_roots() {
+    use apdt_core::tcc_guard::{
+        TccRoot, collect_candidate_paths, format_tcc_error, probe_path_with, tcc_protected_root,
+    };
+
+    let home = Path::new("/Users/alice");
+
+    let dl = tcc_protected_root(Path::new("~/Downloads/sub/core.zip"), Some(home))
+        .expect("Downloads protected");
+    assert_eq!(dl.label, "~/Downloads");
+    assert_eq!(dl.setting_pane, "Files & Folders");
+    assert_eq!(dl.root, Path::new("/Users/alice/Downloads"));
+
+    let abs_dl = tcc_protected_root(Path::new("/Users/alice/Downloads/a.rbf"), Some(home))
+        .expect("abs Downloads protected");
+    assert_eq!(abs_dl, dl);
+
+    let desk = tcc_protected_root(Path::new("/Users/alice/Desktop/foo"), Some(home))
+        .expect("Desktop protected");
+    assert_eq!(desk.label, "~/Desktop");
+
+    let docs = tcc_protected_root(Path::new("/Users/alice/Documents/notes.md"), Some(home))
+        .expect("Documents protected");
+    assert_eq!(docs.label, "~/Documents");
+
+    let vol = tcc_protected_root(Path::new("/Volumes/POCKET/Cores/dev.Core"), Some(home))
+        .expect("Volumes protected");
+    assert_eq!(vol.label, "/Volumes/POCKET");
+    assert_eq!(vol.setting_pane, "Removable Volumes");
+    assert_eq!(vol.root, Path::new("/Volumes/POCKET"));
+
+    assert!(tcc_protected_root(Path::new("/tmp/core.zip"), Some(home)).is_none());
+    assert!(tcc_protected_root(Path::new("/Users/alice/Projects/core.zip"), Some(home)).is_none());
+    assert!(tcc_protected_root(Path::new("/Volumes"), Some(home)).is_none());
+
+    // Traversal out of Downloads must not misclassify as Downloads
+    assert!(
+        tcc_protected_root(
+            Path::new("/Users/alice/Downloads/../Projects/core.zip"),
+            Some(home)
+        )
+        .is_none()
+    );
+
+    // Argument walker only collects path-like strings (not plain names or URLs)
+    let mut cands = Vec::new();
+    collect_candidate_paths(
+        &json!({
+            "zip_path": "~/Downloads/a.zip",
+            "nested": ["/tmp/x", "https://example.com/Downloads/b.zip", "SpectrumDeck"]
+        }),
+        &mut cands,
+    );
+    assert_eq!(cands.len(), 2);
+
+    let err_denied = format_tcc_error(&dl, false);
+    assert_eq!(err_denied.code(), ErrorCode::Io);
+    assert!(
+        err_denied
+            .message
+            .contains("macOS blocked access to ~/Downloads")
+    );
+    assert!(
+        err_denied
+            .message
+            .contains("System Settings > Privacy & Security > Files & Folders")
+    );
+
+    let pid = std::process::id();
+    let ok_root = TccRoot {
+        label: "~/Downloads".into(),
+        setting_pane: "Files & Folders",
+        root: PathBuf::from(format!("/Volumes/__apdt_tcc_ok_{pid}")),
+    };
+    assert!(probe_path_with(&ok_root, Duration::from_millis(50), |_| Ok(())).is_ok());
+
+    let denied_root = TccRoot {
+        label: "~/Downloads".into(),
+        setting_pane: "Files & Folders",
+        root: PathBuf::from(format!("/Volumes/__apdt_tcc_denied_{pid}")),
+    };
+    let denied = probe_path_with(&denied_root, Duration::from_millis(50), |_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "Operation not permitted",
+        ))
+    })
+    .expect_err("PermissionDenied triggers TCC error");
+    assert!(
+        denied
+            .message
+            .contains("macOS blocked access to ~/Downloads")
+    );
+
+    // Simulated TCC hang fails fast under timeout, short-circuits while still stalled,
+    // and auto-recovers once the probe finishes.
+    let stall_root = TccRoot {
+        label: "~/Downloads".into(),
+        setting_pane: "Files & Folders",
+        root: PathBuf::from(format!("/Volumes/__apdt_tcc_stall_{pid}")),
+    };
+    let start = std::time::Instant::now();
+    let err_timeout = probe_path_with(&stall_root, Duration::from_millis(25), |_| {
+        std::thread::sleep(Duration::from_millis(90));
+        Ok(())
+    })
+    .expect_err("stalled probe must time out quickly");
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "timed out probe took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        err_timeout
+            .message
+            .contains("timed out waiting for macOS folder permission prompt")
+    );
+
+    let cached_start = std::time::Instant::now();
+    let err_cached = probe_path_with(&stall_root, Duration::from_millis(25), |_| Ok(()))
+        .expect_err("cached stalled root must fail immediately");
+    assert!(cached_start.elapsed() < Duration::from_millis(20));
+    assert!(
+        err_cached
+            .message
+            .contains("macOS blocked access to ~/Downloads")
+    );
+
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        probe_path_with(&stall_root, Duration::from_millis(50), |_| Ok(())).is_ok(),
+        "stalled root must clear once probe completes"
+    );
+}
+
+#[test]
+fn quartus_unconstrained_paths_stops_at_table_borders_and_never_bleeds() {
+    let dir = ScratchDir::new("apdt-sta-borders");
+    let sta_path = dir.path().join("core_top.sta.rpt");
+    fs::write(
+        &sta_path,
+        "\
++-------------------------------------------------------------------+
+; Slow 1100mV 85C Model Setup Summary                               ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 1.250   ; 0.000         ;
++---------------+---------+---------------+
+
++---------------------------------------------------+
+; Unconstrained Paths Summary                       ;
++----------------------------------+-------+--------+
+; Property                         ; Setup ; Hold   ;
++----------------------------------+-------+--------+
+; Illegal Clocks                   ; 0     ; 0      ;
+; Unconstrained Input Ports        ; 1     ; 1      ;
++----------------------------------+-------+--------+
+
++-----------------------------------------------------------------------+
+; Clock Status Summary                                                  ;
++---------------+---------------+------+--------------------------------+
+; Target        ; Clock         ; Type ; Status                         ;
++---------------+---------------+------+--------------------------------+
+; bridge_spiclk ; bridge_spiclk ; Base ; Constrained                    ;
+; clk_74a       ; clk_74a       ; Base ; Constrained                    ;
++---------------+---------------+------+--------------------------------+
+
++-----------------------------------------------------------------------+
+; Unconstrained Input Ports                                             ;
++--------------------+--------------------------------------------------+
+; Input Port         ; Comment                                          ;
++--------------------+--------------------------------------------------+
+; dram_dq[0]         ; No input delay, min/max delays, false-path found ;
++--------------------+--------------------------------------------------+
+
++-----------------------------------------------------------------------+
+; Unconstrained Output Ports                                            ;
++--------------------+--------------------------------------------------+
+; Output Port        ; Comment                                          ;
++--------------------+--------------------------------------------------+
+; video_rgb[0]       ; No output delay, min/max delays                  ;
++--------------------+--------------------------------------------------+
+
++-----------------------------------------------------------------------+
+; Slow 1100mV 85C Model Hold Summary                                    ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 0.420   ; 0.000         ;
++---------------+---------+---------------+
+",
+    )
+    .unwrap();
+
+    let qr = tool_call(
+        1,
+        "pocket_quartus_report",
+        json!({ "sta_rpt": sta_path }),
+        None,
+    );
+    assert_eq!(qr["isError"], false);
+    let paths: Vec<String> = qr["structuredContent"]["timing"]["unconstrained_paths"]
+        .as_array()
+        .expect("unconstrained_paths array")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+
+    assert!(
+        paths.iter().any(|p| p == "Illegal Clocks | 0 | 0"),
+        "{paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|p| p == "dram_dq[0] | No input delay, min/max delays, false-path found"),
+        "{paths:?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|p| p == "video_rgb[0] | No output delay, min/max delays"),
+        "{paths:?}"
+    );
+
+    for bad in [
+        "Clock Status Summary",
+        "Target | Clock | Type | Status",
+        "Input Port | Comment",
+        "Output Port | Comment",
+        "bridge_spiclk",
+        "Constrained",
+    ] {
+        assert!(
+            !paths.iter().any(|p| p.contains(bad)),
+            "unexpected bleed '{bad}' inside unconstrained_paths: {paths:?}"
+        );
+    }
+    assert_eq!(qr["structuredContent"]["timing"]["timing_met"], true);
+}
+
+#[test]
+fn lint_installed_sd_card_core_checks_sibling_platforms_and_skips_false_l07() {
+    let dir = ScratchDir::new("apdt-sd-lint-l07");
+    let raw_rbf = dir.path().join("raw.rbf");
+    fs::write(&raw_rbf, [0x11u8, 0x22, 0x33, 0x44]).unwrap();
+
+    // First scaffold an unpacked package directory so all 7 JSONs, icon.bin, and Platforms/sdplat.json exist cleanly.
+    let pkg_dir = dir.path().join("pkg");
+    let scaf = tool_call(
+        1,
+        "pocket_package_scaffold",
+        json!({
+            "spec": {
+                "author": "dev",
+                "shortname": "SdCore",
+                "platform_id": "sdplat",
+                "version": "1.0.0",
+                "date_release": "2026-12-02",
+                "rbf_path": raw_rbf
+            },
+            "dest": pkg_dir
+        }),
+        None,
+    );
+    assert_eq!(scaf["isError"], false);
+
+    // Move just the core folder alongside a separate Platforms/ folder on a synthetic SD card root
+    let card_root = dir.path().join("PocketCard");
+    let installed_core = card_root.join("Cores/dev.SdCore");
+    fs::create_dir_all(card_root.join("Platforms")).unwrap();
+    fs::create_dir_all(&installed_core).unwrap();
+    for entry in fs::read_dir(pkg_dir.join("Cores/dev.SdCore")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), installed_core.join(entry.file_name())).unwrap();
+    }
+    fs::copy(
+        pkg_dir.join("Platforms/sdplat.json"),
+        card_root.join("Platforms/sdplat.json"),
+    )
+    .unwrap();
+
+    // Linting /PocketCard/Cores/dev.SdCore must see sibling /PocketCard/Platforms/sdplat.json and NOT emit L07
+    let lint_ok = tool_call(
+        2,
+        "pocket_lint_package",
+        json!({ "path": installed_core }),
+        None,
+    );
+    assert_eq!(lint_ok["isError"], false);
+    let findings = lint_ok["structuredContent"]["findings"]
+        .as_array()
+        .expect("findings");
+    assert!(
+        !findings.iter().any(|f| f["id"] == "L07"),
+        "false-positive L07 when sibling Platforms/sdplat.json exists: {findings:?}"
+    );
+
+    // Removing Platforms/sdplat.json must report L07 as expected
+    fs::remove_file(card_root.join("Platforms/sdplat.json")).unwrap();
+    let lint_missing = tool_call(
+        3,
+        "pocket_lint_package",
+        json!({ "path": installed_core }),
+        None,
+    );
+    assert_eq!(lint_missing["isError"], false);
+    let findings_missing = lint_missing["structuredContent"]["findings"]
+        .as_array()
+        .expect("findings");
+    assert!(
+        findings_missing.iter().any(|f| f["id"] == "L07"),
+        "expected L07 when Platforms/sdplat.json is missing: {findings_missing:?}"
+    );
+}
+
+#[test]
+fn pocket_card_eject_enforces_confirmation_and_removable_volume_safety() {
+    use apdt_core::device::validate_eject_path_shape;
+
+    // MCP refusal without confirm=true
+    let dir = ScratchDir::new("apdt-eject-safe");
+    let refused_no_confirm = tool_call(
+        1,
+        "pocket_card_eject",
+        json!({
+            "card_root": dir.path(),
+            "confirm": false
+        }),
+        None,
+    );
+    assert_eq!(refused_no_confirm["isError"], true);
+
+    // MCP refusal with confirm=true on root, $HOME, and non-removable temp dir
+    for unsafe_path in [
+        PathBuf::from("/"),
+        dir.path().to_path_buf(),
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp")),
+    ] {
+        let res = tool_call(
+            2,
+            "pocket_card_eject",
+            json!({
+                "card_root": unsafe_path,
+                "confirm": true
+            }),
+            None,
+        );
+        assert_eq!(
+            res["isError"],
+            true,
+            "must refuse ejecting non-removable path {}",
+            unsafe_path.display()
+        );
+    }
+
+    // Pure path-shape safety checks
+    let home = Path::new("/Users/alice");
+    assert!(validate_eject_path_shape(Path::new("/"), Some(home)).is_err());
+    assert!(validate_eject_path_shape(Path::new("/tmp/PocketCard"), Some(home)).is_err());
+    assert!(validate_eject_path_shape(Path::new("/Users/alice/Downloads"), Some(home)).is_err());
+    assert!(validate_eject_path_shape(Path::new("/Volumes"), Some(home)).is_err());
+    assert!(validate_eject_path_shape(Path::new("/Volumes/POCKET/Cores"), Some(home)).is_err());
+
+    #[cfg(target_os = "macos")]
+    assert!(validate_eject_path_shape(Path::new("/Volumes/POCKET"), Some(home)).is_ok());
+
+    #[cfg(target_os = "linux")]
+    assert!(validate_eject_path_shape(Path::new("/media/alice/POCKET"), Some(home)).is_ok());
+
+    #[cfg(target_os = "windows")]
+    assert!(validate_eject_path_shape(Path::new(r"E:\"), Some(home)).is_ok());
+}
+
+fn write_tpg2_l_png(path: &Path, w: usize, h: usize, payload: &[u8], with_trailer: bool) {
+    let side = apdt_core::tpg::ladder_l(w, h)
+        .into_iter()
+        .find(|&s| s * s * 2 >= apdt_core::tpg::HDR + payload.len())
+        .expect("payload fits");
+    let crc = crc32fast::hash(payload);
+    let mut stream = Vec::with_capacity(apdt_core::tpg::HDR + payload.len());
+    stream.extend_from_slice(b"TPG2");
+    stream.push(apdt_core::tpg::MODE_L);
+    stream.extend_from_slice(&[0, 0, 0]);
+    stream.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    stream.extend_from_slice(&crc.to_be_bytes());
+    stream.extend_from_slice(payload);
+
+    let mut rgb = vec![0u8; w * h * 3];
+    let (x0, y0) = ((w - side) / 2, (h - side) / 2);
+    for (idx, chunk) in stream.chunks(2).enumerate() {
+        let hi = chunk[0];
+        let lo = *chunk.get(1).unwrap_or(&0);
+        let val = ((hi as u16) << 8) | (lo as u16);
+        let r5 = ((val >> 11) & 0x1F) as u8;
+        let g6 = ((val >> 5) & 0x3F) as u8;
+        let b5 = (val & 0x1F) as u8;
+        let x = x0 + (idx % side);
+        let y = y0 + (idx / side);
+        let off = (y * w + x) * 3;
+        rgb[off] = (r5 << 3) | (r5 >> 2);
+        rgb[off + 1] = (g6 << 2) | (g6 >> 4);
+        rgb[off + 2] = (b5 << 3) | (b5 >> 2);
+    }
+
+    let mut bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut bytes, w as u32, h as u32);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+    }
+
+    if with_trailer {
+        let png_len = bytes.len() as u32;
+        bytes.extend_from_slice(b" IPA");
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend(vec![0xFFu8; 16]);
+        let off_b = png_len + 24;
+        bytes.extend_from_slice(b" IPA");
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend(vec![0x88u8; 16]);
+        let mut foot = vec![0u8; 600];
+        foot[0..4].copy_from_slice(b"\x01RPA");
+        foot[4..8].copy_from_slice(&png_len.to_le_bytes());
+        foot[8..12].copy_from_slice(&off_b.to_le_bytes());
+        foot[12..16].copy_from_slice(&24u32.to_le_bytes());
+        foot[72..81].copy_from_slice(b"alfatreze");
+        foot[104..116].copy_from_slice(b"SpectrumDeck");
+        foot[136..144].copy_from_slice(b"0.3.0-m2");
+        bytes.extend_from_slice(&foot);
+    }
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn mcp_decode_report_code_handles_tpg2_image_taud_text_and_short_code() {
+    use base64::Engine as _;
+
+    let dir = ScratchDir::new("apdt-mcp-report-code");
+
+    // 1. General pocket-testkit TPG2 240x160 image carrying non-Tau JSON + Pocket trailer
+    let gba_img = dir.path().join("gba_report.png");
+    write_tpg2_l_png(
+        &gba_img,
+        240,
+        160,
+        br#"{"core":"SpectrumDeck","checks":12}"#,
+        true,
+    );
+    let img_res = tool_call(
+        1,
+        "pocket_decode_report_code",
+        json!({ "image_path": gba_img }),
+        None,
+    );
+    assert_eq!(img_res["isError"], false);
+    assert_eq!(img_res["structuredContent"]["kind"], "image_report_code");
+    assert_eq!(img_res["structuredContent"]["tier"], "L");
+    assert_eq!(img_res["structuredContent"]["width"], 240);
+    assert_eq!(img_res["structuredContent"]["height"], 160);
+    assert_eq!(
+        img_res["structuredContent"]["payload_json"]["core"],
+        "SpectrumDeck"
+    );
+    assert_eq!(
+        img_res["structuredContent"]["pocket_meta"]["consistent"],
+        true
+    );
+    assert_eq!(
+        img_res["structuredContent"]["pocket_meta"]["author"],
+        "alfatreze"
+    );
+
+    // 2. Tau TAUD1 binary record inside 320x240 TPG2 image decodes via both tools
+    let mut rec = vec![b'T', b'D', 1, 2, 3, 6, 0, 0];
+    rec.extend_from_slice(&7u32.to_le_bytes());
+    let crc = crc32fast::hash(&rec);
+    rec.extend_from_slice(&crc.to_le_bytes());
+    let tau_img = dir.path().join("tau_320x240.png");
+    write_tpg2_l_png(&tau_img, 320, 240, &rec, false);
+
+    let tau_res = tool_call(
+        2,
+        "pocket_decode_screenshot_report",
+        json!({ "png_path": tau_img }),
+        None,
+    );
+    assert_eq!(tau_res["isError"], false);
+    assert_eq!(tau_res["structuredContent"]["profile"], "QUICK");
+    assert_eq!(tau_res["structuredContent"]["verdict"], "all checks passed");
+
+    // 3. Direct TAUD1 text string
+    let text_payload = format!(
+        "TAUD1:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&rec)
+    );
+    let txt_res = tool_call(
+        3,
+        "pocket_decode_report_code",
+        json!({ "text": text_payload }),
+        None,
+    );
+    assert_eq!(txt_res["isError"], false);
+    assert_eq!(txt_res["structuredContent"]["kind"], "taud_text");
+    assert_eq!(
+        txt_res["structuredContent"]["taud_report"]["profile"],
+        "QUICK"
+    );
+
+    // 4. Direct 36-char Tau Alpha short code
+    let words = [1 | (2 << 4) | (3 << 7) | (1 << 15), 1 << 0, 10, 20];
+    let code = apdt_core::taud::encode_short_code(words, 0xCAFE_BABE);
+    let sc_res = tool_call(
+        4,
+        "pocket_decode_report_code",
+        json!({ "short_code": code }),
+        None,
+    );
+    assert_eq!(sc_res["isError"], false);
+    assert_eq!(sc_res["structuredContent"]["kind"], "tau_short_code");
+    assert_eq!(sc_res["structuredContent"]["bitstream"], "CAFEBABE");
+    assert_eq!(sc_res["structuredContent"]["check"]["profile"], "QUICK");
+
+    // 5. Validation errors: empty args and half-specified native dimensions
+    let empty_err = tool_call(5, "pocket_decode_report_code", json!({}), None);
+    assert_eq!(empty_err["isError"], true);
+
+    let partial_native = tool_call(
+        6,
+        "pocket_decode_report_code",
+        json!({ "image_path": gba_img, "native_width": 240 }),
+        None,
+    );
+    assert_eq!(partial_native["isError"], true);
 }

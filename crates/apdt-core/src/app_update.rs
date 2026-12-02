@@ -43,6 +43,20 @@ pub struct ReleaseInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReleaseHistoryEntry {
+    pub tag_name: String,
+    pub version: String,
+    pub title: String,
+    pub notes: String,
+    pub html_url: String,
+    pub published_at: String,
+    pub prerelease: bool,
+    pub is_current: bool,
+    pub is_newer: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SemVer {
     pub major: u64,
     pub minor: u64,
@@ -227,6 +241,53 @@ pub fn parse_github_release(val: &Value) -> Result<ReleaseInfo, TauError> {
         published_at,
         assets,
     })
+}
+
+/// Parses a GitHub `/releases` array payload into an ordered release history & changelog list.
+pub fn parse_github_releases_history(
+    val: &Value,
+    current_version: &str,
+    limit: usize,
+) -> Result<Vec<ReleaseHistoryEntry>, TauError> {
+    let items = val.as_array().ok_or_else(|| {
+        TauError::e(
+            ErrorCode::InvalidReleaseManifest,
+            "GitHub releases history payload must be a JSON array.",
+        )
+    })?;
+    let cur_norm = current_version.trim().trim_start_matches(['v', 'V']);
+    let cur_sv = parse_semver(current_version);
+    let mut out = Vec::new();
+    for item in items {
+        if item.get("draft").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        let info = parse_github_release(item)?;
+        let prerelease = item
+            .get("prerelease")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_current = match (parse_semver(&info.version), cur_sv.as_ref()) {
+            (Some(a), Some(b)) => &a == b,
+            _ => info.version.eq_ignore_ascii_case(cur_norm),
+        };
+        let is_newer_ver = is_newer(&info.version, current_version);
+        out.push(ReleaseHistoryEntry {
+            tag_name: info.tag_name,
+            version: info.version,
+            title: info.title,
+            notes: info.notes,
+            html_url: info.html_url,
+            published_at: info.published_at,
+            prerelease,
+            is_current,
+            is_newer: is_newer_ver,
+        });
+        if limit > 0 && out.len() >= limit {
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// Selects the installer/bundle asset matching `(target_os, target_arch)`.

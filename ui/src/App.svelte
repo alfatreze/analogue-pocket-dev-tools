@@ -10,6 +10,7 @@
   import DiagnosticsView from './lib/DiagnosticsView.svelte';
   import McpServerView from './lib/McpServerView.svelte';
   import AppToasts from './lib/AppToasts.svelte';
+  import ChangelogModal from './lib/ChangelogModal.svelte';
   import { packageEditorDirty } from './lib/packageEditorStore';
   import { errorMessage } from './lib/backend';
   import { refreshCores } from './lib/coresStore';
@@ -51,6 +52,7 @@
   let updateStatus: AppUpdateStatus | null = null;
   let updateProgress: AppUpdateProgress | null = null;
   let showUpdatePanel = false;
+  let showChangelogModal = false;
   let updateBusy = false;
   let updateError = '';
   let updateNote = '';
@@ -304,7 +306,7 @@
           <span class="upd-dot" aria-hidden="true"></span>
           Update v{updateStatus.latest_version}
         {:else}
-          v{updateStatus?.current_version ?? '0.2.1'} · Updates
+          v{updateStatus?.current_version ?? '0.2.2'} · Updates
         {/if}
       </Button>
       <Button variant="ghost" size="sm" on:click={() => toggleBackground(!runInBackground)}>
@@ -320,7 +322,7 @@
       <div class="update-panel" role="dialog" aria-label="App updates">
         <div class="upd-head">
           <strong>App Updates</strong>
-          <small>Installed v{updateStatus?.current_version ?? '0.2.1'}</small>
+          <small>Installed v{updateStatus?.current_version ?? '0.2.2'}</small>
         </div>
 
         {#if updateStatus?.update_available && updateStatus.latest_version}
@@ -373,9 +375,20 @@
           <Button variant="ghost" size="xs" disabled={updateBusy} on:click={checkAppUpdates}>
             {updateBusy ? 'Checking…' : 'Check Now'}
           </Button>
+          <Button
+            variant="ghost"
+            size="xs"
+            on:click={() => {
+              showUpdatePanel = false;
+              showChangelogModal = true;
+            }}
+          >
+            <Icon name="clock-counter-clockwise" size={13} />
+            Changelog
+          </Button>
           {#if updateStatus?.release_url}
             <Button variant="ghost" size="xs" on:click={() => updateStatus?.release_url && openExternalUrl(updateStatus.release_url)}>
-              Release Notes
+              GitHub
             </Button>
           {/if}
         </div>
@@ -405,6 +418,18 @@
 </main>
 
 <AppToasts />
+
+{#if showChangelogModal}
+  <ChangelogModal
+    currentVersion={updateStatus?.current_version ?? '0.2.2'}
+    {updateStatus}
+    {updateProgress}
+    {updateBusy}
+    onInstall={installAppUpdate}
+    onOpenExternal={(url) => openExternalUrl(url)}
+    onClose={() => (showChangelogModal = false)}
+  />
+{/if}
 
 <style>
   nav button{display:flex;align-items:center;gap:8px}

@@ -45,6 +45,8 @@ pub fn validate_core_id(core_id: &str) -> Result<(), TauError> {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct InstallPlan {
     pub id: String,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub confirmation_token: String,
     pub core_id: String,
     pub version: String,
     pub already_installed: bool,
@@ -109,8 +111,10 @@ pub fn plan_install(zip_path: &Path, card: &Path) -> Result<InstallPlan, TauErro
     let _preview = core_preview::preview(zip_path, &vetted)?;
     let zip_sha256 = crate::sync::sha256_file(zip_path)?;
     let already_installed = card.join("Cores").join(&vetted.core_id).is_dir();
+    let token = confirm_token("install", card, &vetted.core_id, &zip_sha256);
     Ok(InstallPlan {
-        id: confirm_token("install", card, &vetted.core_id, &zip_sha256),
+        id: token.clone(),
+        confirmation_token: token,
         core_id: vetted.core_id,
         version: vetted.version,
         already_installed,

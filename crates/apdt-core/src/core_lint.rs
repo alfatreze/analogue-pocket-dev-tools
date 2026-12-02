@@ -600,8 +600,38 @@ pub fn lint_zip(zip: &Path) -> Result<LintReport, TauError> {
     Ok(lint_files(&mut f, &id).finish())
 }
 
-/// Lints a package folder or a bare core folder (packed to a temporary zip first, in `tmp`).
+fn installed_card_core_from_dir(dir: &Path) -> Option<(PathBuf, String)> {
+    if !dir.join("core.json").is_file() {
+        return None;
+    }
+    let norm = if dir.file_name().is_some() {
+        dir.to_path_buf()
+    } else {
+        fs::canonicalize(dir).ok()?
+    };
+    let core_id = norm.file_name()?.to_str()?.to_string();
+    let parent = norm.parent()?;
+    if !parent.file_name()?.to_str()?.eq_ignore_ascii_case("cores") {
+        return None;
+    }
+    let card_root = parent.parent()?;
+    if !card_root.join("Platforms").is_dir()
+        || !card_root
+            .join("Cores")
+            .join(&core_id)
+            .join("core.json")
+            .is_file()
+    {
+        return None;
+    }
+    Some((card_root.to_path_buf(), core_id))
+}
+
+/// Lints a package folder, an installed SD-card `Cores/<id>` directory, or a bare core folder.
 pub fn lint_folder(dir: &Path, tmp: &Path) -> Result<LintReport, TauError> {
+    if let Some((card_root, core_id)) = installed_card_core_from_dir(dir) {
+        return lint_card_core(&card_root, &core_id);
+    }
     let packed = core_pack::pack_folder(dir, tmp, crate::core_package::Limits::default())?;
     lint_zip(&packed.zip)
 }

@@ -291,7 +291,15 @@ fn parse_sta_heading(line: &str) -> Option<(String, StaSectionKind)> {
         return None;
     }
     let lower = heading.to_ascii_lowercase();
-    if lower.starts_with("unconstrained paths") {
+    if matches!(
+        lower.as_str(),
+        "unconstrained paths summary"
+            | "unconstrained paths"
+            | "unconstrained input ports"
+            | "unconstrained output ports"
+            | "unconstrained input port paths"
+            | "unconstrained output port paths"
+    ) {
         return Some(("Global".to_string(), StaSectionKind::Unconstrained));
     }
     let suffixes = [
@@ -331,38 +339,84 @@ fn min_opt(a: Option<f64>, b: f64) -> Option<f64> {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TableState {
+    Idle,
+    AwaitingHeader,
+    AwaitingData,
+    InData,
+}
+
+fn is_single_cell_heading(trimmed: &str) -> bool {
+    if !trimmed.starts_with(';') || !trimmed.ends_with(';') || trimmed.len() < 2 {
+        return false;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    !inner.is_empty() && !inner.contains(';')
+}
+
+fn cells_match_header(cells: &[String], col_map: &[String]) -> bool {
+    !col_map.is_empty()
+        && cells.len() == col_map.len()
+        && cells
+            .iter()
+            .zip(col_map.iter())
+            .all(|(c, h)| c.trim().eq_ignore_ascii_case(h))
+}
+
 fn parse_sta_timing(text: &str, timing: &mut TimingSummary) {
     let mut current: Option<(usize, StaSectionKind)> = None;
     let mut col_map: Vec<String> = Vec::new();
+    let mut state = TableState::Idle;
     let mut unconstrained_set: BTreeSet<String> = BTreeSet::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("+---") {
+            match state {
+                TableState::AwaitingData => state = TableState::InData,
+                TableState::InData => {
+                    current = None;
+                    col_map.clear();
+                    state = TableState::Idle;
+                }
+                TableState::Idle | TableState::AwaitingHeader => {}
+            }
             continue;
         }
-        if let Some((corner_name, kind)) = parse_sta_heading(trimmed) {
-            if kind == StaSectionKind::Unconstrained {
-                current = Some((usize::MAX, kind));
-                col_map.clear();
-                continue;
-            }
-            let idx = if let Some(pos) = timing.corners.iter().position(|c| c.corner == corner_name)
-            {
-                pos
-            } else {
-                timing.corners.push(CornerTiming {
-                    corner: corner_name,
-                    ..CornerTiming::default()
-                });
-                timing.corners.len() - 1
-            };
-            current = Some((idx, kind));
+        if is_single_cell_heading(trimmed) {
+            current = None;
             col_map.clear();
+            state = TableState::Idle;
+            if let Some((corner_name, kind)) = parse_sta_heading(trimmed) {
+                if kind == StaSectionKind::Unconstrained {
+                    current = Some((usize::MAX, kind));
+                    state = TableState::AwaitingHeader;
+                    continue;
+                }
+                let idx = if let Some(pos) =
+                    timing.corners.iter().position(|c| c.corner == corner_name)
+                {
+                    pos
+                } else {
+                    timing.corners.push(CornerTiming {
+                        corner: corner_name,
+                        ..CornerTiming::default()
+                    });
+                    timing.corners.len() - 1
+                };
+                current = Some((idx, kind));
+                state = TableState::AwaitingHeader;
+            }
             continue;
         }
 
         if trimmed.is_empty() {
+            if state == TableState::InData {
+                current = None;
+                col_map.clear();
+                state = TableState::Idle;
+            }
             continue;
         }
         let Some((corner_idx, kind)) = current else {
@@ -372,16 +426,33 @@ fn parse_sta_timing(text: &str, timing: &mut TimingSummary) {
             if !trimmed.starts_with(';') && !trimmed.starts_with('+') {
                 current = None;
                 col_map.clear();
+                state = TableState::Idle;
             }
             continue;
         };
 
-        if col_map.is_empty() {
-            col_map = cells.iter().map(|c| c.to_ascii_lowercase()).collect();
-            continue;
+        match state {
+            TableState::Idle => continue,
+            TableState::AwaitingHeader => {
+                col_map = cells.iter().map(|c| c.to_ascii_lowercase()).collect();
+                state = TableState::AwaitingData;
+                continue;
+            }
+            TableState::AwaitingData => {
+                state = TableState::InData;
+            }
+            TableState::InData => {}
         }
 
         if kind == StaSectionKind::Unconstrained {
+            if cells.len() < 2
+                || cells_match_header(&cells, &col_map)
+                || cells
+                    .iter()
+                    .any(|c| c.trim().eq_ignore_ascii_case("constrained"))
+            {
+                continue;
+            }
             let line_summary = cells.join(" | ");
             if !line_summary.is_empty() {
                 unconstrained_set.insert(line_summary);

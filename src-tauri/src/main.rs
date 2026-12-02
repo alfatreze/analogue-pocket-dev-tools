@@ -475,6 +475,7 @@ fn main() {
             update_cmds::app_update_status,
             update_cmds::app_update_check,
             update_cmds::app_update_set_auto_check,
+            update_cmds::app_update_history,
             update_cmds::app_update_install,
         ])
         .build(tauri::generate_context!())

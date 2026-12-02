@@ -67,6 +67,10 @@ export type TaudTest = {
   value: number;
   busy_permille: number | null;
   audio_full: boolean | null;
+  changes_done?: number | null;
+  queue_len?: number | null;
+  lib_src?: boolean | null;
+  skip_req_pending?: boolean | null;
 };
 export type TaudBuild = { firmware: string; bitstream: string; flags: number; heap_gap: number };
 export type TaudCycles = {
@@ -176,6 +180,31 @@ export type TaudEntries = {
   load2_raw: number[];
   info_rows: TaudInfoRow[];
   now_playing: TaudNowPlaying | null;
+  blit_test?: Array<{ op: string; level: number; result: string; stall_pct: number; ops_done: number }>;
+  wviz_cfg?: {
+    mode: string;
+    preset: number | null;
+    bands: number;
+    ease_mode: string;
+    attack: number;
+    release: number;
+    peak_on: boolean;
+    peak_gravity: boolean;
+    peak_hold_ms: number;
+    peak_fall: number;
+    scope_smooth: number;
+    scope_trail: number;
+  } | null;
+  meter_sweep?: Array<{
+    meter: string;
+    sdram_busy_permille: number;
+    draw_stall_ms: number;
+    cpu_pct: number;
+    late_underruns: number;
+    yield_worst_growth_s: number;
+    audio_full: boolean;
+  }>;
+  track_info?: Array<{ which: string; field: number; label: string; value: string }>;
 };
 
 export type TaudReport = {
@@ -507,6 +536,7 @@ export type NextName = { scheme: string; next: string };
 
 export type InstallPlan = {
   id: string;
+  confirmation_token?: string;
   core_id: string;
   version: string;
   already_installed: boolean;
@@ -887,4 +917,16 @@ export type AppUpdateInstallResult = {
   relaunching: boolean;
   downloaded_path: string | null;
   message: string;
+};
+
+export type AppReleaseHistoryEntry = {
+  tag_name: string;
+  version: string;
+  title: string;
+  notes: string;
+  html_url: string;
+  published_at: string;
+  prerelease: boolean;
+  is_current: boolean;
+  is_newer: boolean;
 };

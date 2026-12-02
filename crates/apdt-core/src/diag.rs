@@ -74,7 +74,7 @@ const VERDICTS: [&str; 4] = [
     "some checks failed",
     "check incomplete",
 ];
-const TESTS: [&str; 13] = [
+const TESTS: [&str; 15] = [
     "SDRAM window test",
     "SDRAM read/write cost",
     "PSRAM window test",
@@ -88,6 +88,8 @@ const TESTS: [&str; 13] = [
     "Soak",
     "Track changes (10)",
     "Cold code x20",
+    "Blit storm (30 s)",
+    "Cold frame (30 s)",
 ];
 
 fn test_name(i: u32) -> String {

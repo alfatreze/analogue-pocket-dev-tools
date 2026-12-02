@@ -25,6 +25,7 @@ const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const USER_AGENT: &str = concat!("analogue-pocket-dev-tools/", env!("CARGO_PKG_VERSION"));
 
 static LAST_STATUS: Mutex<Option<AppUpdateStatus>> = Mutex::new(None);
+static LAST_HISTORY: Mutex<Option<Vec<app_update::ReleaseHistoryEntry>>> = Mutex::new(None);
 static CHECK_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 
@@ -83,6 +84,13 @@ fn default_releases_url() -> String {
 fn latest_api_url() -> String {
     format!(
         "https://api.github.com/repos/{}/releases/latest",
+        app_update::RELEASE_REPO
+    )
+}
+
+fn releases_list_api_url() -> String {
+    format!(
+        "https://api.github.com/repos/{}/releases?per_page=20",
         app_update::RELEASE_REPO
     )
 }
@@ -207,6 +215,9 @@ fn check_internal(app: &tauri::AppHandle) -> Result<AppUpdateStatus, TauError> {
     let status = status_from_release(app, &release, unix_now());
     if let Ok(mut guard) = LAST_STATUS.lock() {
         *guard = Some(status.clone());
+    }
+    if let Ok(mut hist_guard) = LAST_HISTORY.lock() {
+        *hist_guard = None;
     }
     if status.update_available {
         let _ = app.emit("app-update-available", &status);
@@ -674,6 +685,26 @@ pub fn app_update_set_auto_check(
     prefs.app_auto_update = enabled;
     write_prefs(&app, &prefs)?;
     Ok(app_update_status(app))
+}
+
+#[tauri::command(async)]
+pub fn app_update_history(
+    app: tauri::AppHandle,
+    force_refresh: Option<bool>,
+) -> Result<Vec<app_update::ReleaseHistoryEntry>, TauError> {
+    if !force_refresh.unwrap_or(false)
+        && let Ok(guard) = LAST_HISTORY.lock()
+        && let Some(cached) = guard.as_ref()
+    {
+        return Ok(cached.clone());
+    }
+    let token = github_cmds::resolve_token(&app);
+    let json = github_cmds::github_get_json(&releases_list_api_url(), token.as_deref())?;
+    let history = app_update::parse_github_releases_history(&json, CURRENT_VERSION, 20)?;
+    if let Ok(mut guard) = LAST_HISTORY.lock() {
+        *guard = Some(history.clone());
+    }
+    Ok(history)
 }
 
 #[tauri::command(async)]

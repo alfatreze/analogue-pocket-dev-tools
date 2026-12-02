@@ -1,5 +1,6 @@
 import { invoke } from './backend';
 import type {
+  AppReleaseHistoryEntry,
   AppUpdateInstallResult,
   AppUpdateStatus,
   BatchItemResult,
@@ -270,4 +271,6 @@ export const appUpdateStatus = () => invoke<AppUpdateStatus>('app_update_status'
 export const appUpdateCheck = () => invoke<AppUpdateStatus>('app_update_check');
 export const appUpdateSetAutoCheck = (enabled: boolean) =>
   invoke<AppUpdateStatus>('app_update_set_auto_check', { enabled });
+export const appUpdateHistory = (forceRefresh = false) =>
+  invoke<AppReleaseHistoryEntry[]>('app_update_history', { forceRefresh });
 export const appUpdateInstall = () => invoke<AppUpdateInstallResult>('app_update_install');

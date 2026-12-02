@@ -1,0 +1,545 @@
+# `apdt` CLI & MCP Server Reference
+
+Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.2.2`).
+
+> [!TIP]
+> Most `apdt` CLI subcommands accept `--json` for machine-readable output, and the MCP server exposes the exact same underlying `apdt-core` engine over **Streamable HTTP** (`127.0.0.1:41737/mcp`) and **stdio** (`apdt mcp`).
+
+## Table of Contents
+
+- [1. `apdt` CLI Reference](#1-apdt-cli-reference)
+  - [Global Behavior & Environment Variables](#global-behavior--environment-variables)
+  - [Server & GitHub Auth Commands](#server--github-auth-commands)
+  - [Core Authoring & Image Commands](#core-authoring--image-commands)
+  - [SD Card, Diagnostics & Submission Commands](#sd-card-diagnostics--submission-commands)
+- [2. MCP Architecture, Transports & Security](#2-mcp-architecture-transports--security)
+  - [Protocol Versions & Capabilities](#protocol-versions--capabilities)
+  - [HTTP Endpoints & Limits](#http-endpoints--limits)
+  - [Origin Security, Sessions & LAN Bearer Auth](#origin-security-sessions--lan-bearer-auth)
+  - [Client Configuration Matrix](#client-configuration-matrix)
+- [3. MCP Tools Reference (34 Tools)](#3-mcp-tools-reference-34-tools)
+  - [Shared Object Schemas](#shared-object-schemas)
+  - [Core Building & Quartus Analysis](#core-building--quartus-analysis)
+  - [Package Authoring & Linting](#package-authoring--linting)
+  - [Artwork Conversion (`.bin` <-> PNG/JPEG)](#artwork-conversion-bin---pngjpeg)
+  - [SD Card Discovery & Safe Installation](#sd-card-discovery--safe-installation)
+  - [Diagnostics, Builds & Tau-Specific Tools](#diagnostics-builds--tau-specific-tools)
+  - [openFPGA Library Submission](#openfpga-library-submission)
+  - [Skill & Knowledge Base (`analogue-pocket-dev`)](#skill--knowledge-base-analogue-pocket-dev)
+- [4. Resources, URI Templates, Prompts & Completions](#4-resources-uri-templates-prompts--completions)
+  - [Static Resources (5)](#static-resources-5)
+  - [Resource URI Templates (2)](#resource-uri-templates-2)
+  - [Prompts (5) & `completion/complete`](#prompts-5--completioncomplete)
+- [5. Error Codes & Workflow Recipes](#5-error-codes--workflow-recipes)
+  - [JSON-RPC 2.0 & HTTP Status Codes](#json-rpc-20--http-status-codes)
+  - [End-to-End MCP Request Examples](#end-to-end-mcp-request-examples)
+
+---
+
+## 1. `apdt` CLI Reference
+
+### Global Behavior & Environment Variables
+
+- **Binary:** `apdt` (Unix) / `apdt.exe` (Windows), packaged separately in release archives or built with `cargo build --release --package apdt-cli`.
+- **Exit codes:** `0` on success; `1` on validation, I/O, network, or refusal error (diagnostic written as `error: <message>` to `stderr`).
+- **`--json` flag:** Supported on all subcommands except `mcp`. Emits pretty-printed JSON to `stdout` instead of human-readable text.
+- **`--help` / `-h` / `help`:** Prints CLI command summary and exits `0`.
+
+| Variable | Used By | Purpose |
+| --- | --- | --- |
+| `APDT_CONFIG_DIR` | `apdt auth`, `apdt mcp` | Overrides the config directory storing `github_auth.json`, `github_oauth_config.json`, and skills cache. Defaults to the platform config directory (`com.alfatreze.analogue-pocket-dev-tools`). |
+| `APDT_GITHUB_OAUTH_CLIENT_ID` | `apdt auth` | GitHub OAuth App Client ID for Device Flow login when `--client-id` is not passed and no saved client ID exists. |
+| `APDT_MCP_TOKEN` | `apdt mcp --http` | Bearer token used to protect the HTTP server when `--token` is not passed. |
+
+---
+
+### Server & GitHub Auth Commands
+
+#### `apdt mcp`
+
+Starts the MCP JSON-RPC 2.0 server over **stdio** (default) or **Streamable HTTP** (`--http`).
+
+```bash
+apdt mcp [--http] [--port <u16>] [--host <addr>] [--lan] [--token <secret>]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--http` | off (stdio) | Serve MCP Streamable HTTP + `/skill/*` + `/health` endpoints instead of stdin/stdout JSON-RPC. |
+| `--port <u16>` | `41737` | TCP listen port (`0` selects an ephemeral OS-assigned port). |
+| `--host <addr>` | `127.0.0.1` | Bind address for HTTP mode. |
+| `--lan` | off | Binds `0.0.0.0` (overrides `--host`). Automatically generates a CSPRNG Bearer token unless `--token` or `APDT_MCP_TOKEN` is set, and prints the active `Bearer <token>` line to `stderr`. |
+| `--token <secret>` | none | Enforces `Authorization: Bearer <secret>` on HTTP endpoints even on loopback binds. |
+
+> [!NOTE]
+> `apdt mcp` wires live host callbacks for `pocket_skill_sync`, `pocket_skill_submit_pr`, and `pocket_openfpga_submit` using credentials stored via `apdt auth login` or an active `gh` CLI login (`gh auth token`).
+
+#### `apdt auth`
+
+Manage the linked GitHub account used by `pocket_openfpga_submit`, `pocket_skill_sync`, and `pocket_skill_submit_pr`. Credentials are stored with `0600` permissions on Unix.
+
+```bash
+apdt auth status [--client-id <id>] [--json]
+apdt auth login  [--client-id <id>] [--save-client-id] [--json]
+apdt auth logout [--json]
+```
+
+| Subcommand & Flags | Description |
+| --- | --- |
+| `status` | Reports sign-in state (`connected`, `method`: `device_oauth` \| `gh_cli` \| `pat` \| `none`, `login`, `oauth_configured`, `oauth_source`, masked `oauth_client_id_hint`, and `config_dir`). |
+| `login` | Runs GitHub OAuth Device Flow (RFC 8628), prints the verification URL + user code to `stderr`, opens the browser, polls for authorization, and writes `github_auth.json`. `--json` output intentionally redacts the raw OAuth token. |
+| `--client-id <id>` | Explicit GitHub OAuth Client ID (`Ov23...` or 20-char hex). |
+| `--save-client-id` | Persists `--client-id` to `github_oauth_config.json` in `APDT_CONFIG_DIR`. |
+| `logout` | Removes stored OAuth credentials (`github_auth.json`). |
+
+---
+
+### Core Authoring & Image Commands
+
+#### `apdt scaffold`
+
+Create a lint-ready openFPGA package directory or `.zip` containing all 7 required JSON manifests (`audio.json`, `core.json`, `data.json`, `input.json`, `interact.json`, `variants.json`, `video.json`), `Platforms/<id>.json`, plus optional bit-reversed bitstream and monochrome artwork.
+
+```bash
+apdt scaffold <dest-dir-or-zip> --author <author> --shortname <name> --platform <id> \
+  [--version <ver>] [--description <text>] [--rbf <raw.rbf>] [--icon <img.png>] [--banner <img.png>] [--json]
+```
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--author` | *required* | Core author namespace (forms `<author>.<shortname>`). |
+| `--shortname` | *required* | Core shortname displayed in openFPGA menus. |
+| `--platform` | *required* | Target platform ID (`Platforms/<id>.json`). |
+| `--version` | `0.1.0` | Release version string (`metadata.version`). |
+| `--description` | `""` | Core description (`metadata.description`). |
+| `--rbf` | none | Raw Quartus `.rbf` bitstream; validated and bit-reversed into `bitstream.rbf_r`. |
+| `--icon` | none | Host PNG/JPEG encoded to `Cores/<id>/icon.bin` (`36×36`, `contain`). |
+| `--banner` | none | Host PNG/JPEG encoded to `Platforms/_images/<id>.bin` (`521×165`, `contain`). |
+
+#### `apdt reverse-rbf`
+
+Bit-reverse a raw Quartus `.rbf` bitstream byte-by-byte into an Analogue Pocket `.rbf_r` file, rejecting empty/blank files, `.sof`/`.pof`, or already-reversed `.rbf_r` inputs.
+
+```bash
+apdt reverse-rbf <src.rbf> <dest.rbf_r> [--json]
+```
+
+JSON output includes `src`, `dest`, `bytes`, `raw_sha256`, and `converted_sha256`.
+
+#### `apdt convert-image` & `apdt decode-bin`
+
+Convert host PNG/JPEG images to Analogue Pocket 16bpp monochrome `.bin` (`[brightness_u8, 0x00]`, stored rotated 90° CCW) or export existing `.bin` assets back to PNG.
+
+```bash
+apdt convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch] [--json]
+apdt decode-bin <src.bin> <dest.png> [--json]
+```
+
+| Option | Values | Dimensions / Notes |
+| --- | --- | --- |
+| `--slot` | `icon` (default), `platform` | `icon` = `36×36` (`2,592` bytes, `Cores/<id>/icon.bin`); `platform` = `521×165` (`171,930` bytes, `Platforms/_images/<id>.bin`). |
+| `--fit` | `contain` (default), `cover`, `stretch` | Aspect handling on non-matching input aspect ratios (`contain` pads background color cleanly; `cover` center-crops). |
+
+#### `apdt lint`
+
+Run official Analogue Pocket pre-flight checks on a `.zip` package or unpacked package directory (JSON schema completeness, 16-variable `interact.json` UI limit, zip safety bounds, FAT32 path safety, and bitstream sanity).
+
+```bash
+apdt lint <package.zip|core-dir> [--json]
+```
+
+---
+
+### SD Card, Diagnostics & Submission Commands
+
+#### `apdt check-card`
+
+Inspect every installed core under `<card-root>/Cores/` and report per-core lint errors, warnings, and notes.
+
+```bash
+apdt check-card <card-root> [--json]
+```
+
+#### `apdt report-code`
+
+Decode any `pocket-testkit` or Tau Alpha report code from a PNG/JPEG screenshot or photo (Tier L lossless grid, Tier R robust grid including resized copies via `--native WxH`, Tier Q QR with 1×–4× upscaling, plus Analogue Pocket screenshot trailer metadata), or decode pasted `TAUD1:...` text or a 36-char Tau Alpha short code.
+
+```bash
+apdt report-code <image.png|jpg> [--native WxH] [--json]
+apdt report-code --text 'TAUD1:...' [--json]
+apdt report-code --code 'XXXXXX-...' [--json]
+```
+
+#### `apdt settings` *(Tau-specific)*
+
+Parse `interact_persist.json` into saved setting variables (`id`, `kind`, `value`) plus an optional Tau Alpha check summary block when present.
+
+```bash
+apdt settings <interact_persist.json> [--json]
+```
+
+#### `apdt screenshots`
+
+List PNG screenshots found under `<card-root>/Memories/Screenshots` (or card screenshot directories).
+
+```bash
+apdt screenshots <card-root> [--json]
+```
+
+#### `apdt role` *(Tau-specific)*
+
+Read or toggle a card's `.omega-role` safety marker (`Real` vs `Test`). Missing/malformed markers always default safely to `Real`.
+
+```bash
+apdt role <card-root> [real|test] [--json]
+```
+
+#### `apdt diag`
+
+Collect card metadata, firmware/index telemetry, and recent screenshots; prints Markdown summary or writes an offline diagnostic `.zip` bundle if `[dest-dir]` is supplied.
+
+```bash
+apdt diag <card-root> [dest-dir] [--limit <usize>] [--json]
+```
+
+#### `apdt validate-submit`
+
+Validate a GitHub repository (`owner/repo` or full GitHub URL) and render the exact `[New Core]` issue title, markdown body, and prefilled GitHub browser URL for `openfpga-library/analogue-pocket` (without posting).
+
+```bash
+apdt validate-submit <owner/repo|url> [--title <name>] [--asset-filter <regex>] [--content-path <path>] [--json]
+```
+
+---
+
+## 2. MCP Architecture, Transports & Security
+
+### Protocol Versions & Capabilities
+
+The desktop app (auto-started on launch by default) and `apdt mcp` share the same stateless-friendly JSON-RPC 2.0 core in `crates/apdt-core/src/mcp.rs`.
+
+- **Negotiated protocol versions:** Defaults to **`2025-06-18`**, with full backward negotiation for **`2025-03-26`** and **`2024-11-05`**.
+- **Declared capabilities:** `tools` (`listChanged: false`), `resources` (`subscribe: false`, `listChanged: false`), `prompts` (`listChanged: false`), and `completions` (`{}`), plus concise `instructions` on `initialize`.
+- **`structuredContent` behavior:** All `tools/call` responses on `2025-03-26` and `2025-06-18` include **both** compact JSON inside `content[0].text` and an object-typed `structuredContent`. When a client negotiates `2024-11-05`, `structuredContent` is omitted per the 2024 spec.
+- **Batching:** JSON-RPC batch arrays (`[...]`) are supported on both stdio and HTTP (`POST /mcp`). Empty batches (`[]`) are rejected with `Invalid Request`.
+- **Notifications & responses:** Notifications (requests without `id`) emit nothing on stdio and `202 Accepted` on HTTP. Incoming JSON-RPC response frames (`result`/`error` without `method`) are ignored cleanly.
+
+---
+
+### HTTP Endpoints & Limits
+
+Default HTTP bind URL is **`http://127.0.0.1:41737/mcp`**.
+
+| Method & Path | Purpose | Status Codes |
+| --- | --- | --- |
+| `GET /health` | Lightweight JSON health & capability summary (`version`, `protocolVersion`, `tools`, `resources`, `resourceTemplates`, `prompts`, `originPolicy`, `authRequired`). Always public (no Bearer token required) so local health checks work immediately. | `200`, `403` (bad Host) |
+| `POST /mcp` (or `POST /`) | Streamable HTTP JSON-RPC 2.0 transport for single requests and batches. Requires `Accept` compatible with `application/json`. Sets `Mcp-Session-Id` on `initialize` and `MCP-Protocol-Version` on responses. | `200`, `202` (notifications), `400`, `401`, `403`, `404`, `406`, `413`, `431` |
+| `GET /mcp` (or `GET /`) | Non-SSE probes return endpoint info (`200`); `Accept: text/event-stream` returns `405 Method Not Allowed` (`Allow: POST, DELETE, OPTIONS`) because no server-initiated SSE stream is opened. | `200`, `401`, `403`, `405` |
+| `DELETE /mcp` | Terminates the session identified by `Mcp-Session-Id`. Subsequent reuse of that session ID returns `404`. | `204`, `400`, `401`, `403`, `404` |
+| `OPTIONS /mcp` | CORS preflight handler. Reflects allowed localhost `Origin` (never `*`). | `204`, `403` |
+| `GET /skill/SKILL.md` | Raw `SKILL.md` markdown of the active (bundled or GitHub-synced) `analogue-pocket-dev` skill. | `200`, `401`, `403` |
+| `GET /skill/index` | JSON skill overview (`kb_count`, `status_counts`, `docs` metadata, and sync commit SHA). | `200`, `401`, `403` |
+| `GET /skill/files/<path-or-kb>` | Fetch any percent-decoded skill markdown file (e.g. `references/json-files.md`) or KB ID (`KB-079`). Protected against `..` traversal and symlink escapes. | `200`, `401`, `403`, `404` |
+
+#### Transport Guards & Bounds
+
+| Guard | Value | Error Behavior |
+| --- | --- | --- |
+| Max request body | `16 MiB` | `413 Payload Too Large` |
+| Max HTTP header lines / bytes | `64` lines / `32 KiB` total / `8 KiB` per line | `431 Request Header Fields Too Large` |
+| Concurrent HTTP connections | `64` active connections | `503 Service Unavailable` |
+| Tracked HTTP sessions / TTL | `1024` active sessions / `24h` idle TTL | Unknown or expired `Mcp-Session-Id` returns `404` |
+| Header smuggling checks | Rejects duplicate `Content-Length`, `Transfer-Encoding`, `Host`, `Origin`, `Authorization`, `Mcp-Session-Id`, `MCP-Protocol-Version`, and dual `TE`+`CL` | `400 Bad Request` |
+
+---
+
+### Origin Security, Sessions & LAN Bearer Auth
+
+> [!IMPORTANT]
+> To prevent browser CSRF / DNS-rebinding attacks against local file and GitHub tools, **any non-localhost `Origin` or `Host` header is rejected with `403 Forbidden`**, and `Access-Control-Allow-Origin: *` is never emitted.
+
+- **Allowed `Origin` values:** Missing `Origin` (CLI / SDK clients), `http://localhost[:port]`, `https://localhost[:port]`, `http://127.0.0.1[:port]`, `https://127.0.0.1[:port]`, `http://[::1][:port]`, `https://[::1][:port]`, `tauri://localhost`, `https://tauri.localhost`, `http://tauri.localhost`. Rejected values include `null`, userinfo URLs (`http://user@localhost`), and external origins.
+- **Session management:** Each `initialize` mints a unique `apdt-<32-hex>` `Mcp-Session-Id`. Sending an unknown, malformed, expired, or `DELETE`-terminated session ID returns HTTP `404 Not Found`.
+- **LAN Bearer Token Authentication:** Whenever the HTTP server binds to a non-loopback interface (such as `0.0.0.0` via **Expose on local network** in the desktop app or `apdt mcp --http --lan`), authentication is **automatically required**:
+  - A fresh CSPRNG hex token is generated from `/dev/urandom` unless explicitly provided via `--token` / `APDT_MCP_TOKEN`.
+  - Requests without matching `Authorization: Bearer <token>` fail with `401 Unauthorized` and `WWW-Authenticate: Bearer` (`/health` and `OPTIONS` remain accessible).
+  - The discovery beacon written by the desktop app (`mcp-server.json`) publishes `authRequired: true` **without** leaking the raw token; copy the Bearer token from the **MCP & Skill** tab or `stderr` in CLI mode.
+
+---
+
+### Client Configuration Matrix
+
+One-click configuration in the **MCP & Skill** tab writes the native JSON format expected by each client (`apdt.exe` on Windows, `apdt` on Unix), and automatically attaches `"headers": { "Authorization": "Bearer <token>" }` when LAN auth is active.
+
+| Client ID | Config File Path | HTTP Key Shape | Stdio Support |
+| --- | --- | --- | --- |
+| `antigravity` | `~/.gemini/antigravity/mcp_config.json` (`mcpServers`) | `{ "serverUrl": "..." }` | Yes |
+| `gemini-cli` | `~/.gemini/settings.json` (`mcpServers`) | `{ "httpUrl": "..." }` | Yes |
+| `claude-code` | `~/.claude.json` (`mcpServers`) | `{ "type": "http", "url": "..." }` | Yes |
+| `claude-desktop` | `~/Library/Application Support/Claude/claude_desktop_config.json` (`%APPDATA%\Claude\...` on Windows) | *Disabled* (HTTP refused) | Yes (`Connect (stdio)` only) |
+| `cursor` | `~/.cursor/mcp.json` (`mcpServers`) | `{ "url": "..." }` | Yes |
+| `windsurf` | `~/.codeium/windsurf/mcp_config.json` (`mcpServers`) | `{ "serverUrl": "..." }` | Yes |
+| `vscode` | `.../Code/User/mcp.json` (`servers`) | `{ "type": "http", "url": "..." }` | Yes |
+
+<details>
+<summary>Example JSON Snippets (HTTP, LAN Bearer, and Stdio)</summary>
+
+**Localhost Streamable HTTP:**
+
+```json
+{
+  "mcpServers": {
+    "analogue-pocket-dev-tools": {
+      "url": "http://127.0.0.1:41737/mcp"
+    }
+  }
+}
+```
+
+**LAN Mode with Bearer Auth (or VS Code `"type": "http"` / `"servers"`):**
+
+```json
+{
+  "mcpServers": {
+    "analogue-pocket-dev-tools": {
+      "url": "http://192.168.1.42:41737/mcp",
+      "headers": {
+        "Authorization": "Bearer <your-token>"
+      }
+    }
+  }
+}
+```
+
+**Stdio Fallback (e.g. Claude Desktop or offline environments):**
+
+```json
+{
+  "mcpServers": {
+    "analogue-pocket-dev-tools": {
+      "command": "apdt",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+</details>
+
+---
+
+## 3. MCP Tools Reference (34 Tools)
+
+Every tool exposes flat, strictly typed JSON Schema (`object`/`string`/`integer`/`boolean`/`array`/`enum`, with **no** `oneOf`, `const`, or union type arrays) and standard MCP `annotations`:
+
+- **RO** = `readOnlyHint: true, destructiveHint: false, idempotentHint: true`
+- **W** = `readOnlyHint: false, destructiveHint: false` (`W/Idem` when `idempotentHint: true`)
+- **D** = `readOnlyHint: false, destructiveHint: true` (`D/Net` when `openWorldHint: true` — requires explicit `confirm: true`)
+
+### Shared Object Schemas
+
+#### `TemplateSource` (`source` / `spec.template`)
+
+Required: `kind` (`"zip" | "folder" | "card"`).
+
+| Field | Type | When Required | Description |
+| --- | --- | --- | --- |
+| `kind` | `"zip" \| "folder" \| "card"` | Always | Package source kind. |
+| `path` | `string` | When `kind` is `"zip"` or `"folder"` | Host path to `.zip` archive or unpacked package directory. |
+| `card` | `string` | When `kind` is `"card"` | Mounted SD card root directory. |
+| `id` | `string` | When `kind` is `"card"` | Installed core ID (`Author.Shortname`). |
+
+#### `BuildSpec` (`spec` in `pocket_plan_build` / `pocket_build_core`)
+
+Required: `rbf`, `template`, `shortname`, `version`, `date_release` (`YYYY-MM-DD`).
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `rbf` | `string` | Path to raw Quartus `.rbf` bitstream (rejects `.sof`, `.pof`, `.rbf_r`). |
+| `template` | `TemplateSource` | Template openFPGA package to copy structure/assets from. |
+| `shortname`, `version`, `date_release` | `string` | Core manifest overrides (`date_release` formatted `YYYY-MM-DD`). |
+| `description`, `icon_png` | `string` (opt) | Optional description override and PNG/JPEG icon path. |
+| `extra` | `{ src, dest }[]` (opt) | Extra files to bundle (`dest` supports `{id}`, e.g. `Cores/{id}/...`). |
+| `edits` | `object` (opt) | Optional overrides: `icon_fit` (`contain\|cover\|stretch`), `author`, `url`, `firmware_required`, `dock_supported`, `link_port`, `sleep_supported`, `platform_ids`, `platform` (`{ id, name, category, manufacturer, year }`), `banner` (`{ path, fit }`). |
+
+#### `PackagePatch` (`edits` in `pocket_package_edit_save`)
+
+All fields optional; omitted fields stay untouched:
+
+- **Metadata strings:** `author`, `shortname`, `description`, `url`, `version`, `date_release` (`YYYY-MM-DD`), `target_product`, `version_required`, `info_txt`
+- **Platform:** `platform_ids` (`string[]`), `platform_id`, `platform_name`, `platform_category`, `platform_manufacturer`, `platform_year` (`integer`), `clear_platform_year` (`boolean` clears `platform.year` to `null`)
+- **Framework toggles:** `sleep_supported`, `dock_supported`, `dock_analog_output`, `link_port` (`boolean`), `cartridge_adapter` (`integer`), `cores` (`{ name, id, filename }[]`)
+- **Artwork & bitstream:** `new_icon_path`, `new_icon_fit` (`contain\|cover\|stretch`), `new_banner_path`, `new_banner_fit`, `new_rbf_path` (raw `.rbf` path; empty string clears), `extra_files` (`{ src, dest }[]`)
+- **Manifests & Updaters:** `data_json`, `interact_json`, `video_json`, `audio_json`, `input_json`, `variants_json`, `instance_packager_json` (JSON strings; empty clears `instance-packager.json`), `updaters` (`{ license_filename, previous: [{ author, shortname, platform_id }], plugins: string[], declare_ai: string[] }`)
+
+---
+
+### Core Building & Quartus Analysis
+
+| Tool | Hints | Required Params | Optional Params & Behavior |
+| --- | --- | --- | --- |
+| `pocket_reverse_bitstream` | **W/Idem** | `src_rbf`, `dest_rbf_r` | `known_converted_sha256s` (`string[]`). Validates raw `.rbf` (refuses blank, `.sof`, `.pof`, `.rbf_r`, or hashes in `known_converted_sha256s`) and writes bit-reversed `.rbf_r`. |
+| `pocket_plan_build` | **RO** | `spec` (`BuildSpec`) | `known_converted_sha256s`. Dry-runs core assembly, returning file manifest, SHA-256s, and lint findings without writing output files. |
+| `pocket_build_core` | **W** | `spec` (`BuildSpec`), `out_dir` | Writes `<core_id>_<version>.zip` and `.build.json` into `out_dir`. Refuses if `core_lint` reports any errors or bitstream matches known converted hashes in `out_dir`. |
+| `pocket_quartus_report` | **RO** | *(at least one of)* | `dir` (searches `dir` & `dir/output_files`, picking latest-mtime per suffix), `map_rpt`, `fit_rpt`, `sta_rpt`. Reports ALMs, M10K, MLAB, DSP, PLLs vs Cyclone V `5CEBA4F23C8`, 4-corner setup/hold/recovery/removal/Fmax slack, unconstrained paths, and ignored SDC filters. Supports Latin-1 characters inside Intel Quartus reports (`32 MiB` file cap). |
+| `pocket_verify_bitstream` | **RO** | `source_path` | `target_rbf_r` **or** (`card_root` + `core_id` + optional `bitstream_filename`). `source_path` accepts `.rbf`, `.rbf_r`, or `.build.json`. Compares SHA-256 (`match`, `missing`, `unreversed_raw_on_target`, `mismatch`). Rejects path traversal in `core_id` / `bitstream_filename`. |
+
+---
+
+### Package Authoring & Linting
+
+| Tool | Hints | Required Params | Optional Params & Behavior |
+| --- | --- | --- | --- |
+| `pocket_package_scaffold` | **W** | `spec`, `dest` | Creates a lint-ready openFPGA package folder or `.zip`. `spec` requires `author`, `shortname`, `platform_id`; optional `version`, `date_release`, `description`, `url`, `platform_name`, `platform_category`, `platform_manufacturer`, `platform_year`, `rbf_path`, `icon_path`, `banner_path`, `dock_supported`, `link_port`, `sleep_supported`. |
+| `pocket_package_open` | **RO** | `source` (`TemplateSource`) | `include_previews` (`boolean`, default `false` omits base64 PNGs). Returns parsed metadata, framework flags, platform info, data slots, all 7 official JSONs + `variants.json`, `updaters.json`, `instance-packager.json`, and ecosystem signals. |
+| `pocket_package_edit_save` | **W/Idem** | `source`, `edits` (`PackagePatch`), `dest_zip` | Applies partial edits onto an existing zip/folder/card core and writes a lint-validated `.zip` (enforces zip payload safety bounds). |
+| `pocket_lint_package` | **RO** | `path` | Runs official openFPGA pre-flight checks on a `.zip`, unpacked package folder, or installed SD-card `Cores/<id>` directory (automatically checking sibling `../../Platforms/<id>.json` before emitting `L07`, JSON validity, 16-variable `interact.json` cap, bitstreams, FAT32 filenames). |
+
+---
+
+### Artwork Conversion (`.bin` <-> PNG/JPEG)
+
+| Tool | Hints | Required Params | Optional Params & Behavior |
+| --- | --- | --- | --- |
+| `pocket_convert_image` | **W/Idem** | `src`, `dest` | `slot` (`icon` \| `platform`), `fit` (`contain` \| `cover` \| `stretch`). Encodes PNG/JPEG into Analogue Pocket 16bpp monochrome `.bin`. |
+| `pocket_decode_bin` | **W/Idem** | `src_bin`, `dest_png` | Inspects an existing Pocket `.bin` asset and exports a readable upright PNG preview. |
+
+---
+
+### SD Card Discovery & Safe Installation
+
+| Tool | Hints | Required Params | Optional Params & Behavior |
+| --- | --- | --- | --- |
+| `pocket_list_mounted_cards` | **RO** | *(none)* | Discovers mounted removable volumes / SD cards containing `Cores/`, `Assets/`, or `Platforms/`, returning `{ count, cards, blocked_volumes }`. *(On macOS, TCC-protected volumes fail fast with `blocked_volumes` guidance instead of hanging.)* |
+| `pocket_check_card` | **RO** | `card_root` | `core_id` (filter to one installed core), `only_issues` (`boolean`, returns only cores with lint errors/warnings or menu symptoms). Also returns `card_role` (`Real` \| `Test`). |
+| `pocket_card_install_plan` | **RO** | `zip_path`, `card_root` | Dry-runs installing a package `.zip` onto `card_root`. Returns file copy list, preserved user paths, and a zip-bound `confirmation_token` (also returned as `id` for compatibility) required by `pocket_card_install`. |
+| `pocket_card_install` | **D** | `zip_path`, `card_root`, `confirmation_token`, `confirm` | `backup_dir` (must be outside `card_root`, defaults to temp `apdt-card-backups`). Acquires exclusive card-write lock, verifies `confirmation_token == plan.confirmation_token` (or `plan.id`), backs up existing files, writes files with SHA-256 read-back verification, and clears `/System/*_cache.bin`. |
+| `pocket_card_eject` | **D** | `card_root`, `confirm` | Safely unmounts/ejects a mounted removable SD card volume (`diskutil eject` / `umount` / Windows Shell eject) after acquiring the card-write lock. Refuses non-removable/system directories and requires `confirm: true`. |
+
+---
+
+### Diagnostics, Builds & Tau-Specific Tools
+
+| Tool | Hints | Required Params | Optional Params & Behavior |
+| --- | --- | --- | --- |
+| `pocket_card_role` | **W/Idem** | `card_root` | `[Tau-specific]` `set_role` (`"real"` \| `"test"`). Reads or sets `.omega-role` safeguard on `card_root`. |
+| `pocket_decode_screenshot_report` | **RO** | `png_path` | `[Tau-specific]` Decodes a Tau Alpha `TAUD1` QR (1×–4× upscaled, PNG or JPEG) or `TPG2`/`TPG1` pixel-grid report into structured `TaudReport` data. |
+| `pocket_decode_report_code` | **RO** | *(one of)* | `image_path` (with optional `native_width` + `native_height`), `text` (`TAUD1:...`), or `short_code` (36-char Tau Alpha code). Decodes general `pocket-testkit` (Tier L/R/Q, PNG/JPEG, any screen size) + Pocket PNG trailer metadata alongside Tau Alpha reports. |
+| `pocket_read_persisted_settings` | **RO** | `path` | `[Tau-specific]` `mode` (`"settings"` \| `"check_summary"`, default `"settings"`). Decodes `interact_persist.json`. |
+| `pocket_collect_diagnostics` | **W** | `card_root` | `dest_zip_dir` (writes diagnostic `.zip` when given), `limit` (`0..50` screenshots). |
+| `pocket_builds_list` | **RO** | `builds_dir` | `suggest_next_from` (seed version/name), `field` (`core_id` \| `shortname` \| `version` \| `file`). Scans build directories and computes next incremented build identifier. |
+
+---
+
+### openFPGA Library Submission
+
+| Tool | Hints | Required Params | Optional Params & Behavior |
+| --- | --- | --- | --- |
+| `pocket_openfpga_validate_submission` | **RO** | `repository` | `title`, `asset_filter`, `content_path`. Validates repository slug/URL and builds `[New Core]: <title>` issue body matching `openfpga-library/analogue-pocket` templates without submitting. |
+| `pocket_openfpga_submit` | **D/Net** | `repository`, `confirm` | `title`, `asset_filter`, `content_path`. Opens the `[New Core]` issue via linked GitHub OAuth or `gh` CLI (requires `confirm: true`). |
+
+---
+
+### Skill & Knowledge Base (`analogue-pocket-dev`)
+
+| Tool | Hints | Required Params | Optional Params & Behavior |
+| --- | --- | --- | --- |
+| `pocket_skill_list` | **RO** | *(none)* | `kind` (`all\|skill\|reference\|kb`), `prefix`, `status` (`all\|hardware-validated\|source-verified\|docs-verified\|community-reported\|disputed\|refuted`), `limit` (`1..500`). Lists skill & KB docs. |
+| `pocket_skill_status` | **RO/Net** | *(none)* | `check_upstream` (`boolean`, default `false`). Returns active skill root, commit SHA, KB counts, queued learnings count, and optional GitHub drift status. |
+| `pocket_skill_sync` | **W/Idem/Net** | *(none)* | `force` (`boolean`), `check_only` (`boolean`). Pulls updates from `alfatreze/analogue-pocket-dev-skill` and merges upstream `INDEX.md` rows safely. |
+| `pocket_skill_search` | **RO** | `query` | `status`, `limit` (`1..50`). Punctuation-tolerant search (`interact.json`, `KB-079`) ranked with evidence trust-tier weighting (`hardware-validated` > `source-verified` > `docs-verified` > `community-reported`). Returns `{ count, hits }`. |
+| `pocket_skill_read` | **RO** | `target` | Reads `SKILL.md`, `INDEX.md`, a KB ID (`KB-079`), or relative path inside the skill root (symlink & traversal confined). |
+| `pocket_skill_learn` | **W** | `kind` (`new_entry` \| `evidence_update`), `evidence` | `target_kb_id`, `title_contains` (**required** when `kind=evidence_update`), `title`, `status`, `confidence` (`low\|medium\|high`), `tags`, `applies_to`, `claim`, `how_to_validate`, `sources`, `local_only` (`boolean`), `project_note`, `private_patterns`. Queues validated draft and enforces public leak-guard (blocks local user paths, tokens/`sk-...`, `.apdt-private-patterns.txt`, `private_patterns`). |
+| `pocket_skill_queue_list` | **RO** | *(none)* | `filter` (`all\|public\|local_only\|submitted`), `include_preview` (`boolean`). Lists queued drafts with live validation diagnostics. |
+| `pocket_skill_validate` | **RO** | *(none)* | `id` (validate queued draft) **or** inline `pocket_skill_learn` fields. Checks schema, `title_contains` guard, claim immutability, duplicates, and leak-guard rules without modifying disk. |
+| `pocket_skill_queue_remove` | **D/Idem** | `id`, `confirm` | Removes a queued draft or local-only note (requires `confirm: true`). |
+| `pocket_skill_submit_pr` | **D/Net** | `id`, `confirm` | Re-validates draft, refuses `local_only` or leak-guard errors, and opens a GitHub PR against `alfatreze/analogue-pocket-dev-skill` with a collision-safe branch name and merged `INDEX.md` table row (requires `confirm: true`). |
+
+---
+
+## 4. Resources, URI Templates, Prompts & Completions
+
+### Static Resources (5)
+
+| URI | MIME Type | Description |
+| --- | --- | --- |
+| `apdt://specs/pocket-limits` | `application/json` | Exact `.bin` dimensions (`36×36` / `2,592` B and `521×165` / `171,930` B), `[brightness_u8, 0x00]` 90° CCW byte layout, `.rbf_r` bit-reversal rule, required JSON list, 16-variable `interact.json` cap, and zip safety limits. |
+| `apdt://specs/library-platforms` | `application/json` | Bundled `openfpga-library` platform descriptors (IDs, names, categories, manufacturers, years). |
+| `apdt://specs/openfpga-submission` | `application/json` | `openfpga-library/analogue-pocket` `[New Core]` issue template metadata and section headings. |
+| `apdt://skill/analogue-pocket-dev/SKILL.md` | `text/markdown` | Main `analogue-pocket-dev` reference manual and rules. |
+| `apdt://skill/analogue-pocket-dev/INDEX.md` | `text/markdown` | Evidence-graded Knowledge Base index (`KB-001` .. latest). |
+
+### Resource URI Templates (2)
+
+| URI Template | MIME Type | Description |
+| --- | --- | --- |
+| `apdt://skill/analogue-pocket-dev/{+path}` | `text/markdown` | RFC 6570 reserved expansion reading any relative file inside the skill (e.g. `references/json-files.md` or `references/knowledge-base/entries/KB-079-...md`). |
+| `apdt://skill/analogue-pocket-dev/kb/{id}` | `text/markdown` | Direct lookup of a knowledge base entry by ID (e.g. `KB-079`). |
+
+### Prompts (5) & `completion/complete`
+
+| Prompt Name | Arguments (`*` required) | Purpose |
+| --- | --- | --- |
+| `build-and-lint-core` | `rbf_path*`, `template_path*`, `shortname*`, `version`, `date_release` | Guides an agent through reading `pocket-limits`, running `pocket_plan_build`, fixing lint issues, and building the `.zip` + `.build.json`. |
+| `prepare-openfpga-submission` | `package_path*`, `repository*` | Lints `.zip`, inspects metadata & `Platforms/<id>.json`, validates issue payload, and gates `pocket_openfpga_submit` behind confirmation. |
+| `learn-pocket-finding` | `topic*`, `hardware_result` | Guided `/learn` workflow: search existing KBs, verify leak hygiene, capture `new_entry` or `evidence_update` with `title_contains`, validate, and queue for PR. |
+| `triage-quartus-timing` | `quartus_dir*`, `target_fmax_mhz` | Runs `pocket_quartus_report`, checks 4-corner setup/hold/recovery/removal slack & SDC warnings, and cross-references KB timing findings. |
+| `diagnose-pocket-card` | `card_root*`, `core_id` | Discovers mounted cards, inspects core lint + symptoms + `.omega-role`, verifies installed `.rbf_r` SHA-256, and collects diagnostics. |
+
+**Argument Auto-Completion (`completion/complete`):**
+- `ref/resource` suggests matching relative skill file paths (`{+path}`) or `KB-NNN` IDs (`kb/{id}`).
+- `ref/prompt` suggests `KB-NNN` topics for `learn-pocket-finding`, sample versions for `build-and-lint-core`, standard clock targets (`50`, `74.25`, `96`, `100`, `133`) for `triage-quartus-timing`, and discovered mounted card roots for `diagnose-pocket-card`.
+
+---
+
+## 5. Error Codes & Workflow Recipes
+
+### JSON-RPC 2.0 & HTTP Status Codes
+
+| Code | Scope | Meaning |
+| --- | --- | --- |
+| `-32700` | JSON-RPC | Parse error (invalid JSON payload). |
+| `-32600` | JSON-RPC | Invalid Request (missing `jsonrpc: "2.0"`, missing/empty `method`, or empty batch `[]`). |
+| `-32601` | JSON-RPC | Method not found. |
+| `-32602` | JSON-RPC | Invalid params or unknown tool name on `tools/call`. |
+| `-32002` | JSON-RPC | Resource not found / invalid resource URI on `resources/read`. |
+| `isError: true` | Tool result | Tool-level domain or safety refusal (e.g. `.rbf_r` double-reversal refused, missing `confirm: true`, `confirmation_token` mismatch, Quartus report not found, leak-guard triggered, or macOS TCC folder permission timeout for `~/Downloads` / `~/Desktop` / `~/Documents` / `/Volumes/*`). |
+
+### End-to-End MCP Request Examples
+
+<details>
+<summary>Initialize -> Quartus Timing Check -> Confirmed Card Install -> Cleanup (HTTP JSON-RPC)</summary>
+
+```bash
+# 1. Initialize an MCP session and capture Mcp-Session-Id
+curl -i -s -X POST http://127.0.0.1:41737/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"dev-script","version":"1.0"}}}'
+
+# 2. Parse Quartus .map/.fit/.sta reports
+curl -s -X POST http://127.0.0.1:41737/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json' \
+  -H 'Mcp-Session-Id: <SID>' \
+  -H 'MCP-Protocol-Version: 2025-06-18' \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"pocket_quartus_report","arguments":{"dir":"/path/to/quartus/output_files"}}}'
+
+# 3. Dry-run card install to obtain plan.confirmation_token (or plan.id), then confirm install
+curl -s -X POST http://127.0.0.1:41737/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json' \
+  -H 'Mcp-Session-Id: <SID>' \
+  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"pocket_card_install_plan","arguments":{"zip_path":"/path/to/core.zip","card_root":"/Volumes/POCKET"}}}'
+
+curl -s -X POST http://127.0.0.1:41737/mcp \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json' \
+  -H 'Mcp-Session-Id: <SID>' \
+  -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pocket_card_install","arguments":{"zip_path":"/path/to/core.zip","card_root":"/Volumes/POCKET","confirmation_token":"<PLAN_ID>","confirm":true}}}'
+
+# 4. End session cleanly
+curl -i -s -X DELETE http://127.0.0.1:41737/mcp -H 'Mcp-Session-Id: <SID>'
+```
+
+</details>
