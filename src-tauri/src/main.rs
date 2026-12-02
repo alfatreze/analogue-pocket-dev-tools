@@ -415,6 +415,7 @@ fn main() {
             mcp_cmds::mcp_server_set_autostart,
             mcp_cmds::mcp_clients_list,
             mcp_cmds::mcp_client_configure,
+            mcp_cmds::open_macos_folder_permissions,
             skill_cmds::skill_overview,
             skill_cmds::skill_read_doc,
             skill_cmds::skill_search,

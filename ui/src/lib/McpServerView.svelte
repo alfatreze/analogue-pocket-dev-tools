@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Badge, Button, EmptyState, Tabs } from '@ui';
+  import { Badge, Button, EmptyState, Icon, Tabs } from '@ui';
   import { errorMessage } from './backend';
   import {
     githubAuthStatus,
@@ -14,6 +14,7 @@
     mcpServerStatus,
     mcpServerStop,
     openExternalUrl,
+    openMacosFolderPermissions,
     skillCheckUpdate,
     skillLearningDelete,
     skillLearningPreview,
@@ -182,6 +183,15 @@
       serverError = errorMessage(e);
     } finally {
       busy = false;
+    }
+  }
+
+  async function openFolderPermissions() {
+    serverError = '';
+    try {
+      await openMacosFolderPermissions();
+    } catch (e) {
+      serverError = errorMessage(e);
     }
   }
 
@@ -595,6 +605,21 @@
             </div>
             <Button variant="ghost" size="xs" on:click={() => copyText('token', status?.auth_token ?? '')}>
               {copiedWhich === 'token' ? 'Copied Token' : 'Copy Token'}
+            </Button>
+          </div>
+        {/if}
+
+        {#if status?.macos_folder_permissions}
+          <div class="ms-row ms-subbar">
+            <div class="ms-perm-copy">
+              <strong>macOS Folder Access</strong>
+              <span class="ms-hint">
+                Grant <strong>Analogue Pocket Dev Tools</strong> access in <em>Files &amp; Folders</em> so MCP tools can read repos under <code>~/Downloads</code>, <code>~/Documents</code>, and SD cards.
+              </span>
+            </div>
+            <Button variant="secondary" size="xs" on:click={openFolderPermissions}>
+              <Icon name="gear" size={13} />
+              Open Files &amp; Folders Settings
             </Button>
           </div>
         {/if}
@@ -1031,6 +1056,7 @@
   .ms-sec h3{margin:0;font-size:13px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:var(--text-secondary)}
   .ms-row{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
   .ms-subbar{padding-top:6px;border-top:1px solid var(--border-subtle)}
+  .ms-perm-copy{display:grid;gap:2px;min-width:0}
   .ms-status-ident,.ms-btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
   .ms-url{font-size:13px;font-weight:600;padding:3px 8px;border-radius:6px;background:var(--bg-input);border:1px solid var(--border)}
   .ms-opts{display:flex;gap:18px;flex-wrap:wrap;align-items:center}

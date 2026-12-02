@@ -160,6 +160,7 @@ const mockMcpStatus = () => ({
   request_count: mockMcpRunning ? 2 : 0,
   discovery_file: '/Users/dev/Library/Application Support/com.alfatreze.analogue-pocket-dev-tools/mcp-server.json',
   last_error: null,
+  macos_folder_permissions: true,
   recent_requests: mockMcpRunning
     ? [
         { timestamp: 1796144002, method: 'tools/list', tool_name: null, ok: true, detail: 'ok' },
@@ -561,6 +562,8 @@ export function installDevMock(): void {
           return mockMcpStatus();
         case 'mcp_clients_list':
           return mockMcpClients.map((c) => ({ ...c }));
+        case 'open_macos_folder_permissions':
+          return null;
         case 'mcp_client_configure': {
           const target = mockMcpClients.find((c) => c.id === args.clientId);
           if (target) {
@@ -674,56 +677,68 @@ export function installDevMock(): void {
         case 'open_external_url':
           return null;
         case 'app_update_status':
-          return {
-            current_version: '0.2.2',
-            latest_version: '0.2.2',
-            update_available: false,
-            auto_check: mockAppAutoUpdate,
-            release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.2',
-            release_notes: 'Running the latest release.',
-            published_at: '',
-            asset_name: 'Analogue Pocket Dev Tools_0.2.2_aarch64.dmg',
-            asset_size: 18_500_000,
-            can_install_in_place: true,
-            checked_at: 1796144000,
-            error: null,
-          };
         case 'app_update_check':
+        case 'app_update_set_auto_check': {
+          if (cmd === 'app_update_set_auto_check') {
+            mockAppAutoUpdate = Boolean(args.enabled);
+          }
+          const mockAvailable =
+            typeof window !== 'undefined' &&
+            new URLSearchParams(window.location.search).get('mockUpdate') === 'available';
+          const checkedAt = cmd === 'app_update_status' ? 1796144000 : 1796144100;
+          if (mockAvailable) {
+            return {
+              current_version: '0.2.2',
+              latest_version: '0.2.3',
+              update_available: true,
+              auto_check: mockAppAutoUpdate,
+              release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.3',
+              release_title: 'Analogue Pocket Dev Tools v0.2.3',
+              release_notes:
+                'Highlights on top of **v0.2.2**:\n\n### What\'s New in v0.2.3\n- **Quartus Compare & RAM Summary:** Added `pocket_quartus_compare` and compact `summary: true` mode on `pocket_quartus_report`.\n- **Redesigned App Updates UI:** Crisp layout with formatted release notes and truncated package labels.\n- **macOS Folder Access Shortcut:** One-click *Open Files & Folders Settings* button in MCP & Skill.',
+              published_at: '2026-12-02T13:00:00Z',
+              asset_name: 'Analogue.Pocket.Dev.Tools_0.2.3_aarch64.dmg',
+              asset_size: 18_500_000,
+              can_install_in_place: true,
+              checked_at: checkedAt,
+              error: null,
+            };
+          }
           return {
-            current_version: '0.2.2',
-            latest_version: '0.2.2',
+            current_version: '0.2.3',
+            latest_version: '0.2.3',
             update_available: false,
             auto_check: mockAppAutoUpdate,
             release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.2',
-            release_notes: 'You are on the latest available release.',
-            published_at: '2026-12-02T09:45:00Z',
-            asset_name: 'Analogue Pocket Dev Tools_0.2.2_aarch64.dmg',
-            asset_size: 18_500_000,
+            release_title: 'Analogue Pocket Dev Tools v0.2.3',
+            release_notes:
+              cmd === 'app_update_check'
+                ? 'You are on the latest available release.'
+                : cmd === 'app_update_status'
+                  ? 'Running the latest release.'
+                  : '',
+            published_at: cmd === 'app_update_check' ? '2026-12-02T13:00:00Z' : '',
+            asset_name: cmd === 'app_update_set_auto_check' ? null : 'Analogue Pocket Dev Tools_0.2.3_aarch64.dmg',
+            asset_size: cmd === 'app_update_set_auto_check' ? null : 18_500_000,
             can_install_in_place: true,
-            checked_at: 1796144100,
+            checked_at: checkedAt,
             error: null,
           };
-        case 'app_update_set_auto_check':
-          mockAppAutoUpdate = Boolean(args.enabled);
-          return {
-            current_version: '0.2.2',
-            latest_version: '0.2.2',
-            update_available: false,
-            auto_check: mockAppAutoUpdate,
-            release_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases',
-            release_title: 'Analogue Pocket Dev Tools v0.2.2',
-            release_notes: '',
-            published_at: '',
-            asset_name: null,
-            asset_size: null,
-            can_install_in_place: true,
-            checked_at: 1796144100,
-            error: null,
-          };
+        }
         case 'app_update_history':
           return [
+            {
+              tag_name: 'v0.2.3',
+              version: '0.2.3',
+              title: 'Analogue Pocket Dev Tools v0.2.3',
+              notes:
+                '### Highlights\n- New `pocket_quartus_compare` MCP tool & CLI parity (`apdt quartus-compare`, `apdt quartus-report`)\n- `Fitter RAM Summary` parsing and compact `summary: true` mode in `pocket_quartus_report`\n- Redesigned App Updates popover UI + macOS Files & Folders permission shortcut',
+              html_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.3',
+              published_at: '2026-12-02T13:00:00Z',
+              prerelease: false,
+              is_current: true,
+              is_newer: false,
+            },
             {
               tag_name: 'v0.2.2',
               version: '0.2.2',
@@ -733,7 +748,7 @@ export function installDevMock(): void {
               html_url: 'https://github.com/alfatreze/analogue-pocket-dev-tools/releases/tag/v0.2.2',
               published_at: '2026-12-02T09:45:00Z',
               prerelease: false,
-              is_current: true,
+              is_current: false,
               is_newer: false,
             },
             {
@@ -753,7 +768,7 @@ export function installDevMock(): void {
             installed_in_place: false,
             relaunching: false,
             downloaded_path: null,
-            message: 'Already on latest version v0.2.2.',
+            message: 'Already on latest version v0.2.3.',
           };
         default:
           return null;

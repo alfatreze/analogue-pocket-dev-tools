@@ -6,7 +6,9 @@ use apdt_core::{
     image_convert,
     mcp::{self, McpCallbacks},
     mcp_http::{self, McpHttpConfig, McpHttpServer},
-    openfpga_submit, package_editor, screenshots,
+    openfpga_submit, package_editor,
+    quartus_report::{self, QuartusCompareInput, QuartusReportInput},
+    screenshots,
     skill_kb::{self, SkillGitHubApi},
     taud, tpg,
 };
@@ -65,6 +67,10 @@ fn positionals(args: &[String]) -> Vec<&str> {
                 | "--native"
                 | "--text"
                 | "--code"
+                | "--max-unconstrained"
+                | "--max-warnings"
+                | "--max-ram-blocks"
+                | "--max-ram-diffs"
         ) {
             skip_next = true;
             continue;
@@ -926,6 +932,92 @@ fn run_scaffold(args: &[String], json: bool) -> Result<(), String> {
     })
 }
 
+fn parse_opt_usize(args: &[String], key: &str) -> Result<Option<usize>, String> {
+    let Some(raw) = value(args, key) else {
+        return Ok(None);
+    };
+    let n = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| format!("invalid {key} '{raw}' (expected non-negative integer)"))?;
+    Ok(Some(n))
+}
+
+fn run_quartus_report(args: &[String], json: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let dir = pos.first().copied().ok_or(
+        "usage: apdt quartus-report <dir> [--summary] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]",
+    )?;
+    let input = QuartusReportInput {
+        dir: Some(dir.to_string()),
+        summary: flag(args, "--summary"),
+        max_unconstrained: parse_opt_usize(args, "--max-unconstrained")?,
+        max_warnings: parse_opt_usize(args, "--max-warnings")?,
+        max_ram_blocks: parse_opt_usize(args, "--max-ram-blocks")?,
+        include_clocks: if flag(args, "--no-clocks") {
+            Some(false)
+        } else {
+            None
+        },
+        ..Default::default()
+    };
+    let res = quartus_report::analyze(&input).map_err(|e| e.to_string())?;
+    emit(json, &res, || {
+        let alms = res
+            .resources
+            .alms_used
+            .map_or_else(|| "?".into(), |u| u.to_string());
+        let m10k = res
+            .resources
+            .m10k_used
+            .map_or_else(|| "?".into(), |u| u.to_string());
+        let dsp = res
+            .resources
+            .dsp_used
+            .map_or_else(|| "?".into(), |u| u.to_string());
+        let setup = res
+            .timing
+            .worst_setup_slack_ns
+            .map_or_else(|| "?".into(), |v| format!("{v:.3} ns"));
+        let hold = res
+            .timing
+            .worst_hold_slack_ns
+            .map_or_else(|| "?".into(), |v| format!("{v:.3} ns"));
+        format!(
+            "ALMs: {alms} · M10K: {m10k} ({} RAM blocks) · DSP: {dsp} · setup: {setup} · hold: {hold} · timing_met: {} · unconstrained: {}",
+            res.ram_blocks_total, res.timing.timing_met, res.timing.unconstrained_paths_total
+        )
+    })
+}
+
+fn run_quartus_compare(args: &[String], json: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let baseline_dir = pos.first().copied().ok_or(
+        "usage: apdt quartus-compare <baseline-dir> <candidate-dir> [--max-ram-diffs N] [--include-unchanged-rams] [--json]",
+    )?;
+    let candidate_dir = pos.get(1).copied().ok_or("missing <candidate-dir> path")?;
+    let res = quartus_report::compare(&QuartusCompareInput {
+        baseline: QuartusReportInput {
+            dir: Some(baseline_dir.to_string()),
+            ..Default::default()
+        },
+        candidate: QuartusReportInput {
+            dir: Some(candidate_dir.to_string()),
+            ..Default::default()
+        },
+        max_ram_diffs: parse_opt_usize(args, "--max-ram-diffs")?,
+        include_unchanged_rams: flag(args, "--include-unchanged-rams"),
+    })
+    .map_err(|e| e.to_string())?;
+    emit(json, &res, || {
+        if res.highlights.is_empty() {
+            "No resource, timing, or RAM deltas detected.".to_string()
+        } else {
+            res.highlights.join("\n")
+        }
+    })
+}
+
 fn help() {
     println!(
         "apdt — Analogue Pocket Dev Tools CLI & MCP Server\n\
@@ -939,6 +1031,8 @@ fn help() {
            decode-bin <src.bin> <dest.png> [--json]\n\
            lint <package.zip|core-dir> [--json]\n\
            check-card <card-root> [--json]\n\
+           quartus-report <dir> [--summary] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]\n\
+           quartus-compare <baseline-dir> <candidate-dir> [--max-ram-diffs N] [--include-unchanged-rams] [--json]\n\
            report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]\n\
            settings <interact_persist.json> [--json]\n\
            screenshots <card-root> [--json]\n\
@@ -966,6 +1060,8 @@ fn dispatch() -> Result<(), String> {
         "decode-bin" => run_decode_bin(rest, json),
         "lint" => run_lint(rest, json),
         "check-card" => run_check_card(rest, json),
+        "quartus-report" => run_quartus_report(rest, json),
+        "quartus-compare" => run_quartus_compare(rest, json),
         "report-code" => run_report_code(rest, json),
         "settings" => run_settings(rest, json),
         "screenshots" => run_screenshots(rest, json),

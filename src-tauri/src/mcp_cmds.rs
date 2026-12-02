@@ -90,6 +90,7 @@ pub struct McpStatusDto {
     pub request_count: u64,
     pub discovery_file: String,
     pub last_error: Option<String>,
+    pub macos_folder_permissions: bool,
     pub recent_requests: Vec<McpRequestLog>,
     pub tools: Vec<McpToolInfo>,
     pub resources: Vec<McpResourceInfo>,
@@ -215,6 +216,7 @@ fn status_from_state(app: &tauri::AppHandle) -> McpStatusDto {
                 request_count: snap.request_count,
                 discovery_file,
                 last_error: managed.last_error.clone(),
+                macos_folder_permissions: cfg!(target_os = "macos"),
                 recent_requests: snap.recent_requests,
                 tools,
                 resources,
@@ -238,6 +240,7 @@ fn status_from_state(app: &tauri::AppHandle) -> McpStatusDto {
             request_count: 0,
             discovery_file,
             last_error: managed.last_error.clone(),
+            macos_folder_permissions: cfg!(target_os = "macos"),
             recent_requests: Vec::new(),
             tools,
             resources,
@@ -262,6 +265,7 @@ fn status_from_state(app: &tauri::AppHandle) -> McpStatusDto {
         request_count: 0,
         discovery_file,
         last_error: None,
+        macos_folder_permissions: cfg!(target_os = "macos"),
         recent_requests: Vec::new(),
         tools,
         resources,
@@ -385,6 +389,23 @@ pub fn mcp_server_set_autostart(
     prefs.mcp_auto_start = auto_start;
     write_prefs(&app, &prefs)?;
     Ok(status_from_state(&app))
+}
+
+#[tauri::command]
+pub fn open_macos_folder_permissions() -> Result<(), TauError> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")
+            .spawn()
+            .map_err(|e| {
+                err(
+                    ErrorCode::Io,
+                    format!("failed to open macOS System Settings: {e}"),
+                )
+            })?;
+    }
+    Ok(())
 }
 
 struct KnownClient {

@@ -2,7 +2,7 @@
 
 Cross-platform desktop app, `apdt` CLI, and built-in MCP server for authoring, testing, debugging, and publishing **Analogue Pocket** openFPGA cores.
 
-> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **34 MCP tools**.
+> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **35 MCP tools**.
 
 ## Download & Install
 
@@ -59,7 +59,7 @@ One-click setup buttons for supported local clients and skill folders are availa
 
 Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan] [--token SECRET]`.
 
-The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **34 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
+The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **35 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
 
 ## CLI Quick Reference
 
@@ -72,6 +72,8 @@ apdt convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|
 apdt decode-bin <src.bin> <dest.png> [--json]
 apdt lint <package.zip|core-dir> [--json]
 apdt check-card <card-root> [--json]
+apdt quartus-report <dir> [--summary] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
+apdt quartus-compare <baseline-dir> <candidate-dir> [--max-ram-diffs N] [--include-unchanged-rams] [--json]
 apdt report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]
 apdt settings <interact_persist.json> [--json]
 apdt screenshots <card-root> [--json]

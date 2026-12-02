@@ -145,12 +145,12 @@ pub fn format_tcc_error(tcc: &TccRoot, timed_out: bool) -> TauError {
     };
     let msg = if tcc.setting_pane == "Removable Volumes" {
         format!(
-            "macOS blocked access to {} — grant permission in System Settings > Privacy & Security > Files & Folders (Removable Volumes) for Analogue Pocket Dev Tools, then retry ({reason}).",
+            "macOS blocked access to {} — grant permission in System Settings > Privacy & Security > Files & Folders (Removable Volumes) for Analogue Pocket Dev Tools (or the host app running `apdt mcp`), then retry — or copy target files into /tmp as a workaround ({reason}).",
             tcc.label
         )
     } else {
         format!(
-            "macOS blocked access to {} — grant permission in System Settings > Privacy & Security > Files & Folders for Analogue Pocket Dev Tools, then retry ({reason}).",
+            "macOS blocked access to {} — grant permission in System Settings > Privacy & Security > Files & Folders for Analogue Pocket Dev Tools (or the host app running `apdt mcp`), then retry — or copy target files into /tmp as a workaround ({reason}).",
             tcc.label
         )
     };

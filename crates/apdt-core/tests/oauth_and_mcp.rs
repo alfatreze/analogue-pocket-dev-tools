@@ -340,11 +340,12 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 34);
+    assert_eq!(tools.len(), 35);
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "pocket_list_mounted_cards",
         "pocket_quartus_report",
+        "pocket_quartus_compare",
         "pocket_verify_bitstream",
         "pocket_card_install",
         "pocket_card_eject",
@@ -2100,7 +2101,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     assert_eq!(health["protocolVersion"], PROTOCOL_VERSION);
     assert_eq!(health["originPolicy"], "localhost-only");
     assert_eq!(health["authRequired"], false);
-    assert_eq!(health["tools"], 34);
+    assert_eq!(health["tools"], 35);
     assert_eq!(health["resources"], 5);
     assert_eq!(health["resourceTemplates"], 2);
     assert_eq!(health["prompts"], 5);
@@ -2185,7 +2186,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
         Some(sid1.as_str())
     );
     let list_resp: Value = serde_json::from_slice(&body).expect("tools/list json");
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 34);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 35);
 
     // 8. POST /mcp tools/call pocket_skill_search
     let call_req = serde_json::to_string(&json!({
@@ -2276,7 +2277,7 @@ fn assert_no_disallowed_schema_constructs(val: &Value, path: &str) {
 #[test]
 fn mcp_tool_schemas_are_flat_and_typed_for_all_sdk_clients() {
     let tools = mcp::list_tools();
-    assert_eq!(tools.len(), 34);
+    assert_eq!(tools.len(), 35);
     for tool in &tools {
         let name = tool["name"].as_str().unwrap_or("<unnamed>");
         assert_no_disallowed_schema_constructs(&tool["inputSchema"], name);
@@ -2575,6 +2576,7 @@ fn quartus_report_enforces_recovery_removal_slack_and_latest_mtime() {
             map_rpt: None,
             fit_rpt: None,
             sta_rpt: None,
+            ..Default::default()
         })
         .expect("quartus analyze");
     assert_eq!(summary.resources.alms_used, Some(4_321));
@@ -3437,4 +3439,306 @@ fn mcp_decode_report_code_handles_tpg2_image_taud_text_and_short_code() {
         None,
     );
     assert_eq!(partial_native["isError"], true);
+}
+
+#[test]
+fn quartus_report_summary_caps_and_ram_summary() {
+    let dir = ScratchDir::new("apdt-q-sum");
+    let out = dir.path().join("output_files");
+    fs::create_dir_all(&out).unwrap();
+
+    fs::write(
+        out.join("core.fit.rpt"),
+        "\
++---------------------------------------------------------+
+; Fitter Summary                                          ;
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; Logic utilization (in ALMs)     ; 9,100 / 18,480 ( 49 % ) ;
+; Total registers                 ; 12450                 ;
+; Total block memory bits         ; 950,000 / 1,802,240 ( 53 % ) ;
+; M10K blocks                     ; 112 / 176 ( 64 % )    ;
+; Total DSP Blocks                ; 8 / 66 ( 12 % )       ;
+; Total PLLs                      ; 2 / 4 ( 50 % )        ;
++---------------------------------+-----------------------+
+
++-------------------------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                                            ;
++-------------------------------------------+--------+------------------+--------------+--------------+-------+-------+-----------+
+; Name                                      ; Type   ; Mode             ; Port A Depth ; Port A Width ; M10Ks ; MLABs ; Size      ;
++-------------------------------------------+--------+------------------+--------------+--------------+-------+-------+-----------+
+; |top|u_cpu|u_icache|altsyncram_component  ; M10K   ; Simple Dual Port ; 2048         ; 32           ; 8     ; --    ; 65536     ;
+; |top|u_vid|linebuf|altsyncram_component   ; M10K   ; Dual Port        ; 512          ; 16           ; 2     ; --    ; 8192      ;
+; |top|u_tiny|fifo|altdpram_component       ; MLAB   ; Dual Port        ; 64           ; 8            ; --    ; 3     ; 512       ;
++-------------------------------------------+--------+------------------+--------------+--------------+-------+-------+-----------+
+",
+    )
+    .unwrap();
+
+    let mut sta = String::from(
+        "\
++-------------------------------------------------------------------+
+; Slow 1100mV 85C Model Setup Summary                               ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 1.250   ; 0.000         ;
++---------------+---------+---------------+
+
++-----------------------------------------------------------------------+
+; Unconstrained Output Ports                                            ;
++--------------------+--------------------------------------------------+
+; Output Port        ; Comment                                          ;
++--------------------+--------------------------------------------------+
+",
+    );
+    for i in 0..32 {
+        sta.push_str(&format!(
+            "; vpin_dbg[{i:02}]       ; No output delay, min/max delays                  ;\n"
+        ));
+    }
+    sta.push_str("+--------------------+--------------------------------------------------+\n");
+    fs::write(out.join("core.sta.rpt"), sta).unwrap();
+
+    // Default mode caps unconstrained_paths at 20 while preserving total=32 and truncated=true
+    let def = tool_call(
+        10,
+        "pocket_quartus_report",
+        json!({ "dir": dir.path() }),
+        None,
+    );
+    assert_eq!(def["isError"], false);
+    let dt = &def["structuredContent"]["timing"];
+    assert_eq!(dt["unconstrained_paths_total"], 32);
+    assert_eq!(dt["unconstrained_paths_truncated"], true);
+    assert_eq!(dt["unconstrained_paths"].as_array().unwrap().len(), 20);
+    assert_eq!(
+        dt["corners"][0]["setup_clocks"].as_array().unwrap().len(),
+        1
+    );
+
+    let rams = def["structuredContent"]["ram_blocks"].as_array().unwrap();
+    assert_eq!(rams.len(), 3);
+    assert_eq!(def["structuredContent"]["ram_blocks_total"], 3);
+    assert_eq!(rams[0]["name"], "|top|u_cpu|u_icache|altsyncram_component");
+    assert_eq!(rams[0]["m10k_blocks"], 8);
+    assert_eq!(rams[0]["port_a"], "2048x32");
+    assert_eq!(rams[2]["mlab_cells"], 3);
+
+    // summary: true clears verbose arrays & per-clock lists while retaining totals and top RAMs
+    let sum = tool_call(
+        11,
+        "pocket_quartus_report",
+        json!({ "dir": dir.path(), "summary": true, "max_ram_blocks": 2 }),
+        None,
+    );
+    assert_eq!(sum["isError"], false);
+    let st = &sum["structuredContent"]["timing"];
+    assert_eq!(st["unconstrained_paths_total"], 32);
+    assert_eq!(st["unconstrained_paths_truncated"], true);
+    assert_eq!(st["unconstrained_paths"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        st["corners"][0]["setup_clocks"].as_array().unwrap().len(),
+        0
+    );
+    assert!((st["worst_setup_slack_ns"].as_f64().unwrap() - 1.250).abs() < 1e-6);
+    assert_eq!(sum["structuredContent"]["ram_blocks_total"], 3);
+    assert_eq!(
+        sum["structuredContent"]["ram_blocks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn mcp_quartus_compare_diffs_resources_corners_and_ram_blocks() {
+    let base_dir = ScratchDir::new("apdt-q-cmp-base");
+    let cand_dir = ScratchDir::new("apdt-q-cmp-cand");
+    fs::create_dir_all(base_dir.path().join("output_files")).unwrap();
+    fs::create_dir_all(cand_dir.path().join("output_files")).unwrap();
+
+    fs::write(
+        base_dir.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------------------------------+
+; Fitter Summary                                          ;
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; Logic utilization (in ALMs)     ; 9,100 / 18,480 ( 49 % ) ;
+; M10K blocks                     ; 112 / 176 ( 64 % )    ;
+; Total block memory bits         ; 950,000 / 1,802,240 ( 53 % ) ;
+; Total DSP Blocks                ; 8 / 66 ( 12 % )       ;
++---------------------------------+-----------------------+
+Critical Warning (17658): Existing warning
+Warning (332060): Ignored filter: base_only*
+
++-------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                          ;
++-------------------------------------------+------+------------------+------+-------+-----------------------+
+; Name                                      ; Type ; Mode             ; M10K ; MLABs ; Implementation Bits   ;
++-------------------------------------------+------+------------------+------+-------+-----------------------+
+; |top|u_cpu|icache                         ; M10K ; Simple Dual Port ; 8    ; 0     ; 65536                 ;
+; |top|u_vid|linebuf                        ; M10K ; Dual Port        ; 2    ; 0     ; 16384                 ;
++-------------------------------------------+------+------------------+------+-------+-----------------------+
+",
+    )
+    .unwrap();
+
+    fs::write(
+        base_dir.path().join("output_files/core.sta.rpt"),
+        "\
++---------------------------------------------------------+
+; Slow 1100mV 85C Model Setup Summary                     ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 0.420   ; 0.000         ;
++---------------+---------+---------------+
+",
+    )
+    .unwrap();
+
+    fs::write(
+        cand_dir.path().join("output_files/core.fit.rpt"),
+        "\
++---------------------------------------------------------+
+; Fitter Summary                                          ;
++---------------------------------+-----------------------+
+; Device                          ; 5CEBA4F23C8           ;
+; Logic utilization (in ALMs)     ; 9,242 / 18,480 ( 50 % ) ;
+; M10K blocks                     ; 118 / 176 ( 67 % )    ;
+; Total block memory bits         ; 999,152 / 1,802,240 ( 55 % ) ;
+; Total DSP Blocks                ; 8 / 66 ( 12 % )       ;
++---------------------------------+-----------------------+
+Critical Warning (17658): Existing warning
+Critical Warning (332012): New candidate warning
+Warning (332060): Ignored filter: cand_only*
+
++-------------------------------------------------------------------------------------------------------------+
+; Fitter RAM Summary                                                                                          ;
++-------------------------------------------+------+------------------+------+-------+-----------------------+
+; Name                                      ; Type ; Mode             ; M10K ; MLABs ; Implementation Bits   ;
++-------------------------------------------+------+------------------+------+-------+-----------------------+
+; |top|u_cpu|icache                         ; M10K ; Simple Dual Port ; 8    ; 0     ; 65536                 ;
+; |top|u_vid|linebuf                        ; M10K ; Dual Port        ; 8    ; 0     ; 65536                 ;
++-------------------------------------------+------+------------------+------+-------+-----------------------+
+",
+    )
+    .unwrap();
+
+    fs::write(
+        cand_dir.path().join("output_files/core.sta.rpt"),
+        "\
++---------------------------------------------------------+
+; Slow 1100mV 85C Model Setup Summary                     ;
++---------------+---------+---------------+
+; Clock         ; Slack   ; End Point TNS ;
++---------------+---------+---------------+
+; clk_sys       ; 0.236   ; 0.000         ;
++---------------+---------+---------------+
+",
+    )
+    .unwrap();
+
+    // 1. Directory shorthand parameters
+    let res = tool_call(
+        1,
+        "pocket_quartus_compare",
+        json!({
+            "baseline_dir": base_dir.path(),
+            "candidate_dir": cand_dir.path(),
+        }),
+        None,
+    );
+    assert_eq!(res["isError"], false);
+    let sc = &res["structuredContent"];
+    assert_eq!(sc["resources"]["m10k"]["delta"], 6);
+    assert_eq!(sc["resources"]["alms"]["delta"], 142);
+    assert_eq!(sc["resources"]["dsp"]["delta"], 0);
+    assert!((sc["timing"]["worst_setup"]["delta_ns"].as_f64().unwrap() + 0.184).abs() < 1e-6);
+    assert_eq!(sc["timing"]["worst_setup"]["regressed"], true);
+    assert_eq!(sc["ram_diffs"]["changed_count"], 1);
+    assert_eq!(sc["ram_diffs"]["unchanged_count"], 1);
+    assert_eq!(sc["ram_diffs"]["net_m10k_delta"], 6);
+    let entries = sc["ram_diffs"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "|top|u_vid|linebuf");
+    assert_eq!(entries[0]["status"], "changed");
+    assert_eq!(entries[0]["delta_m10k"], 6);
+    assert_eq!(sc["warnings"]["critical_delta"], 1);
+    assert_eq!(
+        sc["warnings"]["new_critical_warnings"].as_array().unwrap(),
+        &[json!("Critical Warning (332012): New candidate warning")]
+    );
+    let highlights = sc["highlights"].as_array().unwrap();
+    assert!(
+        highlights
+            .iter()
+            .any(|h| h.as_str().unwrap_or("").contains("M10K: +6")),
+        "{highlights:?}"
+    );
+
+    // 2. Explicit object form with include_unchanged_rams
+    let obj_res = tool_call(
+        2,
+        "pocket_quartus_compare",
+        json!({
+            "baseline": { "fit_rpt": base_dir.path().join("output_files/core.fit.rpt") },
+            "candidate": { "fit_rpt": cand_dir.path().join("output_files/core.fit.rpt") },
+            "include_unchanged_rams": true
+        }),
+        None,
+    );
+    assert_eq!(obj_res["isError"], false);
+    assert_eq!(
+        obj_res["structuredContent"]["ram_diffs"]["entries"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn mcp_skill_read_accepts_path_alias() {
+    let skill_dir = ScratchDir::new("apdt-skill-read");
+    fs::write(skill_dir.path().join("SKILL.md"), "# Test Skill\n").unwrap();
+    fs::create_dir_all(skill_dir.path().join("references/knowledge-base/entries")).unwrap();
+    fs::write(
+        skill_dir
+            .path()
+            .join("references/knowledge-base/entries/KB-079-example.md"),
+        "# KB-079\nExample note.\n",
+    )
+    .unwrap();
+    let callbacks = McpCallbacks {
+        skill_root: Some(skill_dir.path().to_path_buf()),
+        ..Default::default()
+    };
+
+    let by_target = tool_call(
+        1,
+        "pocket_skill_read",
+        json!({ "target": "KB-079" }),
+        Some(&callbacks),
+    );
+    assert_eq!(by_target["isError"], false);
+    assert_eq!(
+        by_target["structuredContent"]["path"],
+        "references/knowledge-base/entries/KB-079-example.md"
+    );
+
+    let by_path = tool_call(
+        2,
+        "pocket_skill_read",
+        json!({ "path": "KB-079" }),
+        Some(&callbacks),
+    );
+    assert_eq!(by_path["isError"], false);
+    assert_eq!(by_path["structuredContent"], by_target["structuredContent"]);
+
+    let missing = tool_call(3, "pocket_skill_read", json!({}), Some(&callbacks));
+    assert_eq!(missing["isError"], true);
 }

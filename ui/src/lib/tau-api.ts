@@ -246,6 +246,7 @@ export const mcpServerSetAutostart = (autoStart: boolean) =>
 export const mcpClientsList = () => invoke<McpClientEntry[]>('mcp_clients_list');
 export const mcpClientConfigure = (clientId: string, mode: 'http' | 'stdio' | 'remove') =>
   invoke<McpClientEntry[]>('mcp_client_configure', { clientId, mode });
+export const openMacosFolderPermissions = () => invoke<void>('open_macos_folder_permissions');
 
 export const skillOverview = () => invoke<SkillOverviewDto>('skill_overview');
 export const skillReadDoc = (target: string) => invoke<SkillDocContent>('skill_read_doc', { target });

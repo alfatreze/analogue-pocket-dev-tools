@@ -1,6 +1,6 @@
 # `apdt` CLI & MCP Server Reference
 
-Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.2.2`).
+Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.2.3`).
 
 > [!TIP]
 > Most `apdt` CLI subcommands accept `--json` for machine-readable output, and the MCP server exposes the exact same underlying `apdt-core` engine over **Streamable HTTP** (`127.0.0.1:41737/mcp`) and **stdio** (`apdt mcp`).
@@ -17,7 +17,7 @@ Complete developer reference for the **`apdt`** command-line interface and the b
   - [HTTP Endpoints & Limits](#http-endpoints--limits)
   - [Origin Security, Sessions & LAN Bearer Auth](#origin-security-sessions--lan-bearer-auth)
   - [Client Configuration Matrix](#client-configuration-matrix)
-- [3. MCP Tools Reference (34 Tools)](#3-mcp-tools-reference-34-tools)
+- [3. MCP Tools Reference (35 Tools)](#3-mcp-tools-reference-35-tools)
   - [Shared Object Schemas](#shared-object-schemas)
   - [Core Building & Quartus Analysis](#core-building--quartus-analysis)
   - [Package Authoring & Linting](#package-authoring--linting)
@@ -146,6 +146,15 @@ Run official Analogue Pocket pre-flight checks on a `.zip` package or unpacked p
 
 ```bash
 apdt lint <package.zip|core-dir> [--json]
+```
+
+#### `apdt quartus-report` & `apdt quartus-compare`
+
+Analyze Quartus Prime `.map.rpt` / `.fit.rpt` / `.sta.rpt` reports against Analogue Pocket Cyclone V (`5CEBA4F23C8`) resource & timing budgets, or compare two report directories side by side (including per-instance `Fitter RAM Summary` M10K deltas).
+
+```bash
+apdt quartus-report <dir> [--summary] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
+apdt quartus-compare <baseline-dir> <candidate-dir> [--max-ram-diffs N] [--include-unchanged-rams] [--json]
 ```
 
 ---
@@ -328,7 +337,7 @@ One-click configuration in the **MCP & Skill** tab writes the native JSON format
 
 ---
 
-## 3. MCP Tools Reference (34 Tools)
+## 3. MCP Tools Reference (35 Tools)
 
 Every tool exposes flat, strictly typed JSON Schema (`object`/`string`/`integer`/`boolean`/`array`/`enum`, with **no** `oneOf`, `const`, or union type arrays) and standard MCP `annotations`:
 
@@ -381,7 +390,8 @@ All fields optional; omitted fields stay untouched:
 | `pocket_reverse_bitstream` | **W/Idem** | `src_rbf`, `dest_rbf_r` | `known_converted_sha256s` (`string[]`). Validates raw `.rbf` (refuses blank, `.sof`, `.pof`, `.rbf_r`, or hashes in `known_converted_sha256s`) and writes bit-reversed `.rbf_r`. |
 | `pocket_plan_build` | **RO** | `spec` (`BuildSpec`) | `known_converted_sha256s`. Dry-runs core assembly, returning file manifest, SHA-256s, and lint findings without writing output files. |
 | `pocket_build_core` | **W** | `spec` (`BuildSpec`), `out_dir` | Writes `<core_id>_<version>.zip` and `.build.json` into `out_dir`. Refuses if `core_lint` reports any errors or bitstream matches known converted hashes in `out_dir`. |
-| `pocket_quartus_report` | **RO** | *(at least one of)* | `dir` (searches `dir` & `dir/output_files`, picking latest-mtime per suffix), `map_rpt`, `fit_rpt`, `sta_rpt`. Reports ALMs, M10K, MLAB, DSP, PLLs vs Cyclone V `5CEBA4F23C8`, 4-corner setup/hold/recovery/removal/Fmax slack, unconstrained paths, and ignored SDC filters. Supports Latin-1 characters inside Intel Quartus reports (`32 MiB` file cap). |
+| `pocket_quartus_report` | **RO** | *(at least one of)* | `dir` (searches `dir` & `dir/output_files`, picking latest-mtime per suffix), `map_rpt`, `fit_rpt`, `sta_rpt`, plus `summary` (`boolean`, default `false`), `max_unconstrained` (`integer`, default `20` / `0` in summary), `max_warnings` (`integer`, default `25` / `0` in summary), `max_ram_blocks` (`integer`, default `40` / `15` in summary), `include_clocks` (`boolean`, default `true` / `false` in summary). Reports ALMs, M10K, MLAB, DSP, PLLs, per-instance Fitter RAM Summary, 4-corner setup/hold/recovery/removal/Fmax slack, capped unconstrained paths (with exact `unconstrained_paths_total`), and ignored SDC filters (`32 MiB` file cap, Latin-1 safe). |
+| `pocket_quartus_compare` | **RO** | `baseline` **or** `baseline_dir`, `candidate` **or** `candidate_dir` | `max_ram_diffs` (`integer`, default `50`), `include_unchanged_rams` (`boolean`, default `false`). Diffs ALMs, registers, M10K, DSP, PLLs, 4-corner worst slacks (marking regressions), critical/SDC warnings, and per-instance Fitter RAM Summary blocks sorted by `\|delta_m10k\|`, plus human-readable `highlights`. |
 | `pocket_verify_bitstream` | **RO** | `source_path` | `target_rbf_r` **or** (`card_root` + `core_id` + optional `bitstream_filename`). `source_path` accepts `.rbf`, `.rbf_r`, or `.build.json`. Compares SHA-256 (`match`, `missing`, `unreversed_raw_on_target`, `mismatch`). Rejects path traversal in `core_id` / `bitstream_filename`. |
 
 ---
@@ -448,7 +458,7 @@ All fields optional; omitted fields stay untouched:
 | `pocket_skill_status` | **RO/Net** | *(none)* | `check_upstream` (`boolean`, default `false`). Returns active skill root, commit SHA, KB counts, queued learnings count, and optional GitHub drift status. |
 | `pocket_skill_sync` | **W/Idem/Net** | *(none)* | `force` (`boolean`), `check_only` (`boolean`). Pulls updates from `alfatreze/analogue-pocket-dev-skill` and merges upstream `INDEX.md` rows safely. |
 | `pocket_skill_search` | **RO** | `query` | `status`, `limit` (`1..50`). Punctuation-tolerant search (`interact.json`, `KB-079`) ranked with evidence trust-tier weighting (`hardware-validated` > `source-verified` > `docs-verified` > `community-reported`). Returns `{ count, hits }`. |
-| `pocket_skill_read` | **RO** | `target` | Reads `SKILL.md`, `INDEX.md`, a KB ID (`KB-079`), or relative path inside the skill root (symlink & traversal confined). |
+| `pocket_skill_read` | **RO** | `target` (or alias `path`) | Reads `SKILL.md`, `INDEX.md`, a KB ID (`KB-079`), or relative path inside the skill root (symlink & traversal confined). |
 | `pocket_skill_learn` | **W** | `kind` (`new_entry` \| `evidence_update`), `evidence` | `target_kb_id`, `title_contains` (**required** when `kind=evidence_update`), `title`, `status`, `confidence` (`low\|medium\|high`), `tags`, `applies_to`, `claim`, `how_to_validate`, `sources`, `local_only` (`boolean`), `project_note`, `private_patterns`. Queues validated draft and enforces public leak-guard (blocks local user paths, tokens/`sk-...`, `.apdt-private-patterns.txt`, `private_patterns`). |
 | `pocket_skill_queue_list` | **RO** | *(none)* | `filter` (`all\|public\|local_only\|submitted`), `include_preview` (`boolean`). Lists queued drafts with live validation diagnostics. |
 | `pocket_skill_validate` | **RO** | *(none)* | `id` (validate queued draft) **or** inline `pocket_skill_learn` fields. Checks schema, `title_contains` guard, claim immutability, duplicates, and leak-guard rules without modifying disk. |

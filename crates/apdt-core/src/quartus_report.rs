@@ -3,7 +3,7 @@
 
 use crate::{ErrorCode, TauError};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read as _,
     path::{Path, PathBuf},
@@ -17,6 +17,11 @@ pub const POCKET_MAX_MEM_BITS: u64 = 1_802_240;
 pub const POCKET_MAX_DSP: u64 = 66;
 pub const POCKET_MAX_PLLS: u64 = 4;
 const MAX_RPT_BYTES: u64 = 32 << 20;
+const DEFAULT_MAX_UNCONSTRAINED: usize = 20;
+const DEFAULT_MAX_WARNINGS: usize = 25;
+const DEFAULT_MAX_RAM_BLOCKS: usize = 40;
+const SUMMARY_MAX_RAM_BLOCKS: usize = 15;
+const DEFAULT_MAX_RAM_DIFFS: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -27,6 +32,25 @@ pub struct QuartusReportInput {
     pub map_rpt: Option<String>,
     pub fit_rpt: Option<String>,
     pub sta_rpt: Option<String>,
+    /// Compact summary mode (sets unconstrained=0, warnings=0, clocks=false, ram_blocks=15).
+    pub summary: bool,
+    pub max_unconstrained: Option<usize>,
+    pub max_warnings: Option<usize>,
+    pub max_ram_blocks: Option<usize>,
+    pub include_clocks: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RamBlockEntry {
+    pub name: String,
+    pub ram_type: String,
+    pub mode: Option<String>,
+    pub memory_bits: Option<u64>,
+    pub m10k_blocks: u64,
+    pub mlab_cells: Option<u64>,
+    pub port_a: Option<String>,
+    pub port_b: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -93,6 +117,8 @@ pub struct TimingSummary {
     pub worst_recovery_slack_ns: Option<f64>,
     pub worst_removal_slack_ns: Option<f64>,
     pub unconstrained_paths: Vec<String>,
+    pub unconstrained_paths_total: usize,
+    pub unconstrained_paths_truncated: bool,
     pub corners: Vec<CornerTiming>,
 }
 
@@ -101,10 +127,140 @@ pub struct TimingSummary {
 pub struct QuartusReportSummary {
     pub files_parsed: Vec<String>,
     pub resources: ResourceSummary,
+    pub ram_blocks: Vec<RamBlockEntry>,
+    pub ram_blocks_total: usize,
     pub timing: TimingSummary,
     pub budget_warnings: Vec<String>,
     pub sdc_warnings: Vec<String>,
+    pub sdc_warnings_total: usize,
     pub critical_warnings: Vec<String>,
+    pub critical_warnings_total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct QuartusCompareInput {
+    pub baseline: QuartusReportInput,
+    pub candidate: QuartusReportInput,
+    pub max_ram_diffs: Option<usize>,
+    pub include_unchanged_rams: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResourceDelta {
+    pub baseline: Option<u64>,
+    pub candidate: Option<u64>,
+    pub delta: Option<i64>,
+    pub total: Option<u64>,
+    pub candidate_percent: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ResourceCompare {
+    pub baseline_device: Option<String>,
+    pub candidate_device: Option<String>,
+    pub device_changed: bool,
+    pub alms: ResourceDelta,
+    pub registers: ResourceDelta,
+    pub m10k: ResourceDelta,
+    pub mem_bits: ResourceDelta,
+    pub mlab_bits: ResourceDelta,
+    pub dsp: ResourceDelta,
+    pub plls: ResourceDelta,
+    pub pins: ResourceDelta,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SlackDelta {
+    pub baseline_ns: Option<f64>,
+    pub candidate_ns: Option<f64>,
+    pub delta_ns: Option<f64>,
+    pub regressed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CornerDelta {
+    pub corner: String,
+    pub setup: SlackDelta,
+    pub hold: SlackDelta,
+    pub recovery: SlackDelta,
+    pub removal: SlackDelta,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TimingCompare {
+    pub baseline_timing_met: bool,
+    pub candidate_timing_met: bool,
+    pub worst_setup: SlackDelta,
+    pub worst_hold: SlackDelta,
+    pub worst_recovery: SlackDelta,
+    pub worst_removal: SlackDelta,
+    pub unconstrained_paths_baseline: usize,
+    pub unconstrained_paths_candidate: usize,
+    pub unconstrained_paths_delta: i64,
+    pub corners: Vec<CornerDelta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RamDiffEntry {
+    pub name: String,
+    pub status: String,
+    pub baseline_type: Option<String>,
+    pub candidate_type: Option<String>,
+    pub baseline_m10k: Option<u64>,
+    pub candidate_m10k: Option<u64>,
+    pub delta_m10k: i64,
+    pub baseline_memory_bits: Option<u64>,
+    pub candidate_memory_bits: Option<u64>,
+    pub delta_memory_bits: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RamCompare {
+    pub added_count: usize,
+    pub removed_count: usize,
+    pub changed_count: usize,
+    pub unchanged_count: usize,
+    pub net_m10k_delta: i64,
+    pub net_memory_bits_delta: i64,
+    pub entries: Vec<RamDiffEntry>,
+    pub entries_total: usize,
+    pub entries_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct WarningCompare {
+    pub critical_baseline: usize,
+    pub critical_candidate: usize,
+    pub critical_delta: i64,
+    pub sdc_baseline: usize,
+    pub sdc_candidate: usize,
+    pub sdc_delta: i64,
+    pub new_critical_warnings: Vec<String>,
+    pub resolved_critical_warnings_count: usize,
+    pub new_sdc_warnings: Vec<String>,
+    pub resolved_sdc_warnings_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct QuartusCompareSummary {
+    pub baseline_files: Vec<String>,
+    pub candidate_files: Vec<String>,
+    pub resources: ResourceCompare,
+    pub timing: TimingCompare,
+    pub ram_diffs: RamCompare,
+    pub warnings: WarningCompare,
+    pub highlights: Vec<String>,
 }
 
 fn find_report_by_suffix(dir: &Path, suffix: &str) -> Option<PathBuf> {
@@ -543,7 +699,8 @@ fn parse_sta_timing(text: &str, timing: &mut TimingSummary) {
         }
     }
 
-    timing.unconstrained_paths = unconstrained_set.into_iter().take(40).collect();
+    timing.unconstrained_paths = unconstrained_set.into_iter().collect();
+    timing.unconstrained_paths_total = timing.unconstrained_paths.len();
     timing.corners_found = timing.corners.len();
     let setup_ok = timing.worst_setup_slack_ns.is_none_or(|s| s >= 0.0);
     let hold_ok = timing.worst_hold_slack_ns.is_none_or(|s| s >= 0.0);
@@ -605,7 +762,183 @@ fn scan_warnings(text: &str, sdc_set: &mut BTreeSet<String>, crit_set: &mut BTre
     }
 }
 
+fn single_cell_heading_text(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with(';') || !trimmed.ends_with(';') || trimmed.len() < 2 {
+        return None;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim();
+    if inner.is_empty() || inner.contains(';') {
+        None
+    } else {
+        Some(inner)
+    }
+}
+
+fn is_ram_summary_heading(heading: &str) -> bool {
+    matches!(
+        heading.to_ascii_lowercase().as_str(),
+        "fitter ram summary" | "ram summary" | "analysis & synthesis ram summary"
+    )
+}
+
+fn format_port_dims(
+    cells: &[String],
+    depth_col: Option<usize>,
+    width_col: Option<usize>,
+) -> Option<String> {
+    let d = depth_col
+        .and_then(|i| cells.get(i))
+        .and_then(|s| parse_u64_token(s))?;
+    let w = width_col
+        .and_then(|i| cells.get(i))
+        .and_then(|s| parse_u64_token(s))?;
+    Some(format!("{d}x{w}"))
+}
+
+fn parse_ram_summary(text: &str) -> Vec<RamBlockEntry> {
+    let mut entries = Vec::new();
+    let mut in_ram_table = false;
+    let mut col_map: Vec<String> = Vec::new();
+    let mut state = TableState::Idle;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("+---") {
+            match state {
+                TableState::AwaitingData => state = TableState::InData,
+                TableState::InData => {
+                    in_ram_table = false;
+                    col_map.clear();
+                    state = TableState::Idle;
+                }
+                TableState::Idle | TableState::AwaitingHeader => {}
+            }
+            continue;
+        }
+        if let Some(heading) = single_cell_heading_text(trimmed) {
+            col_map.clear();
+            if is_ram_summary_heading(heading) {
+                in_ram_table = true;
+                state = TableState::AwaitingHeader;
+            } else {
+                in_ram_table = false;
+                state = TableState::Idle;
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            if state == TableState::InData {
+                in_ram_table = false;
+                col_map.clear();
+                state = TableState::Idle;
+            }
+            continue;
+        }
+        if !in_ram_table {
+            continue;
+        }
+        let Some(cells) = split_rpt_row(trimmed) else {
+            if !trimmed.starts_with(';') && !trimmed.starts_with('+') {
+                in_ram_table = false;
+                col_map.clear();
+                state = TableState::Idle;
+            }
+            continue;
+        };
+
+        match state {
+            TableState::Idle => continue,
+            TableState::AwaitingHeader => {
+                col_map = cells.iter().map(|c| c.to_ascii_lowercase()).collect();
+                state = TableState::AwaitingData;
+                continue;
+            }
+            TableState::AwaitingData => {
+                state = TableState::InData;
+            }
+            TableState::InData => {}
+        }
+
+        if cells.len() < 2 || cells_match_header(&cells, &col_map) {
+            continue;
+        }
+
+        let name_col = col_map.iter().position(|h| h.contains("name")).unwrap_or(0);
+        let name = cells.get(name_col).map(|s| s.trim()).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+
+        let type_col = col_map.iter().position(|h| h == "type").or_else(|| {
+            col_map
+                .iter()
+                .position(|h| h.contains("type") && !h.contains("clock"))
+        });
+        let ram_type = type_col
+            .and_then(|i| cells.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("AUTO")
+            .to_string();
+
+        let mode_col = col_map.iter().position(|h| h == "mode").or_else(|| {
+            col_map
+                .iter()
+                .position(|h| h.contains("mode") && !h.contains("clock mode"))
+        });
+        let mode = mode_col
+            .and_then(|i| cells.get(i))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && *s != "--")
+            .map(str::to_string);
+
+        let m10k_col = col_map.iter().position(|h| h.contains("m10k"));
+        let m10k_blocks = m10k_col
+            .and_then(|i| cells.get(i))
+            .and_then(|s| parse_u64_token(s))
+            .unwrap_or(0);
+
+        let mlab_col = col_map.iter().position(|h| h.contains("mlab"));
+        let mlab_cells = mlab_col
+            .and_then(|i| cells.get(i))
+            .and_then(|s| parse_u64_token(s));
+
+        let bits_col = col_map
+            .iter()
+            .position(|h| h.contains("implementation bits"))
+            .or_else(|| col_map.iter().position(|h| h.contains("memory bits")))
+            .or_else(|| col_map.iter().position(|h| h.contains("size")));
+        let memory_bits = bits_col
+            .and_then(|i| cells.get(i))
+            .and_then(|s| parse_u64_token(s));
+
+        let pa_d = col_map.iter().position(|h| h.contains("port a depth"));
+        let pa_w = col_map.iter().position(|h| h.contains("port a width"));
+        let pb_d = col_map.iter().position(|h| h.contains("port b depth"));
+        let pb_w = col_map.iter().position(|h| h.contains("port b width"));
+
+        entries.push(RamBlockEntry {
+            name: name.to_string(),
+            ram_type,
+            mode,
+            memory_bits,
+            m10k_blocks,
+            mlab_cells,
+            port_a: format_port_dims(&cells, pa_d, pa_w),
+            port_b: format_port_dims(&cells, pb_d, pb_w),
+        });
+    }
+
+    entries
+}
+
 pub fn analyze(input: &QuartusReportInput) -> Result<QuartusReportSummary, TauError> {
+    analyze_internal(input).map(|(summary, _, _)| summary)
+}
+
+fn analyze_internal(
+    input: &QuartusReportInput,
+) -> Result<(QuartusReportSummary, BTreeSet<String>, BTreeSet<String>), TauError> {
     let (map_path, fit_path, sta_path) = resolve_reports(input);
     if map_path.is_none() && fit_path.is_none() && sta_path.is_none() {
         return Err(TauError::e(
@@ -617,17 +950,21 @@ pub fn analyze(input: &QuartusReportInput) -> Result<QuartusReportSummary, TauEr
     let mut summary = QuartusReportSummary::default();
     let mut sdc_set = BTreeSet::new();
     let mut crit_set = BTreeSet::new();
+    let mut fit_rams = Vec::new();
+    let mut map_rams = Vec::new();
 
     if let Some(ref p) = fit_path {
         let txt = read_capped_rpt(p)?;
         summary.files_parsed.push(p.to_string_lossy().into_owned());
         parse_resources(&txt, &mut summary.resources);
+        fit_rams = parse_ram_summary(&txt);
         scan_warnings(&txt, &mut sdc_set, &mut crit_set);
     }
     if let Some(ref p) = map_path {
         let txt = read_capped_rpt(p)?;
         summary.files_parsed.push(p.to_string_lossy().into_owned());
         parse_resources(&txt, &mut summary.resources);
+        map_rams = parse_ram_summary(&txt);
         scan_warnings(&txt, &mut sdc_set, &mut crit_set);
     }
     if let Some(ref p) = sta_path {
@@ -636,6 +973,18 @@ pub fn analyze(input: &QuartusReportInput) -> Result<QuartusReportSummary, TauEr
         parse_sta_timing(&txt, &mut summary.timing);
         scan_warnings(&txt, &mut sdc_set, &mut crit_set);
     }
+
+    let mut ram_blocks = if !fit_rams.is_empty() {
+        fit_rams
+    } else {
+        map_rams
+    };
+    ram_blocks.sort_by(|a, b| {
+        b.m10k_blocks
+            .cmp(&a.m10k_blocks)
+            .then_with(|| b.memory_bits.unwrap_or(0).cmp(&a.memory_bits.unwrap_or(0)))
+            .then_with(|| a.name.cmp(&b.name))
+    });
 
     if let Some(false) = summary.resources.pocket_device_match
         && let Some(ref dev) = summary.resources.device
@@ -687,7 +1036,460 @@ pub fn analyze(input: &QuartusReportInput) -> Result<QuartusReportSummary, TauEr
             .push(format!("Negative removal slack detected ({wrem:.3} ns)."));
     }
 
-    summary.sdc_warnings = sdc_set.into_iter().take(60).collect();
-    summary.critical_warnings = crit_set.into_iter().take(60).collect();
-    Ok(summary)
+    let max_unconstrained = input.max_unconstrained.unwrap_or(if input.summary {
+        0
+    } else {
+        DEFAULT_MAX_UNCONSTRAINED
+    });
+    let max_warnings = input.max_warnings.unwrap_or(if input.summary {
+        0
+    } else {
+        DEFAULT_MAX_WARNINGS
+    });
+    let max_ram_blocks = input.max_ram_blocks.unwrap_or(if input.summary {
+        SUMMARY_MAX_RAM_BLOCKS
+    } else {
+        DEFAULT_MAX_RAM_BLOCKS
+    });
+    let include_clocks = input.include_clocks.unwrap_or(!input.summary);
+
+    summary
+        .timing
+        .unconstrained_paths
+        .truncate(max_unconstrained);
+    summary.timing.unconstrained_paths_truncated =
+        summary.timing.unconstrained_paths_total > summary.timing.unconstrained_paths.len();
+    if !include_clocks {
+        for corner in &mut summary.timing.corners {
+            corner.setup_clocks.clear();
+            corner.hold_clocks.clear();
+            corner.fmax_clocks.clear();
+        }
+    }
+
+    summary.ram_blocks_total = ram_blocks.len();
+    ram_blocks.truncate(max_ram_blocks);
+    summary.ram_blocks = ram_blocks;
+
+    summary.sdc_warnings_total = sdc_set.len();
+    summary.sdc_warnings = sdc_set.iter().take(max_warnings).cloned().collect();
+    summary.critical_warnings_total = crit_set.len();
+    summary.critical_warnings = crit_set.iter().take(max_warnings).cloned().collect();
+
+    Ok((summary, sdc_set, crit_set))
+}
+
+fn diff_u64_resource(
+    baseline: Option<u64>,
+    candidate: Option<u64>,
+    total: Option<u64>,
+    candidate_percent: Option<f64>,
+) -> ResourceDelta {
+    let delta = match (baseline, candidate) {
+        (Some(b), Some(c)) => Some(c as i64 - b as i64),
+        _ => None,
+    };
+    ResourceDelta {
+        baseline,
+        candidate,
+        delta,
+        total,
+        candidate_percent,
+    }
+}
+
+fn round_ns(val: f64) -> f64 {
+    let r = (val * 1000.0).round() / 1000.0;
+    if r == 0.0 { 0.0 } else { r }
+}
+
+fn diff_slack(baseline_ns: Option<f64>, candidate_ns: Option<f64>) -> SlackDelta {
+    let delta_ns = match (baseline_ns, candidate_ns) {
+        (Some(b), Some(c)) => Some(round_ns(c - b)),
+        _ => None,
+    };
+    let regressed = match (baseline_ns, candidate_ns) {
+        (Some(b), Some(c)) => c < b - 1e-9 || (c < 0.0 && b >= 0.0),
+        (None, Some(c)) => c < 0.0,
+        _ => false,
+    };
+    SlackDelta {
+        baseline_ns,
+        candidate_ns,
+        delta_ns,
+        regressed,
+    }
+}
+
+fn diff_count(base: usize, cand: usize) -> i64 {
+    cand as i64 - base as i64
+}
+
+fn fmt_signed_i64(v: i64) -> String {
+    if v >= 0 {
+        format!("+{v}")
+    } else {
+        v.to_string()
+    }
+}
+
+fn fmt_signed_ns(v: f64) -> String {
+    if v >= 0.0 {
+        format!("+{v:.3} ns")
+    } else {
+        format!("{v:.3} ns")
+    }
+}
+
+pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, TauError> {
+    let mut base_in = input.baseline.clone();
+    base_in.summary = false;
+    base_in.max_unconstrained = Some(0);
+    base_in.max_warnings = Some(usize::MAX);
+    base_in.max_ram_blocks = Some(usize::MAX);
+    base_in.include_clocks = Some(false);
+
+    let mut cand_in = input.candidate.clone();
+    cand_in.summary = false;
+    cand_in.max_unconstrained = Some(0);
+    cand_in.max_warnings = Some(usize::MAX);
+    cand_in.max_ram_blocks = Some(usize::MAX);
+    cand_in.include_clocks = Some(false);
+
+    let (base, base_sdc, base_crit) = analyze_internal(&base_in)?;
+    let (cand, cand_sdc, cand_crit) = analyze_internal(&cand_in)?;
+
+    let br = &base.resources;
+    let cr = &cand.resources;
+    let resources = ResourceCompare {
+        baseline_device: br.device.clone(),
+        candidate_device: cr.device.clone(),
+        device_changed: br.device != cr.device,
+        alms: diff_u64_resource(
+            br.alms_used,
+            cr.alms_used,
+            cr.alms_total.or(br.alms_total),
+            cr.alms_percent,
+        ),
+        registers: diff_u64_resource(br.registers_used, cr.registers_used, None, None),
+        m10k: diff_u64_resource(
+            br.m10k_used,
+            cr.m10k_used,
+            cr.m10k_total.or(br.m10k_total),
+            cr.m10k_percent,
+        ),
+        mem_bits: diff_u64_resource(
+            br.mem_bits_used,
+            cr.mem_bits_used,
+            cr.mem_bits_total.or(br.mem_bits_total),
+            None,
+        ),
+        mlab_bits: diff_u64_resource(br.mlab_bits_used, cr.mlab_bits_used, None, None),
+        dsp: diff_u64_resource(
+            br.dsp_used,
+            cr.dsp_used,
+            cr.dsp_total.or(br.dsp_total),
+            None,
+        ),
+        plls: diff_u64_resource(
+            br.plls_used,
+            cr.plls_used,
+            cr.plls_total.or(br.plls_total),
+            None,
+        ),
+        pins: diff_u64_resource(
+            br.pins_used,
+            cr.pins_used,
+            cr.pins_total.or(br.pins_total),
+            None,
+        ),
+    };
+
+    let mut corner_names: Vec<String> = Vec::new();
+    for c in &cand.timing.corners {
+        if !corner_names.contains(&c.corner) {
+            corner_names.push(c.corner.clone());
+        }
+    }
+    for b in &base.timing.corners {
+        if !corner_names.contains(&b.corner) {
+            corner_names.push(b.corner.clone());
+        }
+    }
+    let corners: Vec<CornerDelta> = corner_names
+        .into_iter()
+        .map(|name| {
+            let bc = base.timing.corners.iter().find(|c| c.corner == name);
+            let cc = cand.timing.corners.iter().find(|c| c.corner == name);
+            CornerDelta {
+                corner: name,
+                setup: diff_slack(
+                    bc.and_then(|c| c.setup_worst_ns),
+                    cc.and_then(|c| c.setup_worst_ns),
+                ),
+                hold: diff_slack(
+                    bc.and_then(|c| c.hold_worst_ns),
+                    cc.and_then(|c| c.hold_worst_ns),
+                ),
+                recovery: diff_slack(
+                    bc.and_then(|c| c.recovery_worst_ns),
+                    cc.and_then(|c| c.recovery_worst_ns),
+                ),
+                removal: diff_slack(
+                    bc.and_then(|c| c.removal_worst_ns),
+                    cc.and_then(|c| c.removal_worst_ns),
+                ),
+            }
+        })
+        .collect();
+
+    let timing = TimingCompare {
+        baseline_timing_met: base.timing.timing_met,
+        candidate_timing_met: cand.timing.timing_met,
+        worst_setup: diff_slack(
+            base.timing.worst_setup_slack_ns,
+            cand.timing.worst_setup_slack_ns,
+        ),
+        worst_hold: diff_slack(
+            base.timing.worst_hold_slack_ns,
+            cand.timing.worst_hold_slack_ns,
+        ),
+        worst_recovery: diff_slack(
+            base.timing.worst_recovery_slack_ns,
+            cand.timing.worst_recovery_slack_ns,
+        ),
+        worst_removal: diff_slack(
+            base.timing.worst_removal_slack_ns,
+            cand.timing.worst_removal_slack_ns,
+        ),
+        unconstrained_paths_baseline: base.timing.unconstrained_paths_total,
+        unconstrained_paths_candidate: cand.timing.unconstrained_paths_total,
+        unconstrained_paths_delta: diff_count(
+            base.timing.unconstrained_paths_total,
+            cand.timing.unconstrained_paths_total,
+        ),
+        corners,
+    };
+
+    let mut base_ram_map: BTreeMap<&str, &RamBlockEntry> = BTreeMap::new();
+    for entry in &base.ram_blocks {
+        base_ram_map.insert(entry.name.as_str(), entry);
+    }
+    let mut cand_ram_map: BTreeMap<&str, &RamBlockEntry> = BTreeMap::new();
+    for entry in &cand.ram_blocks {
+        cand_ram_map.insert(entry.name.as_str(), entry);
+    }
+    let all_ram_names: BTreeSet<&str> = base_ram_map
+        .keys()
+        .chain(cand_ram_map.keys())
+        .copied()
+        .collect();
+
+    let mut added_count = 0usize;
+    let mut removed_count = 0usize;
+    let mut changed_count = 0usize;
+    let mut unchanged_count = 0usize;
+    let mut net_m10k_delta = 0i64;
+    let mut net_memory_bits_delta = 0i64;
+    let mut ram_entries: Vec<RamDiffEntry> = Vec::new();
+
+    for name in all_ram_names {
+        let b = base_ram_map.get(name).copied();
+        let c = cand_ram_map.get(name).copied();
+        let (status, delta_m10k, delta_memory_bits) = match (b, c) {
+            (None, Some(ce)) => {
+                added_count += 1;
+                (
+                    "added",
+                    ce.m10k_blocks as i64,
+                    ce.memory_bits.map(|v| v as i64),
+                )
+            }
+            (Some(be), None) => {
+                removed_count += 1;
+                (
+                    "removed",
+                    -(be.m10k_blocks as i64),
+                    be.memory_bits.map(|v| -(v as i64)),
+                )
+            }
+            (Some(be), Some(ce)) => {
+                let dm = ce.m10k_blocks as i64 - be.m10k_blocks as i64;
+                let db = match (be.memory_bits, ce.memory_bits) {
+                    (Some(bb), Some(cb)) => Some(cb as i64 - bb as i64),
+                    (None, Some(cb)) => Some(cb as i64),
+                    (Some(bb), None) => Some(-(bb as i64)),
+                    (None, None) => None,
+                };
+                if dm != 0 || db.unwrap_or(0) != 0 || be.ram_type != ce.ram_type {
+                    changed_count += 1;
+                    ("changed", dm, db)
+                } else {
+                    unchanged_count += 1;
+                    ("unchanged", 0, Some(0))
+                }
+            }
+            (None, None) => continue,
+        };
+        net_m10k_delta += delta_m10k;
+        if let Some(db) = delta_memory_bits {
+            net_memory_bits_delta += db;
+        }
+        if status == "unchanged" && !input.include_unchanged_rams {
+            continue;
+        }
+        ram_entries.push(RamDiffEntry {
+            name: name.to_string(),
+            status: status.to_string(),
+            baseline_type: b.map(|e| e.ram_type.clone()),
+            candidate_type: c.map(|e| e.ram_type.clone()),
+            baseline_m10k: b.map(|e| e.m10k_blocks),
+            candidate_m10k: c.map(|e| e.m10k_blocks),
+            delta_m10k,
+            baseline_memory_bits: b.and_then(|e| e.memory_bits),
+            candidate_memory_bits: c.and_then(|e| e.memory_bits),
+            delta_memory_bits,
+        });
+    }
+
+    ram_entries.sort_by(|a, b| {
+        b.delta_m10k
+            .unsigned_abs()
+            .cmp(&a.delta_m10k.unsigned_abs())
+            .then_with(|| {
+                b.delta_memory_bits
+                    .unwrap_or(0)
+                    .unsigned_abs()
+                    .cmp(&a.delta_memory_bits.unwrap_or(0).unsigned_abs())
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    let entries_total = ram_entries.len();
+    let max_ram_diffs = input.max_ram_diffs.unwrap_or(DEFAULT_MAX_RAM_DIFFS);
+    ram_entries.truncate(max_ram_diffs);
+    let entries_truncated = entries_total > ram_entries.len();
+
+    let ram_diffs = RamCompare {
+        added_count,
+        removed_count,
+        changed_count,
+        unchanged_count,
+        net_m10k_delta,
+        net_memory_bits_delta,
+        entries: ram_entries,
+        entries_total,
+        entries_truncated,
+    };
+
+    let new_critical_warnings: Vec<String> =
+        cand_crit.difference(&base_crit).take(20).cloned().collect();
+    let resolved_critical_warnings_count = base_crit.difference(&cand_crit).count();
+    let new_sdc_warnings: Vec<String> = cand_sdc.difference(&base_sdc).take(20).cloned().collect();
+    let resolved_sdc_warnings_count = base_sdc.difference(&cand_sdc).count();
+
+    let warnings = WarningCompare {
+        critical_baseline: base_crit.len(),
+        critical_candidate: cand_crit.len(),
+        critical_delta: diff_count(base_crit.len(), cand_crit.len()),
+        sdc_baseline: base_sdc.len(),
+        sdc_candidate: cand_sdc.len(),
+        sdc_delta: diff_count(base_sdc.len(), cand_sdc.len()),
+        new_critical_warnings,
+        resolved_critical_warnings_count,
+        new_sdc_warnings,
+        resolved_sdc_warnings_count,
+    };
+
+    let mut highlights = Vec::new();
+    if let (Some(b), Some(c), Some(d)) = (
+        resources.m10k.baseline,
+        resources.m10k.candidate,
+        resources.m10k.delta,
+    ) {
+        let total = resources.m10k.total.unwrap_or(POCKET_MAX_M10K_BLOCKS);
+        highlights.push(format!(
+            "M10K: {} ({b} -> {c} / {total})",
+            fmt_signed_i64(d)
+        ));
+    }
+    if let (Some(b), Some(c), Some(d)) = (
+        resources.alms.baseline,
+        resources.alms.candidate,
+        resources.alms.delta,
+    ) {
+        let total = resources.alms.total.unwrap_or(POCKET_MAX_ALMS);
+        highlights.push(format!(
+            "ALMs: {} ({b} -> {c} / {total})",
+            fmt_signed_i64(d)
+        ));
+    }
+    if let (Some(b), Some(c), Some(d)) = (
+        resources.dsp.baseline,
+        resources.dsp.candidate,
+        resources.dsp.delta,
+    ) && d != 0
+    {
+        let total = resources.dsp.total.unwrap_or(POCKET_MAX_DSP);
+        highlights.push(format!("DSP: {} ({b} -> {c} / {total})", fmt_signed_i64(d)));
+    }
+    if let (Some(b), Some(c), Some(d)) = (
+        timing.worst_setup.baseline_ns,
+        timing.worst_setup.candidate_ns,
+        timing.worst_setup.delta_ns,
+    ) {
+        highlights.push(format!(
+            "Worst setup slack: {} ({b:.3} -> {c:.3} ns)",
+            fmt_signed_ns(d)
+        ));
+    }
+    if let (Some(b), Some(c), Some(d)) = (
+        timing.worst_hold.baseline_ns,
+        timing.worst_hold.candidate_ns,
+        timing.worst_hold.delta_ns,
+    ) && (d != 0.0 || c < 0.0)
+    {
+        highlights.push(format!(
+            "Worst hold slack: {} ({b:.3} -> {c:.3} ns)",
+            fmt_signed_ns(d)
+        ));
+    }
+    if timing.baseline_timing_met != timing.candidate_timing_met {
+        highlights.push(format!(
+            "Timing closure changed: {} -> {}",
+            if timing.baseline_timing_met {
+                "MET"
+            } else {
+                "FAILED"
+            },
+            if timing.candidate_timing_met {
+                "MET"
+            } else {
+                "FAILED"
+            }
+        ));
+    }
+    if added_count > 0 || removed_count > 0 || changed_count > 0 {
+        let mut msg = format!(
+            "RAM changes: +{added_count} added, {removed_count} removed, {changed_count} changed"
+        );
+        if let Some(top) = ram_diffs.entries.first() {
+            msg.push_str(&format!(
+                " (top: {} {} M10K)",
+                top.name,
+                fmt_signed_i64(top.delta_m10k)
+            ));
+        }
+        highlights.push(msg);
+    }
+
+    Ok(QuartusCompareSummary {
+        baseline_files: base.files_parsed,
+        candidate_files: cand.files_parsed,
+        resources,
+        timing,
+        ram_diffs,
+        warnings,
+        highlights,
+    })
 }

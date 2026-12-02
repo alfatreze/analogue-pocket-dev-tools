@@ -697,6 +697,7 @@ export type McpServerStatus = {
   request_count: number;
   discovery_file: string;
   last_error: string | null;
+  macos_folder_permissions?: boolean;
   recent_requests: McpRequestLog[];
   tools: McpToolInfo[];
   resources: McpResourceInfo[];

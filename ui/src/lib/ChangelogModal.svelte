@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { Badge, Button, Icon, Modal } from '@ui';
   import { errorMessage } from './backend';
+  import { parseReleaseNotes } from './releaseNotes';
   import { appUpdateHistory } from './tau-api';
   import type {
     AppReleaseHistoryEntry,
@@ -16,12 +17,6 @@
   export let onInstall: () => void;
   export let onOpenExternal: (url: string) => void;
   export let onClose: () => void;
-
-  type InlineToken = { kind: 'text' | 'code' | 'bold'; text: string };
-  type NoteBlock =
-    | { kind: 'heading'; text: string }
-    | { kind: 'bullet'; tokens: InlineToken[] }
-    | { kind: 'paragraph'; tokens: InlineToken[] };
 
   let loading = true;
   let error = '';
@@ -42,49 +37,6 @@
   onMount(() => {
     void loadHistory(false);
   });
-
-  function tokenizeInline(line: string): InlineToken[] {
-    const out: InlineToken[] = [];
-    const pattern = /(`[^`]+`|\*\*[^*]+\*\*)/g;
-    let lastIndex = 0;
-    for (const match of line.matchAll(pattern)) {
-      const idx = match.index ?? 0;
-      if (idx > lastIndex) {
-        out.push({ kind: 'text', text: line.slice(lastIndex, idx) });
-      }
-      const raw = match[0];
-      if (raw.startsWith('`') && raw.endsWith('`')) {
-        out.push({ kind: 'code', text: raw.slice(1, -1) });
-      } else if (raw.startsWith('**') && raw.endsWith('**')) {
-        out.push({ kind: 'bold', text: raw.slice(2, -2) });
-      }
-      lastIndex = idx + raw.length;
-    }
-    if (lastIndex < line.length) {
-      out.push({ kind: 'text', text: line.slice(lastIndex) });
-    }
-    return out.length ? out : [{ kind: 'text', text: line }];
-  }
-
-  function parseNotes(raw: string): NoteBlock[] {
-    const blocks: NoteBlock[] = [];
-    for (const rawLine of raw.split('\n')) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const heading = line.match(/^#{1,6}\s+(.+)$/);
-      if (heading) {
-        blocks.push({ kind: 'heading', text: heading[1].trim() });
-        continue;
-      }
-      const bullet = line.match(/^[-*]\s+(.+)$/);
-      if (bullet) {
-        blocks.push({ kind: 'bullet', tokens: tokenizeInline(bullet[1].trim()) });
-        continue;
-      }
-      blocks.push({ kind: 'paragraph', tokens: tokenizeInline(line) });
-    }
-    return blocks;
-  }
 
   function formatDate(iso: string): string {
     if (!iso) return '';
@@ -155,7 +107,7 @@
       <div class="cl-list">
         {#each entries as entry (entry.tag_name)}
           <article class="cl-card" class:is-current={entry.is_current}>
-            <header class="cl-card-head">
+            <div class="cl-card-head">
               <div class="cl-card-title">
                 <strong>v{entry.version}</strong>
                 {#if entry.title && entry.title !== entry.tag_name}
@@ -190,11 +142,11 @@
                   </Button>
                 {/if}
               </div>
-            </header>
+            </div>
 
             {#if entry.notes.trim()}
               <div class="cl-notes">
-                {#each parseNotes(entry.notes) as block}
+                {#each parseReleaseNotes(entry.notes).blocks as block}
                   {#if block.kind === 'heading'}
                     <h4>{block.text}</h4>
                   {:else if block.kind === 'bullet'}
@@ -262,7 +214,7 @@
   .cl-title-text{font-size:12.5px;color:var(--text-secondary)}
   .cl-card-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
   .cl-date{font-size:11.5px;color:var(--text-secondary)}
-  .cl-notes{display:grid;gap:5px;font-size:12.5px;line-height:1.45;color:var(--text-primary)}
+  .cl-notes{display:grid;gap:5px;font-size:12.5px;line-height:1.45;color:var(--text)}
   .cl-notes h4{margin:4px 0 0;font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--text-secondary)}
   .cl-notes p{margin:0}
   .cl-bullet{display:flex;align-items:flex-start;gap:7px}

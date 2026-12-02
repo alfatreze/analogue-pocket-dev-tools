@@ -11,6 +11,7 @@
   import McpServerView from './lib/McpServerView.svelte';
   import AppToasts from './lib/AppToasts.svelte';
   import ChangelogModal from './lib/ChangelogModal.svelte';
+  import UpdatePopover from './lib/UpdatePopover.svelte';
   import { packageEditorDirty } from './lib/packageEditorStore';
   import { errorMessage } from './lib/backend';
   import { refreshCores } from './lib/coresStore';
@@ -53,6 +54,7 @@
   let updateProgress: AppUpdateProgress | null = null;
   let showUpdatePanel = false;
   let showChangelogModal = false;
+  let updateTriggerEl: HTMLButtonElement | undefined;
   let updateBusy = false;
   let updateError = '';
   let updateNote = '';
@@ -118,9 +120,7 @@
     try {
       const res = await appUpdateCheck();
       updateStatus = res;
-      updateNote = res.update_available && res.latest_version
-        ? `Update v${res.latest_version} is ready.`
-        : `Up to date (v${res.current_version}).`;
+      updateNote = res.update_available ? '' : `Up to date (v${res.current_version}).`;
     } catch (e) {
       updateError = errorMessage(e);
     } finally {
@@ -301,12 +301,19 @@
     </nav>
 
     <div class="sb-foot">
-      <Button variant="ghost" size="sm" on:click={() => (showUpdatePanel = !showUpdatePanel)}>
+      <Button
+        bind:el={updateTriggerEl}
+        variant="ghost"
+        size="sm"
+        className="upd-trigger"
+        ariaExpanded={showUpdatePanel}
+        on:click={() => (showUpdatePanel = !showUpdatePanel)}
+      >
         {#if updateStatus?.update_available}
           <span class="upd-dot" aria-hidden="true"></span>
           Update v{updateStatus.latest_version}
         {:else}
-          v{updateStatus?.current_version ?? '0.2.2'} · Updates
+          v{updateStatus?.current_version ?? '0.2.3'} · Updates
         {/if}
       </Button>
       <Button variant="ghost" size="sm" on:click={() => toggleBackground(!runInBackground)}>
@@ -317,83 +324,24 @@
       </Button>
     </div>
 
-    {#if showUpdatePanel}
-      <div class="switcher-backdrop" role="presentation" on:click={() => (showUpdatePanel = false)}></div>
-      <div class="update-panel" role="dialog" aria-label="App updates">
-        <div class="upd-head">
-          <strong>App Updates</strong>
-          <small>Installed v{updateStatus?.current_version ?? '0.2.2'}</small>
-        </div>
-
-        {#if updateStatus?.update_available && updateStatus.latest_version}
-          <p class="upd-summary">
-            Version <strong>v{updateStatus.latest_version}</strong> is available
-            {#if updateStatus.asset_name}
-              (<code>{updateStatus.asset_name}</code>)
-            {/if}
-            with SHA-256 verification.
-          </p>
-        {:else}
-          <p class="upd-summary">Checking GitHub Releases for newer desktop builds.</p>
-        {/if}
-
-        {#if updateStatus?.release_notes && updateStatus.update_available}
-          <pre class="upd-notes">{updateStatus.release_notes.slice(0, 420)}</pre>
-        {/if}
-
-        {#if updateProgress}
-          <div class="upd-prog">
-            <small>{updateProgress.message} ({updateProgress.percent}%)</small>
-            <div class="upd-bar" aria-hidden="true">
-              <span style={`width: ${updateProgress.percent}%`}></span>
-            </div>
-          </div>
-        {/if}
-
-        {#if updateError || updateStatus?.error}
-          <p class="role-err" role="alert">{updateError || updateStatus?.error}</p>
-        {/if}
-        {#if updateNote}
-          <p class="upd-note" role="status">{updateNote}</p>
-        {/if}
-
-        <label class="role-chk">
-          <input
-            type="checkbox"
-            checked={updateStatus?.auto_check ?? true}
-            on:change={(e) => toggleAppAutoUpdate((e.currentTarget as HTMLInputElement).checked)}
-          />
-          <span>Auto-check on launch</span>
-        </label>
-
-        <div class="upd-actions">
-          {#if updateStatus?.update_available}
-            <Button variant="primary" size="xs" disabled={updateBusy} on:click={installAppUpdate}>
-              {updateStatus.can_install_in_place ? 'Update & Restart' : 'Download Installer'}
-            </Button>
-          {/if}
-          <Button variant="ghost" size="xs" disabled={updateBusy} on:click={checkAppUpdates}>
-            {updateBusy ? 'Checking…' : 'Check Now'}
-          </Button>
-          <Button
-            variant="ghost"
-            size="xs"
-            on:click={() => {
-              showUpdatePanel = false;
-              showChangelogModal = true;
-            }}
-          >
-            <Icon name="clock-counter-clockwise" size={13} />
-            Changelog
-          </Button>
-          {#if updateStatus?.release_url}
-            <Button variant="ghost" size="xs" on:click={() => updateStatus?.release_url && openExternalUrl(updateStatus.release_url)}>
-              GitHub
-            </Button>
-          {/if}
-        </div>
-      </div>
-    {/if}
+    <UpdatePopover
+      open={showUpdatePanel}
+      anchorEl={updateTriggerEl}
+      {updateStatus}
+      {updateProgress}
+      {updateBusy}
+      {updateError}
+      {updateNote}
+      onInstall={installAppUpdate}
+      onCheck={checkAppUpdates}
+      onToggleAutoCheck={toggleAppAutoUpdate}
+      onOpenChangelog={() => {
+        showUpdatePanel = false;
+        showChangelogModal = true;
+      }}
+      onOpenExternal={(url) => openExternalUrl(url)}
+      onClose={() => (showUpdatePanel = false)}
+    />
   </aside>
 
   <div class="content">
@@ -421,7 +369,7 @@
 
 {#if showChangelogModal}
   <ChangelogModal
-    currentVersion={updateStatus?.current_version ?? '0.2.2'}
+    currentVersion={updateStatus?.current_version ?? '0.2.3'}
     {updateStatus}
     {updateProgress}
     {updateBusy}
@@ -442,13 +390,5 @@
   .role-chk{display:flex;gap:6px;align-items:flex-start;font-size:11.5px;color:var(--text-secondary);line-height:1.35;cursor:pointer}
   .role-err{margin:0;font-size:11.5px;color:var(--danger-text)}
   .upd-dot{display:inline-block;width:7px;height:7px;border-radius:999px;background:var(--accent-solid);margin-right:6px;vertical-align:middle}
-  .update-panel{position:fixed;left:12px;bottom:56px;width:min(336px,calc(100vw - 24px));z-index:40;background:var(--bg-card);border:1px solid var(--border);border-radius:10px;box-shadow:0 10px 28px var(--shadow);padding:14px;display:grid;gap:10px}
-  .upd-head{display:flex;justify-content:space-between;align-items:baseline;gap:8px;font-size:13px}
-  .upd-head small,.upd-summary,.upd-prog small{color:var(--text-secondary);font-size:12px;margin:0;line-height:1.4}
-  .upd-notes{margin:0;max-height:110px;overflow:auto;padding:8px;border-radius:6px;background:var(--bg-subtle);border:1px solid var(--border-subtle);font-size:11.5px;white-space:pre-wrap;color:var(--text-secondary)}
-  .upd-prog{display:grid;gap:5px}
-  .upd-bar{height:5px;border-radius:999px;background:var(--bg-subtle);overflow:hidden}
-  .upd-bar span{display:block;height:100%;background:var(--accent-solid);transition:width .18s ease}
-  .upd-note{margin:0;font-size:11.5px;color:var(--accent)}
-  .upd-actions{display:flex;gap:6px;flex-wrap:wrap}
+  .sb-foot :global(.upd-trigger){anchor-name:--upd-trigger}
 </style>

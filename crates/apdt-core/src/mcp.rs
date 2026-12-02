@@ -13,7 +13,7 @@ use crate::{
     image_convert::{self, ImageSlot},
     inspect_card, menu_symptoms, openfpga_submit,
     package_editor::{self, PackagePatch, ScaffoldSpec},
-    quartus_report::{self, QuartusReportInput},
+    quartus_report::{self, QuartusCompareInput, QuartusReportInput},
     skill_kb::{self, LearningDraft, LearningKind},
     taud, tpg,
 };
@@ -97,6 +97,46 @@ fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, TauError> {
                 format!("missing required string '{key}'"),
             )
         })
+}
+
+fn opt_bool(args: &Value, key: &str) -> Option<bool> {
+    args.get(key).and_then(Value::as_bool)
+}
+
+fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>, TauError> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let n = val.as_u64().ok_or_else(|| {
+        TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("'{key}' must be a non-negative integer"),
+        )
+    })?;
+    Ok(Some(n as usize))
+}
+
+fn parse_quartus_report_input(args: &Value) -> Result<QuartusReportInput, TauError> {
+    if let Some(dir) = args.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(QuartusReportInput {
+            dir: Some(dir.to_string()),
+            ..Default::default()
+        });
+    }
+    Ok(QuartusReportInput {
+        dir: opt_str(args, "dir").map(str::to_string),
+        map_rpt: opt_str(args, "map_rpt").map(str::to_string),
+        fit_rpt: opt_str(args, "fit_rpt").map(str::to_string),
+        sta_rpt: opt_str(args, "sta_rpt").map(str::to_string),
+        summary: opt_bool(args, "summary").unwrap_or(false),
+        max_unconstrained: opt_usize(args, "max_unconstrained")?,
+        max_warnings: opt_usize(args, "max_warnings")?,
+        max_ram_blocks: opt_usize(args, "max_ram_blocks")?,
+        include_clocks: opt_bool(args, "include_clocks"),
+    })
 }
 
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -520,17 +560,56 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_quartus_report",
-            "Parse Quartus Prime .map.rpt / .fit.rpt / .sta.rpt reports for Cyclone V 5CEBA4F23C8 (ALMs, M10K, MLAB, DSP, PLLs, 4-corner setup/hold/recovery/removal/Fmax timing, unconstrained paths, and ignored SDC filter warnings).",
+            "Parse Quartus Prime .map.rpt / .fit.rpt / .sta.rpt reports for Cyclone V 5CEBA4F23C8 (ALMs, M10K, MLAB, DSP, PLLs, per-instance Fitter RAM Summary, 4-corner setup/hold/recovery/removal/Fmax timing, capped unconstrained paths, and SDC warnings). Set `summary: true` for compact output without verbose warning/unconstrained/per-clock lists.",
             json!({
                 "type": "object",
                 "properties": {
                     "dir": { "type": "string", "description": "Quartus build directory or project root (auto-searches dir and dir/output_files)." },
                     "map_rpt": { "type": "string", "description": "Explicit .map.rpt path." },
                     "fit_rpt": { "type": "string", "description": "Explicit .fit.rpt path." },
-                    "sta_rpt": { "type": "string", "description": "Explicit .sta.rpt path." }
+                    "sta_rpt": { "type": "string", "description": "Explicit .sta.rpt path." },
+                    "summary": { "type": "boolean", "description": "Compact mode (defaults to false). When true, sets max_unconstrained=0, max_warnings=0, include_clocks=false, max_ram_blocks=15 while still returning exact total counts." },
+                    "max_unconstrained": { "type": "integer", "minimum": 0, "description": "Cap on returned unconstrained_paths (defaults to 20, or 0 in summary mode). unconstrained_paths_total still reports full count." },
+                    "max_warnings": { "type": "integer", "minimum": 0, "description": "Cap on returned sdc_warnings and critical_warnings (defaults to 25, or 0 in summary mode)." },
+                    "max_ram_blocks": { "type": "integer", "minimum": 0, "description": "Cap on returned ram_blocks sorted by M10K/bits (defaults to 40, or 15 in summary mode)." },
+                    "include_clocks": { "type": "boolean", "description": "Include per-clock setup/hold/Fmax arrays inside each corner (defaults to true, or false in summary mode)." }
                 }
             }),
             ToolHints::read_only("Analyze Quartus Reports"),
+        ),
+        tool_def(
+            "pocket_quartus_compare",
+            "Compare two Quartus Prime report sets (baseline vs candidate) and diff Cyclone V resource usage (ALMs, M10K, DSP, PLLs, registers), 4-corner timing slacks, critical/SDC warnings, and per-instance Fitter RAM Summary blocks.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "baseline_dir": { "type": "string", "description": "Shorthand path to baseline Quartus directory (or dir/output_files)." },
+                    "candidate_dir": { "type": "string", "description": "Shorthand path to candidate Quartus directory (or dir/output_files)." },
+                    "baseline": {
+                        "description": "Baseline explicit report selector { dir, map_rpt, fit_rpt, sta_rpt } (or use baseline_dir for a directory path).",
+                        "type": "object",
+                        "properties": {
+                            "dir": { "type": "string" },
+                            "map_rpt": { "type": "string" },
+                            "fit_rpt": { "type": "string" },
+                            "sta_rpt": { "type": "string" }
+                        }
+                    },
+                    "candidate": {
+                        "description": "Candidate explicit report selector { dir, map_rpt, fit_rpt, sta_rpt } (or use candidate_dir for a directory path).",
+                        "type": "object",
+                        "properties": {
+                            "dir": { "type": "string" },
+                            "map_rpt": { "type": "string" },
+                            "fit_rpt": { "type": "string" },
+                            "sta_rpt": { "type": "string" }
+                        }
+                    },
+                    "max_ram_diffs": { "type": "integer", "minimum": 0, "description": "Cap on returned RAM diff entries sorted by |delta_m10k| (default 50)." },
+                    "include_unchanged_rams": { "type": "boolean", "description": "Include unchanged RAM instances in ram_diffs.entries (default false)." }
+                }
+            }),
+            ToolHints::read_only("Compare Two Quartus Fits"),
         ),
         tool_def(
             "pocket_verify_bitstream",
@@ -822,12 +901,12 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_skill_read",
-            "Read SKILL.md, INDEX.md, a KB entry by ID (e.g. KB-079), or a relative file path inside the analogue-pocket-dev skill.",
+            "Read SKILL.md, INDEX.md, a KB entry by ID (e.g. KB-079), or a relative file path inside the analogue-pocket-dev skill. Accepts `target` (or alias `path`).",
             json!({
                 "type": "object",
-                "required": ["target"],
                 "properties": {
-                    "target": { "type": "string" }
+                    "target": { "type": "string", "description": "Document path or KB ID (e.g. 'SKILL.md', 'KB-079', or 'references/json-files.md')." },
+                    "path": { "type": "string", "description": "Alias for 'target'." }
                 }
             }),
             ToolHints::read_only("Read Skill Document or KB Entry"),
@@ -1421,14 +1500,44 @@ fn call_tool_inner(
             json_tool_ok(&report)
         }
         "pocket_quartus_report" => {
-            let input = QuartusReportInput {
-                dir: opt_str(args, "dir").map(str::to_string),
-                map_rpt: opt_str(args, "map_rpt").map(str::to_string),
-                fit_rpt: opt_str(args, "fit_rpt").map(str::to_string),
-                sta_rpt: opt_str(args, "sta_rpt").map(str::to_string),
-            };
+            let input = parse_quartus_report_input(args)?;
             let summary = quartus_report::analyze(&input)?;
             json_tool_ok(&summary)
+        }
+        "pocket_quartus_compare" => {
+            let baseline = if let Some(b) = args.get("baseline").filter(|v| !v.is_null()) {
+                parse_quartus_report_input(b)?
+            } else if let Some(dir) = opt_str(args, "baseline_dir") {
+                QuartusReportInput {
+                    dir: Some(dir.to_string()),
+                    ..Default::default()
+                }
+            } else {
+                return Err(TauError::e(
+                    ErrorCode::InvalidPathReference,
+                    "missing required 'baseline' object/path or 'baseline_dir'",
+                ));
+            };
+            let candidate = if let Some(c) = args.get("candidate").filter(|v| !v.is_null()) {
+                parse_quartus_report_input(c)?
+            } else if let Some(dir) = opt_str(args, "candidate_dir") {
+                QuartusReportInput {
+                    dir: Some(dir.to_string()),
+                    ..Default::default()
+                }
+            } else {
+                return Err(TauError::e(
+                    ErrorCode::InvalidPathReference,
+                    "missing required 'candidate' object/path or 'candidate_dir'",
+                ));
+            };
+            let cmp = quartus_report::compare(&QuartusCompareInput {
+                baseline,
+                candidate,
+                max_ram_diffs: opt_usize(args, "max_ram_diffs")?,
+                include_unchanged_rams: opt_bool(args, "include_unchanged_rams").unwrap_or(false),
+            })?;
+            json_tool_ok(&cmp)
         }
         "pocket_verify_bitstream" => {
             let src_path = Path::new(req_str(args, "source_path")?);
@@ -1953,7 +2062,14 @@ fn call_tool_inner(
         }
         "pocket_skill_read" => {
             let root = resolve_skill_root(callbacks);
-            let target = req_str(args, "target")?;
+            let target = opt_str(args, "target")
+                .or_else(|| opt_str(args, "path"))
+                .ok_or_else(|| {
+                    TauError::e(
+                        ErrorCode::InvalidPathReference,
+                        "missing required string 'target' (or alias 'path')",
+                    )
+                })?;
             let (path, content) = skill_kb::read_file(&root, target)?;
             json_tool_ok(&json!({ "path": path, "content": content }))
         }
