@@ -17,7 +17,7 @@ Complete developer reference for the **`apdt`** command-line interface and the b
   - [HTTP Endpoints & Limits](#http-endpoints--limits)
   - [Origin Security, Sessions & LAN Bearer Auth](#origin-security-sessions--lan-bearer-auth)
   - [Client Configuration Matrix](#client-configuration-matrix)
-- [3. MCP Tools Reference (39 Tools)](#3-mcp-tools-reference-39-tools)
+- [3. MCP Tools Reference (42 Tools)](#3-mcp-tools-reference-42-tools)
   - [Shared Object Schemas](#shared-object-schemas)
   - [Core Building & Quartus Analysis](#core-building--quartus-analysis)
   - [Package Authoring & Linting](#package-authoring--linting)
@@ -41,7 +41,7 @@ Complete developer reference for the **`apdt`** command-line interface and the b
 ### Global Behavior, Parity & Environment Variables
 
 - **Binary:** `apdt` (Unix) / `apdt.exe` (Windows), packaged separately in release archives or built with `cargo build --release --package apdt-cli`.
-- **1:1 MCP Parity Invariant:** Every one of the **41 MCP tools** has a dedicated first-class CLI command **and** can also be invoked generically via `apdt call <tool> [<json>|--args-file <path>|-]`. Parity between `mcp::list_tools()` and the CLI is enforced automatically in CI by `cli_and_mcp_stay_in_strict_1_to_1_parity`. Run `apdt tools` (`--json`) to inspect the full live mapping.
+- **1:1 MCP Parity Invariant:** Every one of the **42 MCP tools** has a dedicated first-class CLI command **and** can also be invoked generically via `apdt call <tool> [<json>|--args-file <path>|-]`. Parity between `mcp::list_tools()` and the CLI is enforced automatically in CI by `cli_and_mcp_stay_in_strict_1_to_1_parity`. Run `apdt tools` (`--json`) to inspect the full live mapping.
 - **Exit codes:** `0` on success; `1` on validation, I/O, network, or refusal error (diagnostic written as `error: <message>` to `stderr`).
 - **`--json` flag:** Supported on all subcommands except `mcp`. Emits pretty-printed JSON to `stdout` instead of human-readable text. (`apdt call` always emits pretty JSON.)
 - **`--help` / `-h` / `help`:** Prints CLI command summary (or subcommand usage when passed after any command/subcommand, e.g. `apdt quartus-fit --help`) and exits `0`.
@@ -466,7 +466,7 @@ One-click configuration in the **MCP & Skill** tab writes the native JSON format
 
 ---
 
-## 3. MCP Tools Reference (39 Tools)
+## 3. MCP Tools Reference (42 Tools)
 
 Every tool exposes flat, strictly typed JSON Schema (`object`/`string`/`integer`/`boolean`/`array`/`enum`, with **no** `oneOf`, `const`, or union type arrays) and standard MCP `annotations`:
 
@@ -525,7 +525,7 @@ All fields optional; omitted fields stay untouched:
 | `pocket_quartus_fit_start` | **W** | *(one of `project`, `top_entity`, `update_mif`, `command`)* | `host`, `port`, `identity_file`, `local_src`, `remote_dir` (supports `~` / `~/` expansion), `project`, `revision`, `command`, `label`, `agent` (auto-detected from MCP `clientInfo` or shell env when omitted), `project_name`, `git_branch` (auto-detected from `.git/HEAD` when omitted), `skip_sync`, `extra_excludes`, `if_busy` (`"queue"` \| `"refuse"`), `virtual_pins`, `virtual_pins_except` (`string[]`, defaults to `["clk"]`, pass `["none"]` for all-virtual), `top_entity`, `seed`, `optimization_mode`, `global_assignments` (`KEY=VALUE[]`), `qsf_append_files` (local QSF fragments uploaded & placed before overrides), `verilog_files`, `sdc_files`, `sanitize_identifiers`, `update_mif`, `update_mif_target`. Syncs sources over `rsync` (guarding `--verilog`/`--sdc` uploads), reports `vm_busy` & `queued_behind` when queuing behind active work, and launches a detached `flock`-queued job on the VM. |
 | `pocket_quartus_fit_events` | **RO** | `job_id` | `host`, `port`, `identity_file`, `after` (default 0: only events with `seq` greater than this), `wait_secs` (0-55, default 0: long-poll until a new event, a terminal job or the timeout). One read-only SSH round trip per poll. Returns `{job, events[], next_after, terminal, signals, status}`; event schema and kinds under **Events and `watch`**. CLI: `quartus-fit events` (`watch` and `wait` are CLI-only loops over this tool and `pocket_quartus_fit_pull`). |
 | `pocket_quartus_fit_history` | **RO** | *(none)* | `label_prefix`, `project`, `limit` (default 20, max 500). Reads the local registry `quartus-fit-jobs.jsonl` (see below); never contacts the VM. Returns `{registry, total_recorded, count, jobs[]}`, newest first. |
-| `pocket_quartus_fit_cancel` | **W/Idem** | `job_id` | `host`, `port`, `identity_file`. Cancels exactly the named job (SIGTERM to that job's own `child.pid` and wrapper process group, plus the `canceled` marker); never lists, never touches another job, the lock or foreign processes. Same result payload as `pocket_quartus_fit_status`. `status` with `cancel: true` keeps working. CLI: `quartus-fit cancel <job-id>`. |
+| `pocket_quartus_fit_cancel` | **D** | `job_id` | `host`, `port`, `identity_file`. Cancels exactly the named job (SIGTERM to that job's own `child.pid` and wrapper process group, plus the `canceled` marker); never lists, never touches another job, the lock or foreign processes. Same result payload as `pocket_quartus_fit_status`. `status` with `cancel: true` keeps working. CLI: `quartus-fit cancel <job-id>`. |
 | `pocket_quartus_fit_status` | **RO** | *(none)* | `host`, `port`, `identity_file`, `job_id`, `tail_lines`, `cancel`, and list filters `limit` (default 20, max 200), `state`, `label_prefix`, `project`, `mine`. Checks single-job state (`queued`/`running`/`succeeded`/`failed`/`canceled`/`lost`) + `log_tail`, cancels a job, or lists recent jobs, `lock_holder`, `active_processes` (with OS owner & `apdt`/`external` attribution), `active_fits` (grouped compile phase stepper, active stage, elapsed duration per phase, `.flow.rpt` Peak Memory / Avg CPUs, Fitter sub-steps, and `fit.log` milestones), and `resources` (CPU cores/load, RAM/swap, disk usage, top folder `du` sizes). |
 | `pocket_quartus_fit_pull` | **W/Idem** | `local_out_dir` (+ `job_id` or `remote_dir`) | `host`, `port`, `identity_file`, `remote_output_subdir`, `include_rbf`, `extra_files` (`string[]` extra globs/files alongside the default `.map/.fit/.sta/.asm.rpt`, `*.summary`, `*.flow.rpt`, `*.smsg`, `*.done`), `baseline_dir`, `summary`. Searches `output_files/` → project root → newest `*.fit/map/sta.rpt` discovered recursively under `remote_dir` (depth 6), failing explicitly if 0 files match (a failed job whose record was pulled succeeds with `reports: 0`), writes `_apdt_job/` (job record + `manifest.json`), and automatically runs `quartus_report::analyze` (plus `compare` if `baseline_dir` is set). |
 | `pocket_verify_bitstream` | **RO** | `source_path` | `target_rbf_r` **or** (`card_root` + `core_id` + optional `bitstream_filename`). `source_path` accepts `.rbf`, `.rbf_r`, or `.build.json`. Compares SHA-256 (`match`, `missing`, `unreversed_raw_on_target`, `mismatch`). Rejects path traversal in `core_id` / `bitstream_filename`. |

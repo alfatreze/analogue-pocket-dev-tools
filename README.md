@@ -31,9 +31,10 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 - **Builds:** Manage build series, track versions, carry forward assets, and install builds directly to a Pocket SD card with backups and SHA-256 verification.
 - **Check:** Validate packages and installed cores on an SD card before booting on hardware, and diagnose common "not in menu" issues.
 - **Diagnostics:** Scan `/System/Logs` and `/Memories/Screenshots`, decode `TAUD1` QR / `TPG` / `pocket-testkit` pixel-grid reports, inspect `interact_persist.json`, export offline diagnostic `.zip` bundles, and mark cards as Real or Test (`.omega-role`).
-- **Quartus VM:** Dedicated monitor and configuration view for shared SSH Linux/UTM Quartus build VMs — live CPU load, memory pressure, and disk space meters with alerts, per-folder disk footprint breakdown, active Quartus process attribution (`apdt` jobs vs external users), detached `flock`-queued job cancellation, and 10s auto-refresh.
-- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **41 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
-- **Skill & KB:** Bundled, GitHub-auto-updating `analogue-pocket-dev` openFPGA skill and evidence-graded Knowledge Base (`http://127.0.0.1:41737/skill/SKILL.md`), with full-text search, trust-level filtering, and `/learn` Pull Request submission.
+- **Quartus VM:** Dedicated monitor and configuration view for shared SSH Linux/UTM Quartus build VMs — live CPU load, memory pressure, and disk space meters with alerts, per-folder disk footprint breakdown, active Quartus process attribution (`apdt` jobs vs external users), detached `flock`-queued job cancellation, per-batch item progress and `waiting on` blockers, history-based ETA (labelled `est`), job notifications (finished, error seen, queued too long, VM unreachable), and 10s auto-refresh.
+- **Menu-bar popover:** A glass popover from the tray icon shows simplified Quartus VM usage and fit progress, the MCP server status with an on/off toggle, and an update notice. The tray icon and the Dock icon carry a colored count of busy VM cores (green, blue, yellow, red by load). Optional background polling keeps both current while the popover is closed.
+- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **42 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
+- **Skill & KB:** Bundled, GitHub-auto-updating `analogue-pocket-dev` openFPGA skill and evidence-graded Knowledge Base (`http://127.0.0.1:41737/skill/SKILL.md`), with full-text search and trust-level filtering shown straight on **Browse**, a **Learn & Pull Requests** tab for `/learn` submissions, and a separate **Sync** tab for updates, the direct HTTP URL, and local skill folders.
 - **Built-in Auto-Updates:** Automatically checks GitHub Releases for new desktop versions, includes an in-app **Release History & Changelog** viewer, verifies `SHA256SUMS.txt` and bundle signatures, and updates & relaunches in-place.
 
 ## Quartus Analysis & Remote Fit Workflow
@@ -43,6 +44,7 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 - **`apdt quartus-report` / `pocket_quartus_report`:** Parses Cyclone V (`5CEBA4F23C8`) ALMs, registers, M10K blocks, MLAB bits, DSPs, PLLs, `Fitter RAM Summary` instances, 4-corner timing slacks (setup, hold, recovery, removal, Fmax), unconstrained paths, and SDC/RAM warnings grouped by message ID (suppressing benign `"Inferred ... megafunction"` and `"synthesized away"` noise by default).
 - **`apdt quartus-compare` / `pocket_quartus_compare`:** Diffs two report directories side by side (resources, registers, MLAB bits, 4-corner slacks, RAM inference messages, and per-RAM deltas with hash/prefix/Clash-renumbering normalization and `--entries` plain-text breakdown).
 - **`apdt quartus-fit` / `pocket_quartus_fit_*`:** Syncs sources via `rsync`, queues safely under `flock` alongside external Quartus processes (`--if-busy queue|refuse`), injects `--top`, `--virtual-pins`, `--seed`, `--optimization-mode`, `--set-global KEY=VALUE`, explicit `--verilog`/`--sdc`, and Clash `--sanitize-identifiers` on the VM copy, detaches cleanly (`setsid` + `nohup` + `trap '' HUP`), and pulls/compares finished reports in one command.
+- **Waiting, events and results:** `apdt quartus-fit wait|run|watch` survive SSH blips (retry with back-off, `--max-unreachable-secs`) and exit with documented codes (`0` ok, `10` failed, `11` canceled, `12` lost, `20` timeout, `30` VM unreachable, `40` not found). `events` / `watch` give a derived, append-only event stream (queued, started, phases, batch items, errors, terminal state, pulled, results with ALM/registers/M10K/DSP/slack/Fmax and baseline deltas). `pull` always writes a `_apdt_job/` record with a SHA-256 manifest, even for failed jobs. `history` reads the local job registry, and `cancel` stops exactly one named job.
 
 ## Connect AI Agents (MCP & Skill)
 
@@ -92,7 +94,7 @@ apdt decode-bin <src.bin> <dest.png> [--json]
 apdt lint <package.zip|core-dir> [--json]
 apdt quartus-report [<dir>] [--summary] [--ram-warnings] [--all-ram-warnings] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
 apdt quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]
-apdt quartus-fit <config|start|status|cancel|wait|pull|run> ... [--json]
+apdt quartus-fit <config|start|status|history|cancel|events|watch|wait|pull|run> ... [--json]
 apdt card <list|check|install-plan|install|eject|role> ... [--json]
 apdt check-card <card-root> [--core-id id] [--only-issues] [--json]
 apdt report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]

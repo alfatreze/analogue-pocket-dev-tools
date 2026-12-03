@@ -785,7 +785,7 @@ pub fn list_tools() -> Vec<Value> {
                     "job_id": { "type": "string", "description": "Job ID returned by pocket_quartus_fit_start (required: cancel never applies to 'all' or 'mine')." }
                 }
             }),
-            ToolHints::destructive("Cancel VM Quartus Fit Job", true, true),
+            ToolHints::destructive("Cancel VM Quartus Fit Job", true, false),
         ),
         tool_def(
             "pocket_quartus_fit_events",
