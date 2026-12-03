@@ -11,6 +11,7 @@
   import QuartusView from './lib/QuartusView.svelte';
   import McpServerView from './lib/McpServerView.svelte';
   import SkillView from './lib/SkillView.svelte';
+  import SettingsView from './lib/SettingsView.svelte';
   import HelpView from './lib/HelpView.svelte';
   import AppToasts from './lib/AppToasts.svelte';
   import ChangelogModal from './lib/ChangelogModal.svelte';
@@ -40,10 +41,9 @@
     rememberRecentCard,
     setRunInBackground,
   } from './lib/tau-api';
-  import { setThemePreference, themePreference, type ThemePreference } from './lib/themeStore';
-  import type { AppUpdateProgress, AppUpdateStatus, MountedCard } from './lib/types';
+    import type { AppUpdateProgress, AppUpdateStatus, MountedCard } from './lib/types';
 
-  type Page = 'package-editor' | 'converter' | 'builds' | 'check' | 'diagnostics' | 'quartus' | 'mcp' | 'skill' | 'help';
+  type Page = 'package-editor' | 'converter' | 'builds' | 'check' | 'diagnostics' | 'quartus' | 'mcp' | 'skill' | 'settings' | 'help';
   let page: Page = 'package-editor';
   let card = '';
   let mounted: MountedCard[] = [];
@@ -73,6 +73,7 @@
     { id: 'quartus', label: 'Quartus VM', icon: 'desktop-tower' },
     { id: 'mcp', label: 'MCP Server', icon: 'cpu' },
     { id: 'skill', label: 'Skill & KB', icon: 'info' },
+    { id: 'settings', label: 'Settings', icon: 'gear' },
     { id: 'help', label: 'Help', icon: 'list-bullets' },
   ];
 
@@ -214,12 +215,6 @@
     }
   }
 
-  const THEMES: ThemePreference[] = ['system', 'light', 'dark'];
-  function nextTheme() {
-    const idx = THEMES.indexOf($themePreference);
-    setThemePreference(THEMES[(idx + 1) % THEMES.length]);
-  }
-
   $: knownCards = Array.from(new Set([...mounted.map((m) => m.path), ...recent]));
 
   function onWindowBeforeUnload(e: BeforeUnloadEvent) {
@@ -356,12 +351,6 @@
           v{updateStatus?.current_version ?? '0.3.0'} · Updates
         {/if}
       </Button>
-      <Button variant="ghost" size="sm" on:click={() => toggleBackground(!runInBackground)}>
-        Background: {runInBackground ? 'On' : 'Off'}
-      </Button>
-      <Button variant="ghost" size="sm" on:click={nextTheme}>
-        Theme: {$themePreference}
-      </Button>
     </div>
 
     <UpdatePopover
@@ -405,6 +394,15 @@
       />
     {:else if page === 'skill'}
       <SkillView />
+    {:else if page === 'settings'}
+      <SettingsView
+        {runInBackground}
+        onToggleBackground={toggleBackground}
+        {updateStatus}
+        onToggleAutoCheck={toggleAppAutoUpdate}
+        onCheckUpdates={checkAppUpdates}
+        onOpenChangelog={() => (showChangelogModal = true)}
+      />
     {:else if page === 'help'}
       <HelpView openMcpServer={() => (page = 'mcp')} />
     {/if}

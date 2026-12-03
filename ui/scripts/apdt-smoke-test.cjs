@@ -39,7 +39,7 @@ const ok = (msg) => {
   await p.locator('#pe-title').waitFor({ state: 'visible' });
   ok('Package Editor loads as the initial view');
 
-  // Verify 9-item sidebar navigation, live MCP dot, Background toggle, and Card Role switcher
+  // Verify 10-item sidebar navigation, live MCP dot, and Card Role switcher
   const nav = p.getByRole('navigation', { name: 'Main' });
   const navLabels = (await nav.locator('button').allInnerTexts()).map((s) => s.trim());
   assert.deepEqual(navLabels, [
@@ -51,20 +51,24 @@ const ok = (msg) => {
     'Quartus VM',
     'MCP Server',
     'Skill & KB',
+    'Settings',
     'Help',
   ]);
   assert.ok(!navLabels.includes('Builder') && !navLabels.includes('Results'), 'Builder and Results must not appear in sidebar nav');
   await p.locator('#sidebar .nav-live-dot').waitFor({ state: 'visible' });
-  ok('Sidebar shows 9-item nav and displays live MCP dot');
+  ok('Sidebar shows 10-item nav and displays live MCP dot');
 
-  // Background On/Off toggle in sidebar footer
-  const bgBtn = p.locator('#sidebar .sb-foot').getByRole('button', { name: /^Background: / });
-  assert.equal((await bgBtn.innerText()).trim(), 'Background: On');
-  await bgBtn.click();
-  assert.equal((await bgBtn.innerText()).trim(), 'Background: Off');
-  await bgBtn.click();
-  assert.equal((await bgBtn.innerText()).trim(), 'Background: On');
-  ok('Sidebar footer Background: On/Off toggle updates cleanly');
+  // Settings page: run-in-background toggle
+  await p.locator('#sidebar nav').getByRole('button', { name: 'Settings' }).click();
+  const bgSwitch = p.locator('#settings-background').getByRole('switch', { name: 'Run in background' });
+  await bgSwitch.waitFor({ state: 'visible' });
+  assert.equal(await bgSwitch.getAttribute('aria-checked'), 'true');
+  await bgSwitch.click();
+  assert.equal(await bgSwitch.getAttribute('aria-checked'), 'false');
+  await bgSwitch.click();
+  assert.equal(await bgSwitch.getAttribute('aria-checked'), 'true');
+  ok('Settings page Run in background switch toggles cleanly');
+  await p.locator('#sidebar nav').getByRole('button', { name: 'Package Editor' }).click();
 
   // Card Role (Real Card / Test Card) inside Sidebar Card Switcher popover
   const switchBtn = p.locator('#sidebar').getByRole('button', { name: 'Switch card' });
