@@ -306,8 +306,10 @@
           <div class="ms-perm-copy">
             <div class="ms-status-ident">
               <strong>Standalone <code>apdt</code> CLI</strong>
-              <Badge tone={cliStatus.in_sync ? 'accent' : cliStatus.bundled_available ? 'warn' : 'neutral'}>
-                {#if cliStatus.in_sync}
+              <Badge tone={cliStatus.in_sync && !cliStatus.path_mismatch ? 'accent' : cliStatus.bundled_available ? 'warn' : 'neutral'}>
+                {#if cliStatus.in_sync && cliStatus.path_mismatch}
+                  PATH copy differs from app v{cliStatus.app_version}
+                {:else if cliStatus.in_sync}
                   v{cliStatus.installed_version || cliStatus.app_version} · in sync
                 {:else if cliStatus.bundled_available}
                   Out of sync (app v{cliStatus.app_version})
@@ -321,6 +323,13 @@
                 Auto-synced on launch to <code>{cliStatus.primary_path}</code>.
               {:else}
                 Synced automatically to user PATH on launch.
+              {/if}
+              {#if cliStatus.path_mismatch}
+                <strong>Mismatch:</strong>
+                {#each cliStatus.path_copies.filter((c) => !c.matches_bundled) as c (c.path)}
+                  <code>{c.path}</code>{c.first ? ' (first on PATH)' : ''}{c.version ? ` v${c.version}` : ''}{' '}
+                {/each}
+                differs from the bundled CLI. Use Sync CLI, then restart running <code>apdt mcp</code> servers.
               {/if}
             </span>
           </div>

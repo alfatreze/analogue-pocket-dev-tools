@@ -2,7 +2,7 @@
 
 Cross-platform desktop app, `apdt` CLI, and built-in MCP server for authoring, testing, debugging, building, and publishing **Analogue Pocket** openFPGA cores.
 
-> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **39 MCP tools** in strict 1:1 CLI parity.
+> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **41 MCP tools** in strict 1:1 CLI parity.
 
 ## Download & Install
 
@@ -11,6 +11,7 @@ Pre-built installers and standalone CLI binaries are available on [GitHub Releas
 - **Desktop App:** `.dmg` (macOS Apple Silicon & Intel), `.msi` / `-setup.exe` (Windows x64), `.AppImage` / `.deb` (Linux x64)
 - **CLI & MCP (`apdt`):** `apdt-macos-arm64.tar.gz`, `apdt-macos-x64.tar.gz`, `apdt-windows-x64.zip`, `apdt-linux-x64.tar.gz` — extract `apdt` (or `apdt.exe`) onto your `PATH`
 - **Build from source:** `cargo build --release --package apdt-cli` (outputs `target/release/apdt`)
+- **Install your own build everywhere:** `scripts/install-local.sh` builds release `apdt`, installs it into every location the app keeps in sync (`~/.cargo/bin`, `~/.local/bin`, `/usr/local/bin` if present) plus any other `apdt` on `PATH`, prints `which -a apdt` with each copy's `--version`, and exits non-zero (3) if any copy on `PATH` differs from the new build. Restart running `apdt mcp` servers afterwards.
 
 ### macOS First Launch
 
@@ -31,7 +32,7 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 - **Check:** Validate packages and installed cores on an SD card before booting on hardware, and diagnose common "not in menu" issues.
 - **Diagnostics:** Scan `/System/Logs` and `/Memories/Screenshots`, decode `TAUD1` QR / `TPG` / `pocket-testkit` pixel-grid reports, inspect `interact_persist.json`, export offline diagnostic `.zip` bundles, and mark cards as Real or Test (`.omega-role`).
 - **Quartus VM:** Dedicated monitor and configuration view for shared SSH Linux/UTM Quartus build VMs — live CPU load, memory pressure, and disk space meters with alerts, per-folder disk footprint breakdown, active Quartus process attribution (`apdt` jobs vs external users), detached `flock`-queued job cancellation, and 10s auto-refresh.
-- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **39 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
+- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **41 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
 - **Skill & KB:** Bundled, GitHub-auto-updating `analogue-pocket-dev` openFPGA skill and evidence-graded Knowledge Base (`http://127.0.0.1:41737/skill/SKILL.md`), with full-text search, trust-level filtering, and `/learn` Pull Request submission.
 - **Built-in Auto-Updates:** Automatically checks GitHub Releases for new desktop versions, includes an in-app **Release History & Changelog** viewer, verifies `SHA256SUMS.txt` and bundle signatures, and updates & relaunches in-place.
 
@@ -69,7 +70,7 @@ One-click setup buttons for local MCP clients live in **MCP Server**, and one-cl
 
 Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan] [--token SECRET]`.
 
-The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **39 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
+The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **41 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
 
 ## CLI Quick Reference
 

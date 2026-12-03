@@ -1,0 +1,2 @@
+{"kind":"queued","ts":"2026-12-03T10:00:00Z","queued_behind":""}
+{"kind":"waiting_on","ts":"2026-12-03T10:00:05Z","holder_job_id":"","holder_label":"","holder_agent":"","holder_project":"","external_procs":[{"name":"quartus_fit","pid":4321,"elapsed":"01:10:00","project":"otherproj"}]}

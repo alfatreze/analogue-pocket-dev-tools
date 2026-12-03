@@ -7,13 +7,17 @@ mod check_cmds;
 mod cli_sync_cmds;
 mod device;
 mod diag_cmds;
+mod dock_badge;
 mod github_cmds;
 mod image_convert_cmds;
 mod mcp_cmds;
 mod package_editor_cmds;
+mod quartus_notify;
 mod results_cmds;
 mod role_cmds;
 mod skill_cmds;
+mod tray_badge;
+mod tray_popover;
 mod update_cmds;
 
 use apdt_core::{ErrorCode, TauError, build_series, core_install, core_state, corehub};
@@ -54,6 +58,11 @@ pub(crate) struct Prefs {
     pub skill_auto_update: bool,
     pub app_auto_update: bool,
     pub run_in_background: bool,
+    pub tray_background_poll: bool,
+    /// Opt-in desktop notifications for Quartus VM jobs (off by default).
+    pub quartus_notify: bool,
+    /// `mine` (registry) or `all` (every job on the VM).
+    pub quartus_notify_scope: String,
 }
 
 impl Default for Prefs {
@@ -70,6 +79,9 @@ impl Default for Prefs {
             skill_auto_update: true,
             app_auto_update: true,
             run_in_background: true,
+            tray_background_poll: false,
+            quartus_notify: false,
+            quartus_notify_scope: "mine".into(),
         }
     }
 }
@@ -361,10 +373,11 @@ fn ensure_or_toggle_tray(app: &tauri::AppHandle, enabled: bool) -> Result<(), Ta
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                rect,
                 ..
             } = event
             {
-                restore_main_window(tray.app_handle());
+                tray_popover::toggle(tray.app_handle(), &rect);
             }
         });
 
@@ -413,6 +426,7 @@ fn hide_to_background(app: tauri::AppHandle) -> Result<(), TauError> {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let handle = app.handle().clone();
             let prefs = read_prefs(&handle).unwrap_or_default();
@@ -426,9 +440,13 @@ fn main() {
                 };
                 let _ = mcp_cmds::start_internal(&handle, port, prefs.mcp_expose_lan);
             }
+            if prefs.run_in_background {
+                tray_popover::prepare(&handle);
+            }
             skill_cmds::seed_and_maybe_autoupdate(handle.clone());
             update_cmds::maybe_check_on_startup(handle.clone());
             cli_sync_cmds::auto_sync_on_startup();
+            quartus_notify::start(handle.clone());
             spawn_paint_watchdog(handle);
             Ok(())
         })
@@ -470,6 +488,13 @@ fn main() {
             package_editor_cmds::pkg_editor_preview_icon,
             package_editor_cmds::pkg_editor_preview_banner,
             package_editor_cmds::openfpga_prefilled_url,
+            tray_popover::tray_popover_settings_get,
+            tray_popover::tray_popover_set_background_poll,
+            tray_popover::tray_mcp_set_running,
+            tray_popover::tray_open_main,
+            tray_popover::tray_popover_hide,
+            tray_popover::tray_popover_fit,
+            tray_popover::tray_set_cores,
             mcp_cmds::mcp_server_status,
             mcp_cmds::mcp_server_start,
             mcp_cmds::mcp_server_stop,
@@ -481,6 +506,10 @@ fn main() {
             mcp_cmds::quartus_vm_config_save,
             mcp_cmds::quartus_vm_status,
             mcp_cmds::quartus_vm_cancel_job,
+            quartus_notify::quartus_notify_settings_get,
+            quartus_notify::quartus_notify_settings_set,
+            quartus_notify::quartus_notify_permission,
+            quartus_notify::quartus_notify_take_focus,
             skill_cmds::skill_overview,
             skill_cmds::skill_read_doc,
             skill_cmds::skill_search,

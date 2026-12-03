@@ -85,6 +85,26 @@
         await listen<AppUpdateProgress>('app-update-progress', (ev) => {
           updateProgress = ev.payload;
         }),
+        await listen<boolean>('mcp-state-changed', (ev) => {
+          mcpRunning = Boolean(ev.payload);
+        }),
+        await listen<string>('tray-navigate', (ev) => {
+          if (ev.payload === 'updates') {
+            showUpdatePanel = true;
+            void checkAppUpdates();
+          } else if (ev.payload === 'quartus' || ev.payload === 'mcp') {
+            page = ev.payload;
+          }
+        }),
+        // A Quartus job notification fired: the next time the user brings the window forward, open the Quartus view
+        // (it takes the pending job id and highlights it in the Jobs tab).
+        await listen<string>('quartus-job-notified', () => {
+          const onFocus = () => {
+            window.removeEventListener('focus', onFocus);
+            page = 'quartus';
+          };
+          window.addEventListener('focus', onFocus);
+        }),
         await listen('app-update-check-requested', () => {
           showUpdatePanel = true;
           void checkAppUpdates();

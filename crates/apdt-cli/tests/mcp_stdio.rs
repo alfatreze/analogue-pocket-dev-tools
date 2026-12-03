@@ -110,12 +110,19 @@ fn apdt_mcp_stdio_roundtrip_serves_json_rpc_frames_and_exits_cleanly() {
         frames[0]["result"]["serverInfo"]["name"],
         "analogue-pocket-dev-tools"
     );
+    let server_version = frames[0]["result"]["serverInfo"]["version"]
+        .as_str()
+        .expect("serverInfo.version");
+    assert!(
+        server_version.starts_with(env!("CARGO_PKG_VERSION")) && server_version.contains('+'),
+        "serverInfo.version must carry the commit: {server_version}"
+    );
 
     assert_eq!(frames[1]["id"], 2);
     let tools = frames[1]["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 39);
+    assert_eq!(tools.len(), 42);
     assert!(
         tools
             .iter()

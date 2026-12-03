@@ -1,0 +1,2 @@
+; Seed ; 1 ; 1 ;
+; Optimization Technique ; Speed ; Balanced ;

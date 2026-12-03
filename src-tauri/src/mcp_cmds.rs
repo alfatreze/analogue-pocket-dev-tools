@@ -501,9 +501,17 @@ pub fn quartus_vm_config_save(input: QuartusVmSaveArgs) -> Result<VmConfigResult
 }
 
 #[tauri::command(async)]
-pub fn quartus_vm_status() -> Result<FitStatusResult, TauError> {
+pub fn quartus_vm_status() -> Result<serde_json::Value, TauError> {
     let cfg_dir = quartus_fit::resolve_default_config_dir();
-    quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &FitStatusInput::default())
+    let res = quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &FitStatusInput::default())?;
+    apdt_core::quartus_registry::record_status(&cfg_dir, &res);
+    // Additive keys only (`eta_by_job`, each labelled `est`), same as the MCP status tool.
+    let mut out = serde_json::to_value(&res).map_err(|e| TauError {
+        code: apdt_core::ErrorCode::Json,
+        message: e.to_string(),
+    })?;
+    apdt_core::quartus_registry::annotate_status_json(&cfg_dir, &res, &mut out);
+    Ok(out)
 }
 
 #[tauri::command(async)]

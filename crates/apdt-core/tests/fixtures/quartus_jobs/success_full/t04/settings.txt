@@ -1,0 +1,3 @@
+; Seed ; 7 ; 1 ;
+; Optimization Technique ; Speed ; Balanced ;
+; Device ; 5CEBA4F23C8 ;  ;

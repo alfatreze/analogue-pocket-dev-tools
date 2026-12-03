@@ -1,0 +1,3 @@
+{"kind":"queued","ts":"2026-12-03T10:00:00Z","queued_behind":""}
+{"kind":"started","ts":"2026-12-03T10:00:02Z","queue_wait_secs":2}
+{"kind":"finished","ts":"2026-12-03T10:10:00Z","state":"succeeded","exit_code":0}

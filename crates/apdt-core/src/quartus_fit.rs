@@ -8,6 +8,7 @@ use crate::{
     },
     tcc_guard,
 };
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -92,7 +93,43 @@ pub trait SshTransport {
         include_rbf: bool,
         extra_files: &[String],
     ) -> Result<Vec<String>, TauError>;
+    /// Copies the job record (`fit.log`, `meta.env`, `run.sh`, `exit_code`, and
+    /// `waiting_on` / `events.ndjson` when present) from `remote_job_dir` into
+    /// `local_dir`. Missing files are skipped. Default: nothing to copy.
+    fn pull_job_record(
+        &self,
+        _conn: &SshConn,
+        _remote_job_dir: &str,
+        _local_dir: &Path,
+    ) -> Result<(), TauError> {
+        Ok(())
+    }
 }
+
+/// Report/summary globs every default pull fetches (relative to the output dir).
+pub const DEFAULT_PULL_PATTERNS: &[&str] = &[
+    "*.map.rpt",
+    "*.fit.rpt",
+    "*.sta.rpt",
+    "*.asm.rpt",
+    "*.summary",
+    "*.flow.rpt",
+    "*.smsg",
+    "*.done",
+];
+
+/// Job-record files copied into `<out>/_apdt_job/` by `pull`.
+pub const JOB_RECORD_FILES: &[&str] = &[
+    "fit.log",
+    "meta.env",
+    "run.sh",
+    "exit_code",
+    "waiting_on",
+    "events.ndjson",
+];
+
+/// Local sub-directory (inside the pull output dir) holding the job record + manifest.
+pub const JOB_RECORD_DIR: &str = "_apdt_job";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemSshTransport;
@@ -145,8 +182,21 @@ fn collect_pulled_files_rec(dir: &Path, out: &mut Vec<String>) {
             let p = entry.path();
             if p.is_file() {
                 out.push(p.to_string_lossy().into_owned());
-            } else if p.is_dir() {
+            } else if p.is_dir() && entry.file_name() != JOB_RECORD_DIR {
                 collect_pulled_files_rec(&p, out);
+            }
+        }
+    }
+}
+
+fn collect_all_files_rec(dir: &Path, out: &mut Vec<PathBuf>) {
+    if let Ok(rd) = fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                out.push(p);
+            } else if p.is_dir() {
+                collect_all_files_rec(&p, out);
             }
         }
     }
@@ -302,15 +352,10 @@ impl SshTransport for SystemSshTransport {
         let remote_clean = remote_output_dir.trim_end_matches('/');
         let src_arg = format!("{}:{remote_clean}/", conn.host);
         let mut cmd = Command::new("rsync");
-        cmd.args([
-            "-avz",
-            "-e",
-            &rsh,
-            "--include=*.map.rpt",
-            "--include=*.fit.rpt",
-            "--include=*.sta.rpt",
-            "--include=*.asm.rpt",
-        ]);
+        cmd.args(["-avz", "-e", &rsh]);
+        for pat in DEFAULT_PULL_PATTERNS {
+            cmd.arg(format!("--include={pat}"));
+        }
         if include_rbf {
             cmd.arg("--include=*.rbf");
         }
@@ -341,12 +386,10 @@ impl SshTransport for SystemSshTransport {
         let rsync_ok = cmd.output().is_ok_and(|o| o.status.success());
         if !rsync_ok {
             // Fallback to scp per pattern in case rsync is absent on the guest VM.
-            let mut patterns = vec![
-                "*.map.rpt".to_string(),
-                "*.fit.rpt".to_string(),
-                "*.sta.rpt".to_string(),
-                "*.asm.rpt".to_string(),
-            ];
+            let mut patterns: Vec<String> = DEFAULT_PULL_PATTERNS
+                .iter()
+                .map(|p| (*p).to_string())
+                .collect();
             if include_rbf {
                 patterns.push("*.rbf".to_string());
             }
@@ -362,6 +405,37 @@ impl SshTransport for SystemSshTransport {
             }
         }
         Ok(collect_pulled_files(local_out_dir))
+    }
+
+    fn pull_job_record(
+        &self,
+        conn: &SshConn,
+        remote_job_dir: &str,
+        local_dir: &Path,
+    ) -> Result<(), TauError> {
+        fs::create_dir_all(local_dir)?;
+        let rsh = build_rsh_cmd(conn);
+        let remote_clean = remote_job_dir.trim_end_matches('/');
+        let mut cmd = Command::new("rsync");
+        cmd.args(["-az", "-e", &rsh]);
+        for f in JOB_RECORD_FILES {
+            cmd.arg(format!("--include={f}"));
+        }
+        cmd.args(["--exclude=*"])
+            .arg(format!("{}:{remote_clean}/", conn.host))
+            .arg(local_dir.as_os_str());
+        if cmd.output().is_ok_and(|o| o.status.success()) {
+            return Ok(());
+        }
+        for f in JOB_RECORD_FILES {
+            let mut scp = Command::new("scp");
+            push_ssh_args(&mut scp, conn, "-P");
+            let _ = scp
+                .arg(format!("{}:{remote_clean}/{f}", conn.host))
+                .arg(local_dir.as_os_str())
+                .output();
+        }
+        Ok(())
     }
 }
 
@@ -808,7 +882,7 @@ pub struct VmConfigResult {
     pub probe: Option<VmProbeResult>,
 }
 
-fn conn_from_cfg_and_overrides(
+pub(crate) fn conn_from_cfg_and_overrides(
     cfg: &QuartusVmConfig,
     host_override: Option<&str>,
     port_override: Option<u16>,
@@ -1076,7 +1150,7 @@ fn next_job_id(label: &str) -> Result<String, TauError> {
     validate_job_id(&raw)
 }
 
-const QUARTUS_PROC_REGEX: &str = "[q]uartus_(sh|map|fit|sta|asm|syn|eda|cdb|pow|tan)";
+pub(crate) const QUARTUS_PROC_REGEX: &str = "[q]uartus_(sh|map|fit|sta|asm|syn|eda|cdb|pow|tan)";
 
 fn format_qsf_assignment_arg(val: &str) -> String {
     if val.chars().any(char::is_whitespace) {
@@ -1580,6 +1654,9 @@ pub fn detect_git_project_and_branch(local_src: Option<&str>) -> (Option<String>
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .or_else(|| std::env::current_dir().ok());
+    // Canonicalize so a relative path (`.`, `src`) resolves to real folder names
+    // while walking up to the repository root.
+    let start_dir = start_dir.map(|p| fs::canonicalize(&p).unwrap_or(p));
     let Some(mut cur) = start_dir else {
         return (None, None);
     };
@@ -1686,6 +1763,46 @@ pub fn render_run_script_with_meta(
     qsf_prep: &str,
     compile_cmd: &str,
 ) -> String {
+    render_run_script_full(
+        job_id,
+        remote_job_dir,
+        remote_dir,
+        project_subdir,
+        lock_file,
+        holder_file,
+        label,
+        agent,
+        project_name,
+        git_branch,
+        None,
+        quartus_bin_dir,
+        sanitize_snippet,
+        qsf_prep,
+        compile_cmd,
+    )
+}
+
+/// Like [`render_run_script_with_meta`], additionally recording the caller's
+/// requested settings (`requested_json`, compact single-line JSON) as the
+/// optional `REQ_JSON` key of `meta.env` so `pull` can write a manifest.
+#[allow(clippy::too_many_arguments)]
+pub fn render_run_script_full(
+    job_id: &str,
+    remote_job_dir: &str,
+    remote_dir: &str,
+    project_subdir: Option<&str>,
+    lock_file: &str,
+    holder_file: &str,
+    label: &str,
+    agent: Option<&str>,
+    project_name: Option<&str>,
+    git_branch: Option<&str>,
+    requested_json: Option<&str>,
+    quartus_bin_dir: Option<&str>,
+    sanitize_snippet: &str,
+    qsf_prep: &str,
+    compile_cmd: &str,
+) -> String {
     let qpath = build_quartus_path_snippet(quartus_bin_dir);
     let prep_block = if sanitize_snippet.trim().is_empty() && qsf_prep.trim().is_empty() {
         String::new()
@@ -1712,12 +1829,33 @@ pub fn render_run_script_with_meta(
          AGENT={qagent}\n\
          PROJECT_NAME={qpname}\n\
          GIT_BRANCH={qbranch}\n\
+         REQ_JSON={qreq}\n\
          OWNED_LOCK=0\n\
-         trap 'if [ \"$OWNED_LOCK\" = \"1\" ]; then rm -f \"$HOLDER_FILE\"; fi' EXIT\n\
+         FINAL_WRITTEN=0\n\
+         FAIL_REASON=''\n\
+         on_exit() {{\n\
+           RC=$?\n\
+           if [ \"$OWNED_LOCK\" = \"1\" ]; then rm -f \"$HOLDER_FILE\"; fi\n\
+           stop_waiter\n\
+           if [ \"$FINAL_WRITTEN\" != \"1\" ] && [ -d \"$JOB_DIR\" ]; then\n\
+             FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+             if [ -f \"$JOB_DIR/canceled\" ]; then\n\
+               write_meta canceled\n\
+             else\n\
+               case \"$RC\" in ''|*[!0-9]*) RC=125 ;; esac\n\
+               [ \"$RC\" -eq 0 ] && RC=125\n\
+               printf '%s\\n' \"$RC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"\n\
+               FAIL_REASON=wrapper_exit\n\
+               write_meta failed\n\
+             fi\n\
+           fi\n\
+         }}\n\
+         trap on_exit EXIT\n\
          QUEUED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
          STARTED_AT=''\n\
          FINISHED_AT=''\n\
          write_meta() {{\n\
+           case \"$1\" in succeeded|failed|canceled) FINAL_WRITTEN=1; log_finished \"$1\" ;; esac\n\
            cat > \"$JOB_DIR/meta.env.tmp\" <<EOF\n\
          JOB_ID=$JOB_ID\n\
          STATE=$1\n\
@@ -1731,23 +1869,30 @@ pub fn render_run_script_with_meta(
          STARTED_AT=$STARTED_AT\n\
          FINISHED_AT=$FINISHED_AT\n\
          WRAPPER_PID=$$\n\
+         FAIL_REASON=$FAIL_REASON\n\
+         REQ_JSON=$REQ_JSON\n\
          EOF\n\
            mv \"$JOB_DIR/meta.env.tmp\" \"$JOB_DIR/meta.env\"\n\
          }}\n\
+         {events_helpers}\n\
          mkdir -p \"$JOB_DIR\" \"$REMOTE_DIR\"\n\
          write_meta queued\n\
+         log_queued\n\
+         start_waiter\n\
          exec 9>>\"$LOCK_FILE\"\n\
          flock -x 9\n\
          while ps -eo args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' >/dev/null 2>&1; do\n\
            if [ -f \"$JOB_DIR/canceled\" ]; then break; fi\n\
            sleep 5\n\
          done\n\
+         stop_waiter\n\
          if [ -f \"$JOB_DIR/canceled\" ]; then\n\
            FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
            write_meta canceled\n\
            exit 0\n\
          fi\n\
          STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
+         log_started\n\
          OWNED_LOCK=1\n\
          echo \"$JOB_ID $LABEL $STARTED_AT $$\" > \"$HOLDER_FILE\"\n\
          write_meta running\n\
@@ -1782,7 +1927,110 @@ pub fn render_run_script_with_meta(
         qagent = shell_quote(&sanitize_meta_val(agent.unwrap_or(""))),
         qpname = shell_quote(&sanitize_meta_val(project_name.unwrap_or(""))),
         qbranch = shell_quote(&sanitize_meta_val(git_branch.unwrap_or(""))),
+        qreq = shell_quote(&requested_json.unwrap_or("").replace(['\n', '\r'], " ")),
+        events_helpers = RUN_SH_EVENT_HELPERS.replace("__QRE__", QUARTUS_PROC_REGEX),
     )
+}
+
+/// Shell helpers appended to `run.sh` (M2): `events.ndjson` lines and the
+/// `waiting_on` file. All writes land inside the job's own directory.
+const RUN_SH_EVENT_HELPERS: &str = r#"JOBS_ROOT=${JOB_DIR%/*}
+QUEUED_EPOCH=$(date -u +%s)
+FINISH_LOGGED=0
+WAITER_PID=''
+LAST_WAIT_SIG=''
+json_safe() { printf '%s' "$1" | tr -cd 'A-Za-z0-9._:/ -'; }
+log_event() { printf '%s\n' "$1" >> "$JOB_DIR/events.ndjson" 2>/dev/null || true; }
+log_queued() {
+  QB=''
+  if [ -s "$HOLDER_FILE" ]; then QB=$(awk 'NR==1{print $1}' "$HOLDER_FILE" 2>/dev/null); fi
+  log_event "{\"kind\":\"queued\",\"ts\":\"$QUEUED_AT\",\"queued_behind\":\"$(json_safe "$QB")\"}"
+}
+log_started() {
+  NOW_EPOCH=$(date -u +%s)
+  log_event "{\"kind\":\"started\",\"ts\":\"$STARTED_AT\",\"queue_wait_secs\":$((NOW_EPOCH-QUEUED_EPOCH))}"
+}
+log_finished() {
+  [ "$FINISH_LOGGED" = "1" ] && return 0
+  FINISH_LOGGED=1
+  EXC=''
+  [ -f "$JOB_DIR/exit_code" ] && EXC=$(cat "$JOB_DIR/exit_code" 2>/dev/null)
+  case "$EXC" in ''|*[!0-9]*) EXC=null ;; esac
+  log_event "{\"kind\":\"finished\",\"ts\":\"$FINISHED_AT\",\"state\":\"$1\",\"exit_code\":$EXC}"
+}
+write_waiting() {
+  WH_JOB=''; WH_LABEL=''; WH_STARTED=''; WH_AGENT=''; WH_PROJECT=''
+  if [ -s "$HOLDER_FILE" ]; then read -r WH_JOB WH_LABEL WH_STARTED _ < "$HOLDER_FILE" || true; fi
+  if [ "$WH_JOB" = "$JOB_ID" ]; then WH_JOB=''; WH_LABEL=''; WH_STARTED=''; fi
+  if [ -n "$WH_JOB" ] && [ -f "$JOBS_ROOT/$WH_JOB/meta.env" ]; then
+    WH_AGENT=$(awk -F= '/^AGENT=/{print $2; exit}' "$JOBS_ROOT/$WH_JOB/meta.env" 2>/dev/null)
+    WH_PROJECT=$(awk -F= '/^PROJECT_NAME=/{print $2; exit}' "$JOBS_ROOT/$WH_JOB/meta.env" 2>/dev/null)
+  fi
+  WH_JOB=$(json_safe "$WH_JOB"); WH_LABEL=$(json_safe "$WH_LABEL"); WH_STARTED=$(json_safe "$WH_STARTED")
+  WH_AGENT=$(json_safe "$WH_AGENT"); WH_PROJECT=$(json_safe "$WH_PROJECT")
+  WH_EXT=$(ps -eo pid=,etime=,args= 2>/dev/null | grep -E '__QRE__' | grep -v ' grep ' | head -n 8 | while read -r P ET CMD _; do
+    N=${CMD##*/}; D=$(readlink "/proc/$P/cwd" 2>/dev/null); D=${D##*/}
+    printf '%s|%s|%s|%s\n' "$(json_safe "$N")" "$P" "$ET" "$(json_safe "$D")"
+  done)
+  WH_NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  {
+    printf 'HOLDER_JOB=%s\nHOLDER_LABEL=%s\nHOLDER_STARTED=%s\nHOLDER_AGENT=%s\nHOLDER_PROJECT=%s\n' "$WH_JOB" "$WH_LABEL" "$WH_STARTED" "$WH_AGENT" "$WH_PROJECT"
+    printf '%s\n' "$WH_EXT" | awk 'NF{print "EXT=" $0}'
+    printf 'UPDATED=%s\n' "$WH_NOW"
+  } > "$JOB_DIR/waiting_on.tmp" 2>/dev/null && mv "$JOB_DIR/waiting_on.tmp" "$JOB_DIR/waiting_on"
+  SIG="$WH_JOB|$(printf '%s\n' "$WH_EXT" | awk -F'|' 'NF>=3{printf "%s:%s,", $1, $2}')"
+  if [ "$SIG" != "$LAST_WAIT_SIG" ] && [ "$SIG" != "|" ]; then
+    LAST_WAIT_SIG=$SIG
+    EXTJ=$(printf '%s\n' "$WH_EXT" | awk -F'|' 'NF>=3{printf "%s{\"name\":\"%s\",\"pid\":%s,\"elapsed\":\"%s\",\"project\":\"%s\"}", (c++?",":""), $1, $2, $3, $4}')
+    log_event "{\"kind\":\"waiting_on\",\"ts\":\"$WH_NOW\",\"holder_job_id\":\"$WH_JOB\",\"holder_label\":\"$WH_LABEL\",\"holder_agent\":\"$WH_AGENT\",\"holder_project\":\"$WH_PROJECT\",\"external_procs\":[$EXTJ]}"
+  fi
+}
+start_waiter() {
+  WRAP_PID=$$
+  ( while kill -0 "$WRAP_PID" 2>/dev/null; do write_waiting; sleep 60; done ) >/dev/null 2>&1 &
+  WAITER_PID=$!
+}
+stop_waiter() {
+  if [ -n "$WAITER_PID" ]; then
+    kill "$WAITER_PID" 2>/dev/null
+    wait "$WAITER_PID" 2>/dev/null
+    WAITER_PID=''
+    rm -f "$JOB_DIR/waiting_on" "$JOB_DIR/waiting_on.tmp"
+  fi
+}"#;
+
+/// Attempts (including the first) for the initial upload of `start`/`run`.
+pub const UPLOAD_ATTEMPTS: u32 = 4;
+/// First back-off between upload attempts; doubles each retry (5 s, 10 s, 20 s).
+pub const UPLOAD_BACKOFF_SECS: u64 = 5;
+
+/// Runs `op` (the upload), retrying transient SSH/rsync transport errors with doubling back-off.
+/// Non-transient errors (bad path, permissions) fail immediately. `sleep` is injectable for tests.
+pub fn retry_upload<T>(
+    mut op: impl FnMut() -> Result<T, TauError>,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> Result<T, TauError> {
+    let mut delay = UPLOAD_BACKOFF_SECS;
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e)
+                if attempt < UPLOAD_ATTEMPTS
+                    && crate::quartus_wait::is_transient_transport_error(&e) =>
+            {
+                sleep(std::time::Duration::from_secs(delay));
+                delay = delay.saturating_mul(2);
+                attempt += 1;
+            }
+            Err(mut e) => {
+                if attempt > 1 {
+                    e.message = format!("{} (after {attempt} upload attempts)", e.message);
+                }
+                return Err(e);
+            }
+        }
+    }
 }
 
 pub fn start_fit<T: SshTransport>(
@@ -2123,7 +2371,12 @@ pub fn start_fit<T: SshTransport>(
             cfg.sync_excludes.clone()
         };
         excludes.extend(input.extra_excludes.iter().cloned());
-        transport.rsync_upload(&conn, local_path, &remote_dir, &excludes)?;
+        // The upload is idempotent (rsync --delete to a fixed dir) and happens before any job state
+        // exists on the VM, so a transient transport error is safe to retry here.
+        retry_upload(
+            || transport.rsync_upload(&conn, local_path, &remote_dir, &excludes),
+            std::thread::sleep,
+        )?;
         synced = true;
     }
 
@@ -2208,7 +2461,26 @@ pub fn start_fit<T: SshTransport>(
         .map(str::to_string)
         .or(auto_branch);
 
-    let run_sh = render_run_script_with_meta(
+    let requested_json = serde_json::json!({
+        "project": proj_file,
+        "revision": clean_rev,
+        "top": clean_top,
+        "seed": clean_seed,
+        "optimization_mode": clean_opt_mode,
+        "set_global": clean_globals
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>(),
+        "qsf_append": input
+            .qsf_append_files
+            .iter()
+            .filter_map(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
+            .collect::<Vec<_>>(),
+        "virtual_pins": input.virtual_pins,
+    })
+    .to_string();
+
+    let run_sh = render_run_script_full(
         &job_id,
         &remote_job_dir,
         &remote_dir,
@@ -2219,6 +2491,7 @@ pub fn start_fit<T: SshTransport>(
         Some(resolved_agent.as_str()),
         resolved_project_name.as_deref(),
         resolved_git_branch.as_deref(),
+        Some(requested_json.as_str()),
         cfg.quartus_bin_dir.as_deref(),
         &sanitize_snippet,
         &prep_script,
@@ -2275,7 +2548,21 @@ pub struct FitStatusInput {
     pub job_id: Option<String>,
     pub tail_lines: Option<usize>,
     pub cancel: bool,
+    /// List mode: max recent jobs returned (default 20, max 200).
+    pub limit: Option<usize>,
+    /// List mode: keep only jobs in this state (`queued|running|succeeded|failed|canceled|lost`).
+    pub state: Option<String>,
+    /// List mode: keep only jobs whose label starts with this prefix.
+    pub label_prefix: Option<String>,
+    /// List mode: keep only jobs recorded for this project name.
+    pub project: Option<String>,
+    /// List mode: keep only jobs whose agent and project match the caller's detected values.
+    pub mine: bool,
 }
+
+/// Default / maximum number of jobs returned by the list form of `status`.
+pub const DEFAULT_STATUS_LIMIT: usize = 20;
+pub const MAX_STATUS_LIMIT: usize = 200;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2559,6 +2846,28 @@ pub struct ActiveFitSummary {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub pids: Vec<u32>,
+    /// Batch progress from opt-in `APDT_ITEM` markers (`items: 4/13`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub items_label: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub items_done: Option<u32>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub items_total: Option<u32>,
+    /// What a queued job is waiting on (holder job / external `quartus_*` process names).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub waiting_on: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -2593,6 +2902,12 @@ pub struct FitStatusResult {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub recent_jobs: Vec<FitJobSummary>,
+    /// Batch progress from opt-in `APDT_ITEM(S)` markers in `fit.log` (single-job mode).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub items: Option<crate::quartus_registry::ItemsProgress>,
 }
 
 fn shell_path_expr(p: &str) -> String {
@@ -2837,7 +3152,7 @@ pub fn format_elapsed_hms(secs: u64) -> String {
     }
 }
 
-fn canonical_phase_for_name(name: &str) -> Option<(&'static str, &'static str)> {
+pub(crate) fn canonical_phase_for_name(name: &str) -> Option<(&'static str, &'static str)> {
     let lower = name.trim().to_ascii_lowercase();
     if lower.is_empty() || lower == "total" {
         return None;
@@ -3132,6 +3447,8 @@ struct ParsedTelemetryBlock {
     ext_cwd: Option<String>,
     flow_rpt_lines: Vec<String>,
     milestone_lines: Vec<String>,
+    item_lines: Vec<String>,
+    waiting_lines: Vec<String>,
     log_tail: Vec<String>,
 }
 
@@ -3189,6 +3506,8 @@ pub fn parse_active_fits(stdout: &str) -> Vec<ActiveFitSummary> {
                 ext_cwd: None,
                 flow_rpt_lines: Vec::new(),
                 milestone_lines: Vec::new(),
+                item_lines: Vec::new(),
+                waiting_lines: Vec::new(),
                 log_tail: Vec::new(),
             });
         } else if let Some(rest) = raw.strip_prefix("FIT_EXT\t") {
@@ -3219,6 +3538,8 @@ pub fn parse_active_fits(stdout: &str) -> Vec<ActiveFitSummary> {
                     .map(str::to_string),
                 flow_rpt_lines: Vec::new(),
                 milestone_lines: Vec::new(),
+                item_lines: Vec::new(),
+                waiting_lines: Vec::new(),
                 log_tail: Vec::new(),
             });
         } else if raw == "FIT_END" {
@@ -3230,6 +3551,10 @@ pub fn parse_active_fits(stdout: &str) -> Vec<ActiveFitSummary> {
                 b.flow_rpt_lines.push(line.to_string());
             } else if let Some(line) = raw.strip_prefix("MIL\t") {
                 b.milestone_lines.push(line.to_string());
+            } else if let Some(line) = raw.strip_prefix("ITEM\t") {
+                b.item_lines.push(line.to_string());
+            } else if let Some(line) = raw.strip_prefix("WAIT\t") {
+                b.waiting_lines.push(line.to_string());
             } else if let Some(line) = raw.strip_prefix("TAIL\t") {
                 b.log_tail.push(line.to_string());
             }
@@ -3643,6 +3968,12 @@ pub fn parse_active_fits(stdout: &str) -> Vec<ActiveFitSummary> {
             });
         }
 
+        let (items, waiting_on) = matched_block.map_or((None, None), |b| {
+            (
+                crate::quartus_registry::parse_items(&b.item_lines),
+                crate::quartus_events::waiting_summary(&b.waiting_lines),
+            )
+        });
         let _key = g.key;
         out.push(ActiveFitSummary {
             source: g.source,
@@ -3671,13 +4002,17 @@ pub fn parse_active_fits(stdout: &str) -> Vec<ActiveFitSummary> {
                 .map(|b| b.log_tail.clone())
                 .unwrap_or_default(),
             pids: group_pids,
+            items_label: items.as_ref().map(crate::quartus_registry::items_label),
+            items_done: items.as_ref().map(|i| i.done),
+            items_total: items.as_ref().and_then(|i| i.total),
+            waiting_on,
         });
     }
 
     out
 }
 
-fn parse_env_kv(lines: &[&str]) -> BTreeMap<String, String> {
+pub(crate) fn parse_env_kv(lines: &[&str]) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once('=') {
@@ -3690,7 +4025,7 @@ fn parse_env_kv(lines: &[&str]) -> BTreeMap<String, String> {
     map
 }
 
-fn extract_section(stdout: &str, tag: &str) -> Vec<String> {
+pub(crate) fn extract_section(stdout: &str, tag: &str) -> Vec<String> {
     let start = format!("---APDT_{tag}_START---");
     let end = format!("---APDT_{tag}_END---");
     let mut capturing = false;
@@ -3714,6 +4049,159 @@ fn extract_section(stdout: &str, tag: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// One read-only SSH round trip for a single job: the `status` script plus optional
+/// `extras` shell (extra `---APDT_*---` sections). Returns the parsed status and raw stdout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn job_status_roundtrip<T: SshTransport>(
+    transport: &T,
+    conn: &SshConn,
+    lock_file: &str,
+    jobs_dir: &str,
+    job_id: &str,
+    tail_n: usize,
+    cancel: bool,
+    extras: &str,
+) -> Result<(FitStatusResult, String), TauError> {
+    let holder_file = format!("{lock_file}.holder");
+    let job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
+    let cancel_snippet = if cancel {
+        format!(
+            "touch {qcan}; \
+             if [ -f {qcpid} ]; then CPID=$(cat {qcpid} 2>/dev/null); [ -n \"$CPID\" ] && kill -TERM \"$CPID\" 2>/dev/null || true; fi; \
+             if [ -f {qmeta} ]; then WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null); [ -n \"$WPID\" ] && {{ kill -TERM -\"$WPID\" 2>/dev/null || kill -TERM \"$WPID\" 2>/dev/null || true; }}; fi;\n",
+            qcan = shell_quote(&format!("{job_dir}/canceled")),
+            qcpid = shell_quote(&format!("{job_dir}/child.pid")),
+            qmeta = shell_quote(&format!("{job_dir}/meta.env")),
+        )
+    } else {
+        String::new()
+    };
+
+    let script = format!(
+        "{cancel_snippet}\
+         echo '---APDT_LOCK_START---'\n\
+         if command -v flock >/dev/null 2>&1; then\n\
+           if flock -n {qlock} -c true 2>/dev/null; then echo 'LOCK_BUSY=0'; else echo 'LOCK_BUSY=1'; fi\n\
+         else echo 'LOCK_BUSY=0'; fi\n\
+         if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
+         echo '---APDT_LOCK_END---'\n\
+         echo '---APDT_PROCS_START---'\n\
+         ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+         echo '---APDT_PROCS_END---'\n\
+         echo '---APDT_META_START---'\n\
+         if [ -f {qmeta} ]; then cat {qmeta}; fi\n\
+         echo '---APDT_META_END---'\n\
+         echo '---APDT_STATUS_START---'\n\
+         if [ -f {qec} ]; then printf 'EXIT_CODE=%s\\n' \"$(cat {qec} 2>/dev/null)\"; fi\n\
+         if [ -f {qcan} ]; then echo 'CANCELED=1'; else echo 'CANCELED=0'; fi\n\
+         WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null)\n\
+         if [ -n \"$WPID\" ] && kill -0 \"$WPID\" 2>/dev/null; then echo 'ALIVE=1'; else echo 'ALIVE=0'; fi\n\
+         echo '---APDT_STATUS_END---'\n\
+         echo '---APDT_LOG_START---'\n\
+         if [ -f {qlog} ] && [ {tail_n} -gt 0 ]; then tail -n {tail_n} {qlog} | awk '{{print}}'; fi\n\
+         echo '---APDT_LOG_END---'\n\
+         echo '---APDT_ITEMS_START---'\n\
+         if [ -f {qlog} ]; then grep -E '^APDT_ITEMS? ' {qlog} 2>/dev/null | tail -n 2000; fi\n\
+         echo '---APDT_ITEMS_END---'\n\
+         {extras}",
+        qlock = shell_quote(lock_file),
+        qholder = shell_quote(&holder_file),
+        qmeta = shell_quote(&format!("{job_dir}/meta.env")),
+        qec = shell_quote(&format!("{job_dir}/exit_code")),
+        qcan = shell_quote(&format!("{job_dir}/canceled")),
+        qlog = shell_quote(&format!("{job_dir}/fit.log")),
+        extras = extras,
+    );
+
+    let out = transport.run_ssh(conn, &script)?;
+    if out.status != 0 {
+        return Err(TauError::e(
+            ErrorCode::Io,
+            format!(
+                "SSH status check failed (exit {}): {}",
+                out.status,
+                out.stderr.trim()
+            ),
+        ));
+    }
+
+    let lock_lines = extract_section(&out.stdout, "LOCK");
+    let lock_refs: Vec<&str> = lock_lines.iter().map(String::as_str).collect();
+    let lock_kv = parse_env_kv(&lock_refs);
+    let lock_busy = lock_kv.get("LOCK_BUSY").is_some_and(|v| v == "1");
+    let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
+    let external_quartus_procs: Vec<String> = extract_section(&out.stdout, "PROCS")
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
+    let vm_busy = lock_busy || !external_quartus_procs.is_empty();
+
+    let meta_lines = extract_section(&out.stdout, "META");
+    if meta_lines.is_empty() {
+        return Err(TauError::e(
+            ErrorCode::NotFound,
+            format!("fit job '{job_id}' not found on {} ({job_dir}).", conn.host),
+        ));
+    }
+    let meta_refs: Vec<&str> = meta_lines.iter().map(String::as_str).collect();
+    let meta = parse_env_kv(&meta_refs);
+
+    let st_lines = extract_section(&out.stdout, "STATUS");
+    let st_refs: Vec<&str> = st_lines.iter().map(String::as_str).collect();
+    let st = parse_env_kv(&st_refs);
+
+    let exit_code = st.get("EXIT_CODE").and_then(|s| s.parse::<i32>().ok());
+    let canceled = st.get("CANCELED").is_some_and(|v| v == "1") || cancel;
+    let alive = st.get("ALIVE").is_some_and(|v| v == "1");
+    let raw_state = meta.get("STATE").map(String::as_str).unwrap_or("unknown");
+
+    let state = if canceled {
+        "canceled".to_string()
+    } else if let Some(ec) = exit_code {
+        if ec == 0 {
+            "succeeded".to_string()
+        } else {
+            "failed".to_string()
+        }
+    } else if !alive {
+        "lost".to_string()
+    } else if matches!(raw_state, "queued" | "running") {
+        raw_state.to_string()
+    } else {
+        "running".to_string()
+    };
+
+    let log_tail = extract_section(&out.stdout, "LOG");
+
+    let result = FitStatusResult {
+        host: conn.host.clone(),
+        vm_busy,
+        lock_busy,
+        lock_holder,
+        external_quartus_procs,
+        active_processes: Vec::new(),
+        active_fits: Vec::new(),
+        resources: None,
+        job: Some(FitJobSummary {
+            job_id: job_id.to_string(),
+            state,
+            label: meta.get("LABEL").filter(|s| !s.is_empty()).cloned(),
+            agent: meta.get("AGENT").filter(|s| !s.is_empty()).cloned(),
+            project_name: meta.get("PROJECT_NAME").filter(|s| !s.is_empty()).cloned(),
+            git_branch: meta.get("GIT_BRANCH").filter(|s| !s.is_empty()).cloned(),
+            remote_dir: meta.get("REMOTE_DIR").filter(|s| !s.is_empty()).cloned(),
+            queued_at: meta.get("QUEUED_AT").filter(|s| !s.is_empty()).cloned(),
+            started_at: meta.get("STARTED_AT").filter(|s| !s.is_empty()).cloned(),
+            finished_at: meta.get("FINISHED_AT").filter(|s| !s.is_empty()).cloned(),
+            exit_code,
+        }),
+        log_tail,
+        recent_jobs: Vec::new(),
+        items: crate::quartus_registry::parse_items(&extract_section(&out.stdout, "ITEMS")),
+    };
+    Ok((result, out.stdout))
 }
 
 pub fn check_status<T: SshTransport>(
@@ -3747,132 +4235,17 @@ pub fn check_status<T: SshTransport>(
 
     if let Some(ref raw_id) = input.job_id {
         let job_id = validate_job_id(raw_id)?;
-        let job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
-        let cancel_snippet = if input.cancel {
-            format!(
-                "touch {qcan}; \
-                 if [ -f {qcpid} ]; then CPID=$(cat {qcpid} 2>/dev/null); [ -n \"$CPID\" ] && kill -TERM \"$CPID\" 2>/dev/null || true; fi; \
-                 if [ -f {qmeta} ]; then WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null); [ -n \"$WPID\" ] && {{ kill -TERM -\"$WPID\" 2>/dev/null || kill -TERM \"$WPID\" 2>/dev/null || true; }}; fi;\n",
-                qcan = shell_quote(&format!("{job_dir}/canceled")),
-                qcpid = shell_quote(&format!("{job_dir}/child.pid")),
-                qmeta = shell_quote(&format!("{job_dir}/meta.env")),
-            )
-        } else {
-            String::new()
-        };
-
-        let script = format!(
-            "{cancel_snippet}\
-             echo '---APDT_LOCK_START---'\n\
-             if command -v flock >/dev/null 2>&1; then\n\
-               if flock -n {qlock} -c true 2>/dev/null; then echo 'LOCK_BUSY=0'; else echo 'LOCK_BUSY=1'; fi\n\
-             else echo 'LOCK_BUSY=0'; fi\n\
-             if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
-             echo '---APDT_LOCK_END---'\n\
-             echo '---APDT_PROCS_START---'\n\
-             ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
-             echo '---APDT_PROCS_END---'\n\
-             echo '---APDT_META_START---'\n\
-             if [ -f {qmeta} ]; then cat {qmeta}; fi\n\
-             echo '---APDT_META_END---'\n\
-             echo '---APDT_STATUS_START---'\n\
-             if [ -f {qec} ]; then printf 'EXIT_CODE=%s\\n' \"$(cat {qec} 2>/dev/null)\"; fi\n\
-             if [ -f {qcan} ]; then echo 'CANCELED=1'; else echo 'CANCELED=0'; fi\n\
-             WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null)\n\
-             if [ -n \"$WPID\" ] && kill -0 \"$WPID\" 2>/dev/null; then echo 'ALIVE=1'; else echo 'ALIVE=0'; fi\n\
-             echo '---APDT_STATUS_END---'\n\
-             echo '---APDT_LOG_START---'\n\
-             if [ -f {qlog} ] && [ {tail_n} -gt 0 ]; then tail -n {tail_n} {qlog} | awk '{{print}}'; fi\n\
-             echo '---APDT_LOG_END---'\n",
-            qlock = shell_quote(&lock_file),
-            qholder = shell_quote(&holder_file),
-            qmeta = shell_quote(&format!("{job_dir}/meta.env")),
-            qec = shell_quote(&format!("{job_dir}/exit_code")),
-            qcan = shell_quote(&format!("{job_dir}/canceled")),
-            qlog = shell_quote(&format!("{job_dir}/fit.log")),
-        );
-
-        let out = transport.run_ssh(&conn, &script)?;
-        if out.status != 0 {
-            return Err(TauError::e(
-                ErrorCode::Io,
-                format!("SSH status check failed: {}", out.stderr.trim()),
-            ));
-        }
-
-        let lock_lines = extract_section(&out.stdout, "LOCK");
-        let lock_refs: Vec<&str> = lock_lines.iter().map(String::as_str).collect();
-        let lock_kv = parse_env_kv(&lock_refs);
-        let lock_busy = lock_kv.get("LOCK_BUSY").is_some_and(|v| v == "1");
-        let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
-        let external_quartus_procs: Vec<String> = extract_section(&out.stdout, "PROCS")
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .collect();
-        let vm_busy = lock_busy || !external_quartus_procs.is_empty();
-
-        let meta_lines = extract_section(&out.stdout, "META");
-        if meta_lines.is_empty() {
-            return Err(TauError::e(
-                ErrorCode::NotFound,
-                format!("fit job '{job_id}' not found on {} ({job_dir}).", conn.host),
-            ));
-        }
-        let meta_refs: Vec<&str> = meta_lines.iter().map(String::as_str).collect();
-        let meta = parse_env_kv(&meta_refs);
-
-        let st_lines = extract_section(&out.stdout, "STATUS");
-        let st_refs: Vec<&str> = st_lines.iter().map(String::as_str).collect();
-        let st = parse_env_kv(&st_refs);
-
-        let exit_code = st.get("EXIT_CODE").and_then(|s| s.parse::<i32>().ok());
-        let canceled = st.get("CANCELED").is_some_and(|v| v == "1") || input.cancel;
-        let alive = st.get("ALIVE").is_some_and(|v| v == "1");
-        let raw_state = meta.get("STATE").map(String::as_str).unwrap_or("unknown");
-
-        let state = if canceled {
-            "canceled".to_string()
-        } else if let Some(ec) = exit_code {
-            if ec == 0 {
-                "succeeded".to_string()
-            } else {
-                "failed".to_string()
-            }
-        } else if !alive {
-            "lost".to_string()
-        } else if matches!(raw_state, "queued" | "running") {
-            raw_state.to_string()
-        } else {
-            "running".to_string()
-        };
-
-        let log_tail = extract_section(&out.stdout, "LOG");
-
-        return Ok(FitStatusResult {
-            host: conn.host,
-            vm_busy,
-            lock_busy,
-            lock_holder,
-            external_quartus_procs,
-            active_processes: Vec::new(),
-            active_fits: Vec::new(),
-            resources: None,
-            job: Some(FitJobSummary {
-                job_id,
-                state,
-                label: meta.get("LABEL").filter(|s| !s.is_empty()).cloned(),
-                agent: meta.get("AGENT").filter(|s| !s.is_empty()).cloned(),
-                project_name: meta.get("PROJECT_NAME").filter(|s| !s.is_empty()).cloned(),
-                git_branch: meta.get("GIT_BRANCH").filter(|s| !s.is_empty()).cloned(),
-                remote_dir: meta.get("REMOTE_DIR").filter(|s| !s.is_empty()).cloned(),
-                queued_at: meta.get("QUEUED_AT").filter(|s| !s.is_empty()).cloned(),
-                started_at: meta.get("STARTED_AT").filter(|s| !s.is_empty()).cloned(),
-                finished_at: meta.get("FINISHED_AT").filter(|s| !s.is_empty()).cloned(),
-                exit_code,
-            }),
-            log_tail,
-            recent_jobs: Vec::new(),
-        });
+        let (res, _) = job_status_roundtrip(
+            transport,
+            &conn,
+            &lock_file,
+            &jobs_dir,
+            &job_id,
+            tail_n,
+            input.cancel,
+            "",
+        )?;
+        return Ok(res);
     }
 
     let remote_base = validate_remote_path(
@@ -3881,6 +4254,54 @@ pub fn check_status<T: SshTransport>(
             .unwrap_or("/tmp/apdt-quartus-builds"),
         "remote_base_dir",
     )?;
+
+    let limit = input
+        .limit
+        .unwrap_or(DEFAULT_STATUS_LIMIT)
+        .clamp(1, MAX_STATUS_LIMIT);
+    let state_filter = input
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(ref st) = state_filter
+        && !matches!(
+            st.as_str(),
+            "queued" | "running" | "succeeded" | "failed" | "canceled" | "lost"
+        )
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!(
+                "invalid state filter '{st}' (expected queued, running, succeeded, failed, canceled or lost)."
+            ),
+        ));
+    }
+    let label_prefix = input
+        .label_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut project_filter = input
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut agent_filter: Option<String> = None;
+    if input.mine {
+        agent_filter = Some(detect_caller_agent(None));
+        if project_filter.is_none() {
+            project_filter = detect_git_project_and_branch(None).0;
+        }
+    }
+    let filtered = state_filter.is_some()
+        || label_prefix.is_some()
+        || project_filter.is_some()
+        || agent_filter.is_some();
+    // Filters are applied client-side, so scan the newest MAX jobs when any is set.
+    let scan_n = if filtered { MAX_STATUS_LIMIT } else { limit };
 
     // List recent jobs, lock state, active process owners, phase telemetry & VM resources when no job_id is given.
     let list_script = format!(
@@ -3895,7 +4316,7 @@ pub fn check_status<T: SshTransport>(
          echo '---APDT_PROCS_END---'\n\
          echo '---APDT_JOBS_START---'\n\
          if [ -d {qjobs} ]; then\n\
-           for d in $(ls -1t {qjobs} 2>/dev/null | head -n 20); do\n\
+           for d in $(ls -1t {qjobs} 2>/dev/null | head -n {scan_n}); do\n\
              m={qjobs}/\"$d\"/meta.env\n\
              [ -f \"$m\" ] || continue\n\
              st=$(awk -F= '/^STATE=/{{print $2}}' \"$m\" 2>/dev/null)\n\
@@ -3911,7 +4332,7 @@ pub fn check_status<T: SshTransport>(
              [ -f {qjobs}/\"$d\"/exit_code ] && ec=$(cat {qjobs}/\"$d\"/exit_code 2>/dev/null)\n\
              wp=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' \"$m\" 2>/dev/null)\n\
              al=0; [ -n \"$wp\" ] && kill -0 \"$wp\" 2>/dev/null && al=1\n\
-             if [ -z \"$ec\" ] && [ \"$al\" = \"0\" ] && [ \"$st\" != \"canceled\" ]; then st='lost'; fi\n\
+             if [ -f {qjobs}/\"$d\"/canceled ]; then st='canceled'; elif [ -z \"$ec\" ] && [ \"$al\" = \"0\" ] && [ \"$st\" != \"canceled\" ]; then st='lost'; fi\n\
              printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$d\" \"$st\" \"$lb\" \"$rd\" \"$qa\" \"$ec\" \"$sa\" \"$fa\" \"$ag\" \"$pn\" \"$gb\"\n\
            done\n\
          fi\n\
@@ -3964,7 +4385,10 @@ pub fn check_status<T: SshTransport>(
              if [ -f \"$flog\" ]; then\n\
                grep -E 'Running Quartus Prime|was successful|was unsuccessful|Elapsed time:|operations beginning|operations ending|Error \\([0-9]+\\)|Critical Warning' \"$flog\" 2>/dev/null | tail -n 80 | awk '{{print \"MIL\\t\" $0}}'\n\
                tail -n 20 \"$flog\" 2>/dev/null | awk '{{print \"TAIL\\t\" $0}}'\n\
+               grep -E '^APDT_ITEMS? ' \"$flog\" 2>/dev/null | tail -n 400 | awk '{{print \"ITEM\\t\" $0}}'\n\
              fi\n\
+             wo={qjobs}/\"$d\"/waiting_on\n\
+             if [ -f \"$wo\" ]; then head -n 20 \"$wo\" 2>/dev/null | awk '{{print \"WAIT\\t\" $0}}'; fi\n\
              echo 'FIT_END'\n\
            done\n\
          fi\n\
@@ -4010,12 +4434,17 @@ pub fn check_status<T: SshTransport>(
         qjobs = shell_quote(&jobs_dir),
         qbase = shell_path_expr(&remote_base),
         qjobs_expr = shell_path_expr(&jobs_dir),
+        scan_n = scan_n,
     );
     let out = transport.run_ssh(&conn, &list_script)?;
     if out.status != 0 {
         return Err(TauError::e(
             ErrorCode::Io,
-            format!("SSH job list failed: {}", out.stderr.trim()),
+            format!(
+                "SSH job list failed (exit {}): {}",
+                out.status,
+                out.stderr.trim()
+            ),
         ));
     }
 
@@ -4084,6 +4513,20 @@ pub fn check_status<T: SshTransport>(
         }
     }
 
+    if filtered {
+        recent_jobs.retain(|j| {
+            state_filter.as_deref().is_none_or(|s| j.state == s)
+                && label_prefix.is_none_or(|p| j.label.as_deref().is_some_and(|l| l.starts_with(p)))
+                && project_filter
+                    .as_deref()
+                    .is_none_or(|p| j.project_name.as_deref() == Some(p))
+                && agent_filter
+                    .as_deref()
+                    .is_none_or(|a| j.agent.as_deref() == Some(a))
+        });
+    }
+    recent_jobs.truncate(limit);
+
     Ok(FitStatusResult {
         host: conn.host,
         vm_busy,
@@ -4096,6 +4539,7 @@ pub fn check_status<T: SshTransport>(
         job: None,
         log_tail: Vec::new(),
         recent_jobs,
+        items: None,
     })
 }
 
@@ -4123,6 +4567,21 @@ pub struct PullFitResult {
     pub remote_output_dir: String,
     pub local_out_dir: String,
     pub pulled_files: Vec<String>,
+    /// Number of `*.rpt` / `*.summary` report files pulled (job record excluded).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reports: usize,
+    /// `<local_out_dir>/_apdt_job` when the job record was pulled (job-id pulls only).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub job_record_dir: Option<String>,
+    /// Path of `_apdt_job/manifest.json` when written.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub manifest: Option<String>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub report: Option<QuartusReportSummary>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -4157,6 +4616,7 @@ pub fn pull_fit<T: SshTransport>(
     }
 
     let mut home_cache = None;
+    let mut remote_job_dir: Option<String> = None;
     let (remote_dir, resolved_proj_subdir): (String, Option<String>) =
         if let Some(ref rd) = input.remote_dir {
             let valid = validate_remote_path(rd, "remote_dir")?;
@@ -4171,6 +4631,7 @@ pub fn pull_fit<T: SshTransport>(
                 "jobs_dir",
             )?;
             let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
+            remote_job_dir = Some(format!("{}/{job_id}", jobs_dir.trim_end_matches('/')));
             let meta_path = format!("{}/{job_id}/meta.env", jobs_dir.trim_end_matches('/'));
             let out = transport.run_ssh(
                 &conn,
@@ -4304,22 +4765,46 @@ pub fn pull_fit<T: SshTransport>(
             }
         }
     }
+    // The job record (fit.log, meta.env, run.sh, exit_code, ...) is copied next to the
+    // reports so a result is self-describing and a failed job is still inspectable.
+    let record_dir = local_out.join(JOB_RECORD_DIR);
+    let mut record_pulled = false;
+    if let Some(ref jd) = remote_job_dir {
+        transport.pull_job_record(&conn, jd, &record_dir)?;
+        record_pulled =
+            record_dir.join("meta.env").is_file() || record_dir.join("fit.log").is_file();
+    }
+    let record_kv = read_local_job_meta(&record_dir);
+    let record_state = local_job_state(&record_dir, &record_kv);
+
     if pulled_files.is_empty() {
-        let tried = tried_dirs
-            .iter()
-            .map(|d| format!("'{d}'"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(TauError::e(
-            ErrorCode::NotFound,
-            format!(
-                "no Quartus reports or matching output files found on {} (checked {tried}). Check `apdt quartus-fit status <job-id>` for fit.log errors or pass `--output-subdir <dir>` (e.g. `src/fpga/output_files`).",
-                conn.host
-            ),
-        ));
+        // A failed job commonly has no reports: succeed with `reports: 0` when its record exists.
+        let failed_with_record = record_pulled && record_state == "failed";
+        if !failed_with_record {
+            let tried = tried_dirs
+                .iter()
+                .map(|d| format!("'{d}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(TauError::e(
+                ErrorCode::NotFound,
+                format!(
+                    "no Quartus reports or matching output files found on {} (checked {tried}). Check `apdt quartus-fit status <job-id>` for fit.log errors or pass `--output-subdir <dir>` (e.g. `src/fpga/output_files`).",
+                    conn.host
+                ),
+            ));
+        }
     }
 
-    let has_rpt = pulled_files.iter().any(|p| p.ends_with(".rpt"));
+    let has_rpt = pulled_files.iter().any(|p| {
+        [".map.rpt", ".fit.rpt", ".sta.rpt", ".asm.rpt"]
+            .iter()
+            .any(|ext| p.ends_with(ext))
+    });
+    let reports = pulled_files
+        .iter()
+        .filter(|p| p.ends_with(".rpt") || p.ends_with(".summary"))
+        .count();
     let report = if has_rpt {
         Some(quartus_report::analyze(&QuartusReportInput {
             dir: Some(local_out.to_string_lossy().into_owned()),
@@ -4350,12 +4835,157 @@ pub fn pull_fit<T: SshTransport>(
         None
     };
 
+    let mut manifest_path = None;
+    if record_pulled {
+        let manifest = build_pull_manifest(
+            &conn.host,
+            &record_dir,
+            &record_kv,
+            &record_state,
+            local_out,
+        );
+        let mp = record_dir.join("manifest.json");
+        fs::write(
+            &mp,
+            serde_json::to_string_pretty(&manifest).unwrap_or_else(|_| manifest.to_string()),
+        )?;
+        manifest_path = Some(mp.to_string_lossy().into_owned());
+    }
+
     Ok(PullFitResult {
         host: conn.host,
         remote_output_dir,
         local_out_dir: local_out.to_string_lossy().into_owned(),
         pulled_files,
+        reports,
+        job_record_dir: record_pulled.then(|| record_dir.to_string_lossy().into_owned()),
+        manifest: manifest_path,
         report,
         compare,
+    })
+}
+
+/// Build commit of this library (`unknown` outside a git checkout; `-dirty` suffix when modified).
+pub const APDT_COMMIT: &str = env!("APDT_CORE_GIT_SHA");
+
+fn read_local_job_meta(record_dir: &Path) -> BTreeMap<String, String> {
+    let txt = fs::read_to_string(record_dir.join("meta.env")).unwrap_or_default();
+    let lines: Vec<&str> = txt.lines().collect();
+    parse_env_kv(&lines)
+}
+
+/// Final state of a pulled job record: `canceled` / `succeeded` / `failed` when
+/// known, otherwise the raw `STATE` (e.g. `running`) or `unknown`.
+fn local_job_state(record_dir: &Path, kv: &BTreeMap<String, String>) -> String {
+    let raw = kv.get("STATE").map(String::as_str).unwrap_or("unknown");
+    if raw == "canceled" {
+        return "canceled".into();
+    }
+    match fs::read_to_string(record_dir.join("exit_code"))
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok())
+    {
+        Some(0) => "succeeded".into(),
+        Some(_) => "failed".into(),
+        None => raw.to_string(),
+    }
+}
+
+/// `2026-12-03T11:29:20Z` -> Unix seconds (UTC).
+pub(crate) fn parse_utc_secs(ts: &str) -> Option<i64> {
+    let ts = ts.trim().strip_suffix('Z')?;
+    let (date, time) = ts.split_once('T')?;
+    let mut d = date.split('-');
+    let y: i64 = d.next()?.parse().ok()?;
+    let m: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    let mut t = time.split(':');
+    let hh: i64 = t.next()?.parse().ok()?;
+    let mm: i64 = t.next()?.parse().ok()?;
+    let ss: i64 = t.next()?.parse().ok()?;
+    // days_from_civil (Howard Hinnant)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+fn sha256_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    Some(
+        h.finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+    )
+}
+
+fn build_pull_manifest(
+    host: &str,
+    record_dir: &Path,
+    kv: &BTreeMap<String, String>,
+    state: &str,
+    local_out: &Path,
+) -> serde_json::Value {
+    let get = |k: &str| kv.get(k).filter(|s| !s.is_empty()).cloned();
+    let started = get("STARTED_AT");
+    let finished = get("FINISHED_AT");
+    let duration_secs = match (
+        started.as_deref().and_then(parse_utc_secs),
+        finished.as_deref().and_then(parse_utc_secs),
+    ) {
+        (Some(a), Some(b)) if b >= a => Some(b - a),
+        _ => None,
+    };
+    let exit_code = fs::read_to_string(record_dir.join("exit_code"))
+        .ok()
+        .and_then(|t| t.trim().parse::<i32>().ok());
+    let requested: serde_json::Value = get("REQ_JSON")
+        .and_then(|j| serde_json::from_str(&j).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let mut all = Vec::new();
+    collect_all_files_rec(local_out, &mut all);
+    all.sort();
+    let mut files = serde_json::Map::new();
+    for f in all {
+        if f.file_name().is_some_and(|n| n == "manifest.json")
+            && f.parent().is_some_and(|p| p == record_dir)
+        {
+            continue;
+        }
+        let Some(hash) = sha256_hex(&f) else { continue };
+        let rel = f
+            .strip_prefix(local_out)
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
+        files.insert(rel, serde_json::Value::String(hash));
+    }
+    serde_json::json!({
+        "schema": 1,
+        "job_id": get("JOB_ID"),
+        "label": get("LABEL"),
+        "agent": get("AGENT"),
+        "project": get("PROJECT_NAME"),
+        "branch": get("GIT_BRANCH"),
+        "host": host,
+        "remote_dir": get("REMOTE_DIR"),
+        "requested": requested,
+        "queued_at": get("QUEUED_AT"),
+        "started_at": started,
+        "finished_at": finished,
+        "duration_secs": duration_secs,
+        "state": state,
+        "exit_code": exit_code,
+        "fail_reason": get("FAIL_REASON"),
+        "apdt_version": env!("CARGO_PKG_VERSION"),
+        "apdt_commit": APDT_COMMIT,
+        "files": files,
     })
 }

@@ -6,14 +6,20 @@ use crate::{
     cli_mcp_callbacks, emit, flag, parse_opt_usize, positionals, run_role, value, values,
     wants_help,
 };
-use apdt_core::mcp;
+use apdt_core::{
+    mcp,
+    quartus_wait::{self, RetryFailure, SystemClock, WaitEvent, WaitOptions, WaitOutcome},
+};
 use serde_json::{Map, Value, json};
 use std::{
     fs,
     io::{self, Read as _},
     path::Path,
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+mod quartus_watch;
 
 /// Authoritative 1:1 mapping from every MCP tool name in [`mcp::list_tools`]
 /// to its CLI command syntax. Enforced by integration tests so the CLI and
@@ -66,7 +72,16 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ),
     (
         "pocket_quartus_fit_status",
-        "quartus-fit status [<job-id>] [--tail N] [--cancel]",
+        "quartus-fit status [<job-id>] [--tail N] [--cancel] [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine]",
+    ),
+    ("pocket_quartus_fit_cancel", "quartus-fit cancel <job-id>"),
+    (
+        "pocket_quartus_fit_events",
+        "quartus-fit events <job-id> [--after <seq>] [--wait-secs N]",
+    ),
+    (
+        "pocket_quartus_fit_history",
+        "quartus-fit history [--label-prefix <p>] [--project <name>] [--limit N]",
     ),
     (
         "pocket_quartus_fit_pull",
@@ -1167,12 +1182,18 @@ Subcommands:\n\
            [--qsf-append <file>]... [--verilog <file>]... [--sdc <file>]... [--sanitize-identifiers]\n\
            [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync]\n\
   status   [<job-id>] [--tail N] [--cancel]\n\
+           [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine]   (list mode)\n\
+  history  [--label-prefix <p>] [--project <name>] [--limit N]   (local registry; no VM contact)\n\
   cancel   <job-id>\n\
-  wait     <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>]\n\
+  events   <job-id> [--after <seq>] [--wait-secs N]\n\
+  watch    <job-id>... [--until <kinds>] [--stream] [--any] [--poll-secs N] [--timeout-secs N]\n\
+           [--max-unreachable-secs N] [--queue-alert-mins N] [--stall-mins N]\n\
+           [--pull <out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]]\n\
+  wait     <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>]\n\
            [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
   pull     (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>]\n\
            [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
-  run      [all `start` options] [--poll-secs N] [--timeout-secs N]\n\
+  run      [all `start` options] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N]\n\
            [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
 \n\
 Queueing & disconnect safety:\n\
@@ -1181,6 +1202,40 @@ Queueing & disconnect safety:\n\
   With `--if-busy queue` (the default), queued jobs keep waiting and running on the\n\
   VM even if SSH drops or your local terminal/shell closes; reconnect and poll with\n\
   `apdt quartus-fit wait <job-id> --pull <out-dir>`.\n\
+\n\
+Waiting (`wait`, `run`):\n\
+  Survives SSH blips: transport failures (ssh exit 255, timeouts, connection refused/reset,\n\
+  rsync/scp transport errors) are retried with back-off (poll interval, doubling, capped at\n\
+  300 s) until the VM has been unreachable for --max-unreachable-secs (default 1800). A\n\
+  transport failure is never reported as a job outcome. --timeout-secs defaults to 86400\n\
+  (24 h; 0 = no limit). Text mode prints a line only when state/phase changes.\n\
+  `--pull` copies reports (*.rpt, *.summary, *.flow.rpt, *.smsg, *.done) plus the job record\n\
+  and a manifest.json (sha256 of every file) into <out-dir>/_apdt_job/. A failed job with only\n\
+  a log still pulls successfully (reports: 0).\n\
+\n\
+Events & `watch` (agents: one background command, no polling loop):\n\
+  `events` prints the derived, append-only events of one job (queued, waiting_on, started,\n\
+  phase_started/phase_finished, settings_confirmed/settings_mismatch, error_seen, then\n\
+  succeeded|failed|canceled|lost); `--after N` returns seq > N, `--wait-secs N` (0-55) long-polls.\n\
+  `watch` exits on the first event matching `--until` (default `terminal`) and prints it\n\
+  (JSON with --json). Groups: terminal, error (= error_seen,failed,lost), problem (= error +\n\
+  queue_long,stalled,vm_unreachable,settings_mismatch), started, phase:<map|fit|asm|sta>, any,\n\
+  or any event kind. `--stream` prints every event as one compact JSON line (flushed) and exits\n\
+  when all jobs are terminal (first with --any). `--pull <dir>` pulls on succeeded/failed and then\n\
+  emits `pulled` and `results`. Watcher-only kinds: queue_long (--queue-alert-mins, default 60),\n\
+  stalled (--stall-mins, default 20), vm_unreachable/vm_reachable, external_quartus, results,\n\
+  pulled. --poll-secs defaults to 60 (minimum 10) for `watch`. `watch` is read-only on the VM.\n\
+    apdt quartus-fit watch <job> --pull build/fit/<name> --json   # wake me at the end; exit code = outcome\n\
+    apdt quartus-fit watch <job> --stream --until terminal         # one notification line per event\n\
+    apdt quartus-fit watch <job> --until problem,terminal          # only problems or the end\n\
+\n\
+Exit codes of `wait` / `run` / `watch`:\n\
+    0 job succeeded            10 job failed (nonzero Quartus/command exit)\n\
+   11 job canceled             12 job lost (no exit code, wrapper gone)\n\
+   20 timeout (job still queued/running)   30 VM unreachable > --max-unreachable-secs\n\
+   40 job not found             2 usage / invalid arguments      1 any other error\n\
+  With --json the result carries `exit_code` / `exit_reason`; an error object carries\n\
+  `exit_code` and the apdt error `code` (e.g. \"E42\"). Other subcommands exit 0/1.\n\
 \n\
 Per-call SSH overrides accepted by all subcommands:\n\
   --host <user@vm>  --port <n>  --identity <key-path>  --json";
@@ -1205,22 +1260,63 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
         }
         "start" => QUARTUS_FIT_START_USAGE,
         "status" => {
-            "usage: apdt quartus-fit status [--host <user@vm>] [--port <n>] [--identity <key>] [<job-id>] [--tail N] [--cancel] [--json]"
+            "usage: apdt quartus-fit status [--host <user@vm>] [--port <n>] [--identity <key>] [<job-id>] [--tail N] [--cancel] [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine] [--json]"
+        }
+        "history" => {
+            "usage: apdt quartus-fit history [--label-prefix <p>] [--project <name>] [--limit N] [--json]   (reads the local registry quartus-fit-jobs.jsonl; no VM contact)"
         }
         "cancel" => {
             "usage: apdt quartus-fit cancel [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]"
         }
+        "events" => quartus_watch::EVENTS_USAGE,
+        "watch" => quartus_watch::WATCH_USAGE,
         "wait" => {
-            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]   (exit codes: see `apdt quartus-fit --help`)"
         }
         "pull" => {
             "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         "run" => {
-            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         _ => QUARTUS_FIT_HELP,
     }
+}
+
+fn format_history_summary(res: &Value) -> String {
+    let jobs = res
+        .get("jobs")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if jobs.is_empty() {
+        return format!(
+            "no recorded jobs ({})",
+            res.get("registry")
+                .and_then(Value::as_str)
+                .unwrap_or("registry")
+        );
+    }
+    let s = |j: &Value, k: &str| j.get(k).and_then(Value::as_str).unwrap_or("-").to_string();
+    jobs.iter()
+        .map(|j| {
+            let dur = j
+                .get("duration_secs")
+                .and_then(Value::as_u64)
+                .map(apdt_core::quartus_fit::format_elapsed_hms)
+                .unwrap_or_else(|| "-".into());
+            format!(
+                "{}  {:<9} {:<10} {}  {}  {}",
+                s(j, "job_id"),
+                s(j, "state"),
+                dur,
+                s(j, "label"),
+                s(j, "project"),
+                s(j, "finished_at")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn attach_ssh_overrides(obj: &mut Map<String, Value>, args: &[String]) -> Result<(), String> {
@@ -1373,38 +1469,171 @@ fn build_pull_payload(
     Ok(Value::Object(obj))
 }
 
+static EXIT_OVERRIDE: AtomicI32 = AtomicI32::new(0);
+static EXIT_QUIET_JSON: AtomicBool = AtomicBool::new(false);
+
+/// Records the process exit code `main` must use for the error returned by the
+/// current command (`quiet_json`: stdout already carries the full JSON result,
+/// so `main` must not print a second error object).
+pub(crate) fn set_exit(code: i32, quiet_json: bool) {
+    EXIT_OVERRIDE.store(code, Ordering::Relaxed);
+    EXIT_QUIET_JSON.store(quiet_json, Ordering::Relaxed);
+}
+
+pub(crate) fn exit_override() -> Option<(i32, bool)> {
+    match EXIT_OVERRIDE.load(Ordering::Relaxed) {
+        0 => None,
+        c => Some((c, EXIT_QUIET_JSON.load(Ordering::Relaxed))),
+    }
+}
+
+/// Marks an argument-parsing failure (exit 2) and passes the message through.
+fn usage_err(msg: impl Into<String>) -> String {
+    set_exit(quartus_wait::EXIT_USAGE, false);
+    msg.into()
+}
+
+struct WaitParams {
+    poll_secs: u64,
+    timeout_secs: u64,
+    max_unreachable_secs: u64,
+}
+
+fn parse_wait_params(args: &[String]) -> Result<WaitParams, String> {
+    Ok(WaitParams {
+        poll_secs: parse_opt_usize(args, "--poll-secs")?.unwrap_or(10) as u64,
+        timeout_secs: parse_opt_usize(args, "--timeout-secs")?
+            .map_or(quartus_wait::DEFAULT_TIMEOUT_SECS, |n| n as u64),
+        max_unreachable_secs: parse_opt_usize(args, "--max-unreachable-secs")?
+            .map_or(quartus_wait::DEFAULT_MAX_UNREACHABLE_SECS, |n| n as u64),
+    })
+}
+
+impl WaitParams {
+    fn options(&self) -> WaitOptions {
+        WaitOptions::from_secs(self.poll_secs, self.timeout_secs, self.max_unreachable_secs)
+    }
+}
+
+/// Waits for `job_id` (`watch --until terminal` with transient-SSH retry; see
+/// `apdt_core::quartus_events::watch_jobs`).
 fn wait_for_fit_job(
     args: &[String],
     job_id: &str,
-    poll_secs: u64,
-    timeout_secs: u64,
+    params: &WaitParams,
     json_out: bool,
-) -> Result<Value, String> {
-    let start = std::time::Instant::now();
-    loop {
-        let mut obj = Map::new();
-        attach_ssh_overrides(&mut obj, args)?;
-        obj.insert("job_id".into(), json!(job_id));
-        if let Some(tail) = parse_opt_usize(args, "--tail")? {
-            obj.insert("tail_lines".into(), json!(tail));
+) -> Result<WaitOutcome, String> {
+    quartus_watch::wait_via_watch(args, job_id, params, json_out)
+}
+
+/// Shared tail of `wait` and `run`: optional pull, output, documented exit code.
+fn finish_fit_wait(
+    args: &[String],
+    job_id: &str,
+    started: Option<&Value>,
+    outcome: WaitOutcome,
+    params: &WaitParams,
+    json_out: bool,
+) -> Result<(), String> {
+    match outcome {
+        WaitOutcome::Terminal { state, status } => {
+            let mut pull_error: Option<String> = None;
+            let pull_res = match value(args, "--pull") {
+                Some(out_dir) if state == "succeeded" || state == "failed" => {
+                    let payload = build_pull_payload(args, Some(job_id), out_dir)?;
+                    let callbacks = cli_mcp_callbacks();
+                    let clock = SystemClock::new();
+                    let res = quartus_wait::retry_transient(
+                        &clock,
+                        &params.options(),
+                        || {
+                            mcp::invoke_tool_json(
+                                "pocket_quartus_fit_pull",
+                                &payload,
+                                Some(&callbacks),
+                            )
+                        },
+                        |ev: WaitEvent| {
+                            if !json_out {
+                                eprintln!("{}", ev.line(job_id));
+                            }
+                        },
+                    );
+                    match res {
+                        Ok(v) => Some(v),
+                        Err(RetryFailure::Unreachable {
+                            down_secs,
+                            last_error,
+                        }) => {
+                            set_exit(quartus_wait::EXIT_UNREACHABLE, false);
+                            return Err(format!(
+                                "VM unreachable for {down_secs}s while pulling results of fit job {job_id} (job state: {state}): {last_error}"
+                            ));
+                        }
+                        Err(RetryFailure::Error(e)) if state == "succeeded" => {
+                            return Err(e.to_string());
+                        }
+                        // A failed job's outcome (exit 10) must not be masked by a pull problem.
+                        Err(RetryFailure::Error(e)) => {
+                            pull_error = Some(e.to_string());
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            let code = quartus_wait::exit_code_for_state(&state);
+            let mut combined = json!({
+                "status": status,
+                "pull": pull_res,
+                "exit_code": code,
+                "exit_reason": state,
+            });
+            if let Some(st) = started {
+                combined["start"] = st.clone();
+            }
+            if let Some(ref pe) = pull_error {
+                combined["pull_error"] = json!(pe);
+            }
+            emit(json_out, &combined, || {
+                let mut msg = format!("{job_id}: {state}");
+                if let Some(ref p) = pull_res {
+                    msg.push('\n');
+                    msg.push_str(&format_pull_summary(p));
+                }
+                if let Some(ref pe) = pull_error {
+                    msg.push_str(&format!("\npull failed: {pe}"));
+                }
+                msg
+            })?;
+            if code != quartus_wait::EXIT_OK {
+                set_exit(code, json_out);
+                return Err(format!("fit job {job_id} ended with state '{state}'"));
+            }
+            Ok(())
         }
-        let st = invoke_with_cli_callbacks("pocket_quartus_fit_status", &Value::Object(obj))?;
-        let state = st
-            .pointer("/job/state")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        if matches!(state, "succeeded" | "failed" | "lost" | "canceled") {
-            return Ok(st);
+        WaitOutcome::Timeout { last_state } => {
+            set_exit(quartus_wait::EXIT_TIMEOUT, false);
+            Err(format!(
+                "timed out after {}s waiting for fit job {job_id} (last state: {last_state}); the job keeps running on the VM",
+                params.timeout_secs
+            ))
         }
-        if start.elapsed().as_secs() >= timeout_secs {
-            return Err(format!(
-                "timed out after {timeout_secs}s waiting for fit job {job_id} (last state: {state})"
-            ));
+        WaitOutcome::Unreachable {
+            down_secs,
+            last_error,
+            last_state,
+        } => {
+            set_exit(quartus_wait::EXIT_UNREACHABLE, false);
+            Err(format!(
+                "VM unreachable for {down_secs}s while waiting for fit job {job_id} (last known state: {last_state}; the job may still be running): {last_error}"
+            ))
         }
-        if !json_out {
-            eprintln!("waiting on {job_id}: state={state}");
+        WaitOutcome::NotFound(e) => {
+            set_exit(quartus_wait::EXIT_NOT_FOUND, false);
+            Err(e.to_string())
         }
-        std::thread::sleep(std::time::Duration::from_secs(poll_secs.max(1)));
+        WaitOutcome::Error(e) => Err(e.to_string()),
     }
 }
 
@@ -1552,7 +1781,28 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             if cancel {
                 obj.insert("cancel".into(), json!(true));
             }
-            let res = invoke_with_cli_callbacks("pocket_quartus_fit_status", &Value::Object(obj))?;
+            if let Some(n) = parse_opt_usize(rest, "--limit")? {
+                obj.insert("limit".into(), json!(n));
+            }
+            if let Some(st) = value(rest, "--state") {
+                obj.insert("state".into(), json!(st));
+            }
+            if let Some(p) = value(rest, "--label-prefix") {
+                obj.insert("label_prefix".into(), json!(p));
+            }
+            if let Some(p) = value(rest, "--project") {
+                obj.insert("project".into(), json!(p));
+            }
+            if flag(rest, "--mine") {
+                obj.insert("mine".into(), json!(true));
+            }
+            let tool = if sub == "cancel" {
+                obj.remove("cancel");
+                "pocket_quartus_fit_cancel"
+            } else {
+                "pocket_quartus_fit_status"
+            };
+            let res = invoke_with_cli_callbacks(tool, &Value::Object(obj))?;
             emit(json_out, &res, || {
                 let busy = res["vm_busy"].as_bool().unwrap_or(false);
                 if let Some(job) = res.get("job").filter(|v| !v.is_null()) {
@@ -1704,51 +1954,40 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             let res = invoke_with_cli_callbacks("pocket_quartus_fit_pull", &payload)?;
             emit(json_out, &res, || format_pull_summary(&res))
         }
+        "events" => quartus_watch::run_events(rest, json_out),
+        "watch" => quartus_watch::run_watch(rest, json_out),
+        "history" => {
+            let mut obj = Map::new();
+            if let Some(p) = value(rest, "--label-prefix") {
+                obj.insert("label_prefix".into(), json!(p));
+            }
+            if let Some(p) = value(rest, "--project") {
+                obj.insert("project".into(), json!(p));
+            }
+            if let Some(l) = value(rest, "--limit") {
+                let n = l
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|_| usage_err(format!("invalid --limit '{l}' (expected 1..=500)")))?;
+                obj.insert("limit".into(), json!(n));
+            }
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_history", &Value::Object(obj))?;
+            emit(json_out, &res, || format_history_summary(&res))
+        }
         "wait" => {
             let pos = positionals(rest);
-            let job_id = pos.first().copied().ok_or(
-                "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full]",
-            )?;
-            let poll_secs = parse_opt_usize(rest, "--poll-secs")?.unwrap_or(10) as u64;
-            let timeout_secs = parse_opt_usize(rest, "--timeout-secs")?.unwrap_or(3600) as u64;
-            let status = wait_for_fit_job(rest, job_id, poll_secs, timeout_secs, json_out)?;
-            let final_state = status
-                .pointer("/job/state")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let pull_res = if let Some(out_dir) = value(rest, "--pull") {
-                if final_state == "succeeded" || final_state == "failed" {
-                    let payload = build_pull_payload(rest, Some(job_id), out_dir)?;
-                    Some(invoke_with_cli_callbacks(
-                        "pocket_quartus_fit_pull",
-                        &payload,
-                    )?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let combined = json!({
-                "status": status,
-                "pull": pull_res,
-            });
-            let ok = final_state == "succeeded";
-            emit(json_out, &combined, || {
-                let mut msg = format!("{job_id}: {final_state}");
-                if let Some(ref p) = pull_res {
-                    msg.push('\n');
-                    msg.push_str(&format_pull_summary(p));
-                }
-                msg
+            let job_id = pos.first().copied().ok_or_else(|| {
+                usage_err(
+                    "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full]",
+                )
             })?;
-            if !ok {
-                return Err(format!("fit job {job_id} ended with state '{final_state}'"));
-            }
-            Ok(())
+            let params = parse_wait_params(rest).map_err(usage_err)?;
+            let outcome = wait_for_fit_job(rest, job_id, &params, json_out)?;
+            finish_fit_wait(rest, job_id, None, outcome, &params, json_out)
         }
         "run" => {
-            let start_payload = parse_start_payload(rest)?;
+            let start_payload = parse_start_payload(rest).map_err(usage_err)?;
+            let params = parse_wait_params(rest).map_err(usage_err)?;
             let started = invoke_with_cli_callbacks("pocket_quartus_fit_start", &start_payload)?;
             let job_id = started["job_id"]
                 .as_str()
@@ -1772,47 +2011,12 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                     );
                 }
             }
-            let poll_secs = parse_opt_usize(rest, "--poll-secs")?.unwrap_or(10) as u64;
-            let timeout_secs = parse_opt_usize(rest, "--timeout-secs")?.unwrap_or(3600) as u64;
-            let status = wait_for_fit_job(rest, &job_id, poll_secs, timeout_secs, json_out)?;
-            let final_state = status
-                .pointer("/job/state")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            let pull_res = if let Some(out_dir) = value(rest, "--pull") {
-                if final_state == "succeeded" || final_state == "failed" {
-                    let payload = build_pull_payload(rest, Some(&job_id), out_dir)?;
-                    Some(invoke_with_cli_callbacks(
-                        "pocket_quartus_fit_pull",
-                        &payload,
-                    )?)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let combined = json!({
-                "start": started,
-                "status": status,
-                "pull": pull_res,
-            });
-            emit(json_out, &combined, || {
-                let mut msg = format!("{job_id}: {final_state}");
-                if let Some(ref p) = pull_res {
-                    msg.push('\n');
-                    msg.push_str(&format_pull_summary(p));
-                }
-                msg
-            })?;
-            if final_state != "succeeded" {
-                return Err(format!("fit job {job_id} ended with state '{final_state}'"));
-            }
-            Ok(())
+            let outcome = wait_for_fit_job(rest, &job_id, &params, json_out)?;
+            finish_fit_wait(rest, &job_id, Some(&started), outcome, &params, json_out)
         }
-        "" => Err("usage: apdt quartus-fit <config|start|status|cancel|wait|pull|run> ...".into()),
+        "" => Err("usage: apdt quartus-fit <config|start|status|history|cancel|events|watch|wait|pull|run> ...".into()),
         other => Err(format!(
-            "unknown quartus-fit subcommand '{other}' (expected config, start, status, cancel, wait, pull, run)"
+            "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, events, watch, wait, pull, run)"
         )),
     }
 }

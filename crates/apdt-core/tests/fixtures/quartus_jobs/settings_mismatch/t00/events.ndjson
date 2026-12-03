@@ -1,0 +1,2 @@
+{"kind":"queued","ts":"2026-12-03T10:00:00Z","queued_behind":"fit-100-holder"}
+{"kind":"started","ts":"2026-12-03T10:20:00Z","queue_wait_secs":1200}

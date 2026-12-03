@@ -32,6 +32,56 @@ pub struct CliSyncStatus {
     pub in_sync: bool,
     pub auto_synced_on_launch: bool,
     pub error: Option<String>,
+    /// Every `apdt` found on PATH (first = the one a shell runs), with a byte comparison to the bundled CLI.
+    pub path_copies: Vec<PathCopy>,
+    /// True when any `apdt` on PATH (notably the first) differs from the bundled CLI.
+    pub path_mismatch: bool,
+    /// Path of the first `apdt` on PATH when it differs from the bundled CLI.
+    pub path_first_mismatch: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+pub struct PathCopy {
+    pub path: String,
+    pub first: bool,
+    pub matches_bundled: bool,
+    pub version: Option<String>,
+}
+
+/// Directories a login shell would normally search, appended after the process PATH
+/// (a GUI-launched app often inherits a minimal PATH).
+fn path_search_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|p| env::split_paths(&p).collect())
+        .unwrap_or_default();
+    if let Some(home) = home_dir() {
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+    }
+    #[cfg(not(windows))]
+    {
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+    }
+    let mut seen = Vec::new();
+    dirs.retain(|d| {
+        let keep = !d.as_os_str().is_empty() && !seen.contains(d);
+        if keep {
+            seen.push(d.clone());
+        }
+        keep
+    });
+    dirs
+}
+
+/// `which -a apdt`: existing `apdt` files in PATH order, de-duplicated by path.
+fn apdt_copies_on_path() -> Vec<PathBuf> {
+    let name = bin_filename();
+    path_search_dirs()
+        .into_iter()
+        .map(|d| d.join(name))
+        .filter(|p| p.is_file())
+        .collect()
 }
 
 fn bin_filename() -> &'static str {
@@ -151,7 +201,13 @@ fn atomic_install_binary(src_bytes: &[u8], dest: &Path) -> Result<(), TauError> 
 
 fn inspect_status_inner(sync_if_needed: bool) -> Result<CliSyncStatus, TauError> {
     let bundled = find_bundled_apdt();
-    let targets = target_install_paths();
+    let mut targets = target_install_paths();
+    // The copy a shell actually runs must be among the sync targets.
+    if let Some(first) = apdt_copies_on_path().into_iter().next()
+        && !targets.contains(&first)
+    {
+        targets.push(first);
+    }
     let primary_path = targets.first().map(|p| p.to_string_lossy().into_owned());
 
     let Some(bundled_path) = bundled else {
@@ -165,6 +221,9 @@ fn inspect_status_inner(sync_if_needed: bool) -> Result<CliSyncStatus, TauError>
             in_sync: false,
             auto_synced_on_launch: AUTO_SYNCED_ON_LAUNCH.load(Ordering::Relaxed),
             error: LAST_SYNC_ERROR.lock().ok().and_then(|g| g.clone()),
+            path_copies: Vec::new(),
+            path_mismatch: false,
+            path_first_mismatch: None,
         });
     };
 
@@ -207,6 +266,23 @@ fn inspect_status_inner(sync_if_needed: bool) -> Result<CliSyncStatus, TauError>
         *guard = err_msg.clone();
     }
 
+    // Re-scan after syncing so the flag reflects what a shell would run now.
+    let path_copies: Vec<PathCopy> = apdt_copies_on_path()
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| PathCopy {
+            path: p.to_string_lossy().into_owned(),
+            first: i == 0,
+            matches_bundled: fs::read(&p).ok().is_some_and(|b| b == bundled_bytes),
+            version: probe_cli_version(&p),
+        })
+        .collect();
+    let path_mismatch = path_copies.iter().any(|c| !c.matches_bundled);
+    let path_first_mismatch = path_copies
+        .first()
+        .filter(|c| !c.matches_bundled)
+        .map(|c| c.path.clone());
+
     Ok(CliSyncStatus {
         app_version: CURRENT_VERSION.to_string(),
         bundled_available: true,
@@ -217,6 +293,9 @@ fn inspect_status_inner(sync_if_needed: bool) -> Result<CliSyncStatus, TauError>
         in_sync,
         auto_synced_on_launch: AUTO_SYNCED_ON_LAUNCH.load(Ordering::Relaxed),
         error: err_msg,
+        path_copies,
+        path_mismatch,
+        path_first_mismatch,
     })
 }
 

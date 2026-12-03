@@ -29,8 +29,8 @@
     SkillSearchHit,
   } from './types';
 
-  type TabId = 'skill' | 'learn';
-  let tab: TabId = 'skill';
+  type TabId = 'browse' | 'learn' | 'sync';
+  let tab: TabId = 'browse';
 
   let skillData: SkillOverviewDto | null = null;
   let skillQuery = '';
@@ -390,79 +390,17 @@
 
   <Tabs
     items={[
-      { id: 'skill', label: 'Browse & Sync', icon: 'info', count: skillData?.overview.kb_count ?? null },
+      { id: 'browse', label: 'Browse', icon: 'info', count: skillData?.overview.kb_count ?? null },
       { id: 'learn', label: 'Learn & Pull Requests', icon: 'plus', count: learnings.length || null },
+      { id: 'sync', label: 'Sync', icon: 'refresh' },
     ]}
     value={tab}
     ariaLabel="Skill and knowledge base views"
     onChange={(id) => (tab = id as TabId)}
   />
 
-  {#if tab === 'skill'}
+  {#if tab === 'browse'}
     <div class="sk-stack">
-      <div class="sk-card">
-        <div class="sk-row">
-          <div class="sk-summary">
-            <div class="sk-btns">
-              <strong><code>alfatreze/analogue-pocket-dev-skill</code></strong>
-              {#if skillData}
-                <Badge tone="accent">{skillData.overview.kb_count} KB entries</Badge>
-              {/if}
-            </div>
-            <p class="sk-hint">
-              {#if skillData}
-                {skillData.overview.total_docs} docs ·
-                source <code>{skillData.overview.sync.source}</code> ({skillData.overview.sync.commit_sha.slice(0, 8)})
-                {#if skillData.overview.sync.commit_message} · {skillData.overview.sync.commit_message}{/if}
-              {/if}
-            </p>
-          </div>
-          <Button variant="primary" size="sm" disabled={skillBusy} on:click={checkUpdates}>
-            {skillBusy ? 'Checking…' : 'Check for Updates'}
-          </Button>
-        </div>
-
-        <div class="sk-switch-row">
-          <div>
-            <strong>Auto-update from GitHub</strong>
-            <p class="sk-hint">Keep local skill documents and KB entries synced with upstream releases.</p>
-          </div>
-          <ToggleSwitch
-            checked={skillData?.auto_update ?? true}
-            label="Auto-update from GitHub"
-            on:click={() => toggleSkillAutoUpdate(!(skillData?.auto_update ?? true))}
-          />
-        </div>
-
-        {#if skillData}
-          <div class="sk-meta-grid">
-            <div class="sk-btns">
-              <span class="sk-hint">Direct HTTP URL:</span>
-              <code class="sk-code">{skillData.skill_url}</code>
-              <Button variant="ghost" size="xs" on:click={() => skillData && copyText('skill-url', skillData.skill_url)}>
-                {copiedWhich === 'skill-url' ? 'Copied' : 'Copy'}
-              </Button>
-            </div>
-            <div class="sk-btns">
-              <span class="sk-hint">Local AI Skill Folders:</span>
-              {#each skillData.installed_targets as target}
-                <Button
-                  variant={target.installed ? 'primary' : 'ghost'}
-                  size="xs"
-                  on:click={() => syncSkillTarget(target.id, target.installed)}
-                  title={target.path}
-                >
-                  {target.installed ? `${target.name} ✓` : `Sync ${target.name}`}
-                </Button>
-              {/each}
-            </div>
-          </div>
-        {/if}
-
-        {#if skillNote}<p class="sk-ok" role="status">{skillNote}</p>{/if}
-        {#if skillError}<p class="sk-err" role="alert">{skillError}</p>{/if}
-      </div>
-
       <div class="sk-card">
         <search>
           <form class="sk-search-row" on:submit|preventDefault={runSkillSearch}>
@@ -533,7 +471,7 @@
         </div>
       </div>
     </div>
-  {:else}
+  {:else if tab === 'learn'}
     <div class="sk-stack">
       <div class="sk-card">
         <div class="sk-row">
@@ -798,19 +736,78 @@
         {/if}
       </div>
     </div>
+  {:else}
+    <div class="sk-stack">
+      <div class="sk-card">
+        <div class="sk-row">
+          <div class="sk-summary">
+            <div class="sk-btns">
+              <strong><code>alfatreze/analogue-pocket-dev-skill</code></strong>
+              {#if skillData}
+                <Badge tone="accent">{skillData.overview.kb_count} KB entries</Badge>
+              {/if}
+            </div>
+            <p class="sk-hint">
+              {#if skillData}
+                {skillData.overview.total_docs} docs ·
+                source <code>{skillData.overview.sync.source}</code> ({skillData.overview.sync.commit_sha.slice(0, 8)})
+                {#if skillData.overview.sync.commit_message} · {skillData.overview.sync.commit_message}{/if}
+              {/if}
+            </p>
+          </div>
+          <Button variant="primary" size="sm" disabled={skillBusy} on:click={checkUpdates}>
+            {skillBusy ? 'Checking…' : 'Check for Updates'}
+          </Button>
+        </div>
+
+        <div class="sk-switch-row">
+          <div>
+            <strong>Auto-update from GitHub</strong>
+            <p class="sk-hint">Keep local skill documents and KB entries synced with upstream releases.</p>
+          </div>
+          <ToggleSwitch
+            checked={skillData?.auto_update ?? true}
+            label="Auto-update from GitHub"
+            on:click={() => toggleSkillAutoUpdate(!(skillData?.auto_update ?? true))}
+          />
+        </div>
+
+        {#if skillData}
+          <div class="sk-meta-grid">
+            <div class="sk-btns">
+              <span class="sk-hint">Direct HTTP URL:</span>
+              <code class="sk-code">{skillData.skill_url}</code>
+              <Button variant="ghost" size="xs" on:click={() => skillData && copyText('skill-url', skillData.skill_url)}>
+                {copiedWhich === 'skill-url' ? 'Copied' : 'Copy'}
+              </Button>
+            </div>
+            <div class="sk-btns">
+              <span class="sk-hint">Local AI Skill Folders:</span>
+              {#each skillData.installed_targets as target}
+                <Button
+                  variant={target.installed ? 'primary' : 'ghost'}
+                  size="xs"
+                  on:click={() => syncSkillTarget(target.id, target.installed)}
+                  title={target.path}
+                >
+                  {target.installed ? `${target.name} ✓` : `Sync ${target.name}`}
+                </Button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
+        {#if skillNote}<p class="sk-ok" role="status">{skillNote}</p>{/if}
+        {#if skillError}<p class="sk-err" role="alert">{skillError}</p>{/if}
+      </div>
+    </div>
   {/if}
 </section>
 
 <style>
   .sk-stack { padding-top: 22px; display: grid; gap: 20px; max-width: 1080px; }
-  .sk-card {
-    background: var(--bg-card);
-    border: 1px solid var(--border-subtle);
-    border-radius: 12px;
-    padding: 24px 26px;
-    display: grid;
-    gap: 20px;
-  }
+  .sk-card { display: grid; gap: 20px; }
+  .sk-card + .sk-card { padding-top: 22px; border-top: 1px solid var(--border-subtle); }
   .sk-form { max-width: 960px; gap: 24px; }
   .sk-card h2 { margin: 0 0 4px; font-size: 16px; letter-spacing: -0.015em; }
   .sk-card h3 { margin: 0; font-size: 12.5px; font-weight: 700; letter-spacing: 0.05em; text-transform: uppercase; color: var(--text-secondary); }
@@ -827,10 +824,7 @@
     justify-content: space-between;
     align-items: center;
     gap: 16px;
-    padding: 12px 14px;
-    border-radius: 10px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-subtle);
+    padding: 4px 0;
   }
   .sk-switch-row strong { display: block; font-size: 13px; margin-bottom: 2px; }
   .sk-search-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }

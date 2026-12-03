@@ -1,15 +1,26 @@
 <script lang="ts">
+  import { stageClass, stageShortName } from './quartusStages';
   import { onDestroy, onMount } from 'svelte';
   import { Badge, Button, EmptyState, Icon, Tabs } from '@ui';
   import QuartusVmCard from './QuartusVmCard.svelte';
   import { errorMessage } from './backend';
-  import { quartusVmCancelJob, quartusVmConfigGet, quartusVmStatus } from './tau-api';
+  import {
+    quartusNotifyPermission,
+    quartusNotifySettingsGet,
+    quartusNotifySettingsSet,
+    quartusNotifyTakeFocus,
+    quartusVmCancelJob,
+    quartusVmConfigGet,
+    quartusVmStatus,
+  } from './tau-api';
+  import { listen } from '@tauri-apps/api/event';
   import type {
     ActiveFitSummary,
     FitDetailItem,
     FitJobSummary,
     FitPhaseInfo,
     FitStatusResult,
+    QuartusNotifySettings,
     QuartusVmConfig,
     VmConfigResult,
     VmFolderUsage,
@@ -42,6 +53,11 @@
   const LS_CUSTOM_DETAILS_KEY = 'apdt.qv.customDetails';
 
   let tab: TabId = 'monitor';
+  let notify: QuartusNotifySettings | null = null;
+  let notifyPermission = 'granted';
+  let notifyBusy = false;
+  let focusJobId = '';
+  let unlistenNotified: (() => void) | null = null;
   let config: QuartusVmConfig | null = null;
   let status: FitStatusResult | null = null;
   let loading = false;
@@ -94,7 +110,67 @@
     }
   }
 
+  async function loadNotify() {
+    try {
+      notify = await quartusNotifySettingsGet();
+      notifyPermission = await quartusNotifyPermission();
+    } catch {
+      notify = null;
+    }
+  }
+
+  async function saveNotify(enabled: boolean, scope: string) {
+    notifyBusy = true;
+    try {
+      notify = await quartusNotifySettingsSet(enabled, scope);
+      notifyPermission = await quartusNotifyPermission();
+    } catch (e) {
+      sshError = errorMessage(e);
+    } finally {
+      notifyBusy = false;
+    }
+  }
+
+  /** A notification was shown or clicked: open that job in the Jobs tab. */
+  async function focusNotifiedJob() {
+    try {
+      const id = await quartusNotifyTakeFocus();
+      if (id) {
+        focusJobId = id;
+        tab = 'jobs';
+        void refreshStatus();
+      }
+    } catch {
+      /* not running inside the desktop shell */
+    }
+  }
+
+  /** `items: 4/13` and what a queued job waits on, from the matching active fit (opt-in markers / `waiting_on`). */
+  function jobExtras(job: FitJobSummary): string[] {
+    const fit = status?.active_fits?.find((f) => f.job_id === job.job_id);
+    const out: string[] = [];
+    if (fit?.items_label) out.push(fit.items_label);
+    if (fit?.waiting_on) out.push(`waiting: ${fit.waiting_on}`);
+    return out;
+  }
+
+  function etaLabel(job: FitJobSummary): string {
+    const eta = status?.eta_by_job?.[job.job_id];
+    if (!eta) return '';
+    const m = Math.round(eta.remaining_secs / 60);
+    const left = m >= 60 ? `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m` : `${m}m`;
+    return `~${left} left (${eta.label})`;
+  }
+
   onMount(async () => {
+    void loadNotify();
+    void focusNotifiedJob();
+    try {
+      unlistenNotified = await listen('quartus-job-notified', () => {});
+      if (typeof window !== 'undefined') window.addEventListener('focus', focusNotifiedJob);
+    } catch {
+      /* browser dev mode */
+    }
     const savedRefresh = readStorageJson<number>(LS_REFRESH_KEY, 0);
     if (REFRESH_OPTIONS.some((o) => o.secs === savedRefresh)) {
       autoRefreshSecs = savedRefresh;
@@ -121,6 +197,8 @@
   });
 
   onDestroy(() => {
+    unlistenNotified?.();
+    if (typeof window !== 'undefined') window.removeEventListener('focus', focusNotifiedJob);
     stopPolling();
     if (typeof window !== 'undefined') {
       window.removeEventListener('pointerdown', onWindowPointerDown);
@@ -414,43 +492,8 @@
     });
   }
 
-  function phaseColorClass(id: string): string {
-    switch (id) {
-      case 'map':
-        return 'seg-map';
-      case 'fit':
-        return 'seg-fit';
-      case 'asm':
-        return 'seg-asm';
-      case 'sta':
-        return 'seg-sta';
-      case 'eda':
-        return 'seg-eda';
-      case 'cdb':
-        return 'seg-cdb';
-      default:
-        return 'seg-other';
-    }
-  }
-
-  function phaseShortName(id: string, fallback: string): string {
-    switch (id) {
-      case 'map':
-        return 'Synthesis';
-      case 'fit':
-        return 'Fitter';
-      case 'asm':
-        return 'Assembler';
-      case 'sta':
-        return 'Timing (STA)';
-      case 'eda':
-        return 'EDA';
-      case 'cdb':
-        return 'MIF Update';
-      default:
-        return fallback;
-    }
-  }
+  const phaseColorClass = stageClass;
+  const phaseShortName = stageShortName;
 
   function hasPhaseMetrics(phases: FitPhaseInfo[]): boolean {
     return phases.some((p) => Boolean(p.avg_processors || p.peak_memory || p.detail));
@@ -991,7 +1034,7 @@
                             <code class="qv-fit-rev">-c {fit.revision}</code>
                           {/if}
                           {#if fit.current_phase_label}
-                            <span class="qv-live-pill">
+                            <span class={`qv-live-pill ${stageClass(fit.current_phase ?? "")}`}>
                               <span class="qv-pulse" aria-hidden="true"></span>
                               {fit.current_phase_label}
                             </span>
@@ -1058,7 +1101,7 @@
                         style={`grid-template-columns: repeat(${Math.min(Math.max(fit.phases.length, 1), 5)}, minmax(0, 1fr))`}
                       >
                         {#each fit.phases as phase, pIdx (phase.id)}
-                          <li class={`qv-phase-box st-${phase.state}`}>
+                          <li class={`qv-phase-box st-${phase.state} ${stageClass(phase.id)}`}>
                             <div class="qv-phase-bar" aria-hidden="true"></div>
                             <div class="qv-phase-head">
                               <span class="qv-phase-title-wrap">
@@ -1305,16 +1348,55 @@
               </div>
             </div>
 
+            {#if notify}
+              <div class="qv-notify">
+                <label class="qv-notify-toggle">
+                  <input
+                    type="checkbox"
+                    checked={notify.enabled}
+                    disabled={notifyBusy}
+                    on:change={(e) => saveNotify(e.currentTarget.checked, notify?.scope ?? 'mine')}
+                  />
+                  <span>Notify about Quartus jobs</span>
+                </label>
+                <select
+                  value={notify.scope}
+                  disabled={notifyBusy || !notify.enabled}
+                  aria-label="Notification scope"
+                  on:change={(e) => saveNotify(notify?.enabled ?? false, e.currentTarget.value)}
+                >
+                  <option value="mine">Jobs started from this Mac</option>
+                  <option value="all">All jobs on the VM</option>
+                </select>
+                <small class="qv-notify-hint">
+                  Off by default. Polls every {notify.poll_secs}s while the app runs (also in the menu bar). Notifies on job end,
+                  first error, a queue wait over 60 min, and a VM outage over 10 min; never on phases.
+                  {#if notifyPermission === 'denied'}
+                    <strong>Notifications are blocked:</strong> allow them in System Settings → Notifications.
+                  {:else if notify.enabled}
+                    If nothing appears, check System Settings → Notifications for this app.
+                  {/if}
+                  {#if notify.last_error}<em> Last poll failed: {notify.last_error}</em>{/if}
+                </small>
+              </div>
+            {/if}
+
             {#if !recentJobs.length}
               <p class="qv-empty-note">No <code>apdt quartus-fit</code> jobs recorded yet.</p>
             {:else}
               <ul class="qv-jobs">
                 {#each recentJobs as job (job.job_id)}
                   {@const jag = agentBadgeInfo(job.agent, 'apdt', 'vm')}
-                  <li>
+                  <li class:qv-job-focus={focusJobId === job.job_id}>
                     <div class="qv-job-main">
                       <div class="qv-job-title">
                         <Badge tone={jobTone(job.state)}>{job.state}</Badge>
+                        {#if etaLabel(job)}
+                          <span class="qv-eta" title={status?.eta_by_job?.[job.job_id]?.basis}>{etaLabel(job)}</span>
+                        {/if}
+                        {#each jobExtras(job) as extra}
+                          <span class="qv-eta">{extra}</span>
+                        {/each}
                         <span class={`qv-agent-pill sm ${jag.cls}`} title={jag.title}>
                           <Icon name={jag.icon} size={12} />
                           <span>{jag.label}</span>
@@ -1666,9 +1748,9 @@
     border-radius: 999px;
     font-size: 11.5px;
     font-weight: 600;
-    background: var(--info-bg);
-    color: var(--info-text);
-    border: 1px solid var(--info-border);
+    background: color-mix(in srgb, var(--stage, var(--stage-other)) 18%, transparent);
+    color: var(--text-strong);
+    border: 1px solid var(--stage, var(--info-border));
   }
   .qv-pulse {
     width: 7px;
@@ -1769,8 +1851,8 @@
     height: 3px;
     background: var(--border);
   }
-  .qv-phase-box.st-done .qv-phase-bar { background: var(--accent-solid); }
-  .qv-phase-box.st-running .qv-phase-bar { background: var(--info-border); }
+  .qv-phase-bar { background: var(--stage, var(--border)); }
+  .qv-phase-box.st-pending .qv-phase-bar { opacity: 0.45; }
   .qv-phase-box.st-failed .qv-phase-bar { background: var(--danger-border); }
   .qv-phase-box.st-done { border-color: var(--accent-soft-border); }
   .qv-phase-box.st-running {
@@ -1891,13 +1973,7 @@
     background-size: 14px 14px;
     animation: qv-stripe 1s linear infinite;
   }
-  .seg-map { background-color: #2f7d57; }
-  .seg-fit { background-color: #2c7da0; }
-  .seg-asm { background-color: #c89b3c; }
-  .seg-sta { background-color: #7c68b8; }
-  .seg-eda { background-color: #b4656f; }
-  .seg-cdb { background-color: #4f8f8b; }
-  .seg-other { background-color: #7d8590; }
+  .qv-tseg, .qv-tleg-dot { background-color: var(--stage, var(--stage-other)); }
 
   .qv-timeline-legend {
     display: flex;

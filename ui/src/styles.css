@@ -1,4 +1,16 @@
 :root {
+  --core-green: #34c759;
+  --core-blue: #0a84ff;
+  --core-yellow: #ffcc00;
+  --core-red: #ff3b30;
+  /* Quartus compile stages: one hue per stage everywhere (view, timeline, popover) */
+  --stage-map: #2f7d57;
+  --stage-fit: #2c7da0;
+  --stage-asm: #c89b3c;
+  --stage-sta: #7c68b8;
+  --stage-eda: #b4656f;
+  --stage-cdb: #4f8f8b;
+  --stage-other: #7d8590;
   color-scheme: light dark;
   accent-color: var(--accent-solid);
   font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
@@ -500,7 +512,47 @@ html,body,*{scrollbar-width:none}
 
 /* The side menu: the app name and the card selector stay put, the menu below them is the one thing that scrolls (the cores tree
    does not scroll inside it), and the note stays at the bottom. */
-aside#sidebar{overflow:hidden;padding-bottom:0}
+aside#sidebar{overflow:hidden;padding-bottom:0;z-index:30}
 aside#sidebar .brand,aside#sidebar .active-context{flex:none}
 aside#sidebar > nav{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;align-content:start;margin-right:-10px;padding-right:10px;padding-bottom:12px}
 aside#sidebar .offline{flex:none;margin-top:0;padding:10px 0 18px}
+
+.stage-map { --stage: var(--stage-map); }
+.stage-fit { --stage: var(--stage-fit); }
+.stage-asm { --stage: var(--stage-asm); }
+.stage-sta { --stage: var(--stage-sta); }
+.stage-eda { --stage: var(--stage-eda); }
+.stage-cdb { --stage: var(--stage-cdb); }
+.stage-other { --stage: var(--stage-other); }
+
+/* Quartus VM: notification settings + ETA (est) */
+.qv-notify {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--ctrl-radius);
+}
+.qv-notify-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.qv-notify-hint {
+  flex-basis: 100%;
+  color: var(--text-muted, inherit);
+}
+.qv-eta {
+  font-size: 12px;
+  color: var(--text-muted, inherit);
+  font-variant-numeric: tabular-nums;
+}
+.qv-jobs li.qv-job-focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--ctrl-radius);
+}

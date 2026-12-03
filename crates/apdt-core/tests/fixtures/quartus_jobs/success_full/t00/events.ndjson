@@ -1,0 +1,2 @@
+{"kind":"queued","ts":"2026-12-03T10:00:00Z","queued_behind":"fit-100-holder"}
+{"kind":"waiting_on","ts":"2026-12-03T10:00:03Z","holder_job_id":"fit-100-holder","holder_label":"hold","holder_agent":"codex","holder_project":"other","external_procs":[]}

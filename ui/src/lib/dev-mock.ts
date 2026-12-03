@@ -578,6 +578,11 @@ export function installDevMock(): void {
             in_sync: true,
             auto_synced_on_launch: true,
             error: null,
+            path_copies: [
+              { path: '/Users/dev/.cargo/bin/apdt', first: true, matches_bundled: true, version: '0.3.2' },
+            ],
+            path_mismatch: false,
+            path_first_mismatch: null,
           };
         case 'quartus_vm_config_get':
           return {
@@ -626,6 +631,13 @@ export function installDevMock(): void {
               : null,
           };
         }
+        case 'quartus_notify_settings_get':
+        case 'quartus_notify_settings_set':
+          return { enabled: Boolean(args.enabled), scope: (args.scope as string) ?? 'mine', poll_secs: 60, last_error: null };
+        case 'quartus_notify_permission':
+          return 'granted';
+        case 'quartus_notify_take_focus':
+          return null;
         case 'quartus_vm_status':
           return {
             host: 'taualpha@127.0.0.1',
@@ -1008,7 +1020,12 @@ export function installDevMock(): void {
         case 'plugin:event|unlisten':
           return null;
         case 'open_external_url':
+        case 'tray_open_main':
+        case 'tray_popover_hide':
           return null;
+        case 'tray_popover_settings_get':
+        case 'tray_popover_set_background_poll':
+          return { background_poll: false };
         case 'app_update_status':
         case 'app_update_check':
         case 'app_update_set_auto_check': {

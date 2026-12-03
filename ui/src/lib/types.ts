@@ -1028,6 +1028,10 @@ export type FitDetailItem = {
 
 export type ActiveFitSummary = {
   source: 'apdt' | 'external' | string;
+  items_label?: string | null;
+  items_done?: number | null;
+  items_total?: number | null;
+  waiting_on?: string | null;
   job_id?: string | null;
   label?: string | null;
   agent?: string | null;
@@ -1065,6 +1069,32 @@ export type FitStatusResult = {
   job?: FitJobSummary | null;
   log_tail: string[];
   recent_jobs?: FitJobSummary[];
+  /** Duration estimates (always labelled `est`) for queued/running jobs, keyed by job id. */
+  eta_by_job?: Record<string, FitEta>;
+  /** Single-job status only: batch progress from opt-in APDT_ITEM markers. */
+  items?: FitItemsProgress | null;
+};
+
+export type FitEta = {
+  finish_at: string;
+  remaining_secs: number;
+  basis: string;
+  label: 'est' | string;
+};
+
+export type FitItemsProgress = {
+  total: number | null;
+  started: number;
+  done: number;
+  failed: number;
+  running: string[];
+};
+
+export type QuartusNotifySettings = {
+  enabled: boolean;
+  scope: 'mine' | 'all' | string;
+  poll_secs: number;
+  last_error: string | null;
 };
 
 export type QuartusVmSaveArgs = {
@@ -1083,4 +1113,14 @@ export type CliSyncStatus = {
   in_sync: boolean;
   auto_synced_on_launch: boolean;
   error: string | null;
+  path_copies: CliPathCopy[];
+  path_mismatch: boolean;
+  path_first_mismatch: string | null;
+};
+
+export type CliPathCopy = {
+  path: string;
+  first: boolean;
+  matches_bundled: boolean;
+  version: string | null;
 };

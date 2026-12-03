@@ -138,8 +138,16 @@ pub(crate) fn positionals(args: &[String]) -> Vec<&str> {
                 | "--output-subdir"
                 | "--baseline"
                 | "--pull"
+                | "--until"
+                | "--after"
+                | "--wait-secs"
+                | "--queue-alert-mins"
+                | "--stall-mins"
                 | "--poll-secs"
                 | "--timeout-secs"
+                | "--max-unreachable-secs"
+                | "--state"
+                | "--label-prefix"
                 | "--exclude"
                 | "--if-busy"
                 | "--top"
@@ -1259,7 +1267,7 @@ fn help() {
            lint <package.zip|core-dir> [--json]\n\
            quartus-report [<dir>] [--map-rpt p] [--fit-rpt p] [--sta-rpt p] [--summary] [--ram-warnings] [--all-ram-warnings] [--json]\n\
            quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]\n\
-           quartus-fit <config|start|status|cancel|wait|pull|run> ... [--json]\n\
+           quartus-fit <config|start|status|history|cancel|events|watch|wait|pull|run> ... [--json]\n\
            card <list|check|install-plan|install|eject|role> ... [--json]\n\
            check-card <card-root> [--core-id id] [--only-issues] [--json]\n\
            report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]\n\
@@ -1293,6 +1301,7 @@ fn dispatch() -> Result<(), String> {
                 "name": "apdt",
                 "version": ver,
                 "git_sha": sha,
+                "commit": sha,
                 "build_time": build_time,
             }),
             || {
@@ -1337,24 +1346,41 @@ fn dispatch() -> Result<(), String> {
     }
 }
 
+/// Leading apdt error code (`E42: ...` -> `E42`), when the message carries one.
+fn leading_error_code(msg: &str) -> Option<&str> {
+    let (head, _) = msg.split_once(": ")?;
+    let digits = head.strip_prefix('E')?;
+    (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())).then_some(head)
+}
+
 fn main() -> ExitCode {
     let want_json = env::args().skip(1).any(|a| a == "--json");
     match dispatch() {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
+            // `quartus-fit wait/run` set a documented exit code (see `apdt quartus-fit --help`);
+            // every other failure keeps exit 1.
+            let (exit, quiet_json) = parity::exit_override().unwrap_or((1, false));
             if want_json {
-                let payload = json!({
-                    "ok": false,
-                    "error": msg,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string())
-                );
+                if !quiet_json {
+                    let mut payload = json!({
+                        "ok": false,
+                        "error": msg,
+                        "exit_code": exit,
+                    });
+                    if let Some(code) = leading_error_code(&msg) {
+                        payload["code"] = json!(code);
+                    }
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload)
+                            .unwrap_or_else(|_| payload.to_string())
+                    );
+                }
             } else {
                 eprintln!("error: {msg}");
             }
-            ExitCode::FAILURE
+            ExitCode::from(u8::try_from(exit).unwrap_or(1))
         }
     }
 }

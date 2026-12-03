@@ -1,4 +1,5 @@
 import App from './App.svelte';
+import TrayPopover from './lib/TrayPopover.svelte';
 import './styles.css';
 import { invoke } from '@tauri-apps/api/core';
 import { mount } from 'svelte';
@@ -9,13 +10,20 @@ import { initTheme } from './lib/themeStore';
 initTheme();
 
 // Slim scroll thumbs that appear when useful (lib/overlayScroll.ts).
-installOverlayScroll();
+// (not in the menu-bar popover: its fixed-position thumb fights the window's own scrolling there)
+if (new URLSearchParams(window.location.search).get('view') !== 'tray') installOverlayScroll();
 
 async function start() {
   const bootAt = performance.now();
   // Plain browser (no Tauri shell) in dev: run against a mocked backend.
   if (import.meta.env.DEV && !('__TAURI_INTERNALS__' in window)) {
     (await import('./lib/dev-mock')).installDevMock();
+  }
+  // Menu-bar popover window shares this bundle (`?view=tray`).
+  if (new URLSearchParams(window.location.search).get('view') === 'tray') {
+    document.documentElement.classList.add('tray-view');
+    mount(TrayPopover, { target: document.getElementById('app')! });
+    return;
   }
   mount(App, { target: document.getElementById('app')! });
 

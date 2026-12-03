@@ -13,9 +13,11 @@ use crate::{
     image_convert::{self, ImageSlot},
     inspect_card, inspect_card_core, menu_symptoms, openfpga_submit,
     package_editor::{self, PackagePatch, ScaffoldSpec},
+    quartus_events,
     quartus_fit::{
         self, FitStatusInput, PullFitInput, StartFitInput, SystemSshTransport, VmConfigInput,
     },
+    quartus_registry,
     quartus_report::{self, QuartusCompareInput, QuartusReportInput},
     skill_kb::{self, LearningDraft, LearningKind},
     taud, tpg,
@@ -31,7 +33,8 @@ use std::{
 pub const PROTOCOL_VERSION: &str = "2025-06-18";
 pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 pub const SERVER_NAME: &str = "analogue-pocket-dev-tools";
-pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// `<crate version>+<git commit>` (semver build metadata) so clients can prove which build answered.
+pub const SERVER_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("APDT_CORE_GIT_SHA"));
 
 std::thread_local! {
     static CALLER_AGENT_CTX: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -759,14 +762,64 @@ pub fn list_tools() -> Vec<Value> {
                     "identity_file": { "type": "string" },
                     "job_id": { "type": "string", "description": "Job ID returned by pocket_quartus_fit_start (omit to list recent jobs & lock status)." },
                     "tail_lines": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Trailing lines of fit.log to return (default 40)." },
-                    "cancel": { "type": "boolean", "description": "Send SIGTERM to the queued/running job and mark it canceled (default false)." }
+                    "cancel": { "type": "boolean", "description": "Send SIGTERM to the queued/running job and mark it canceled (default false)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "List mode: max recent jobs returned (default 20, max 200)." },
+                    "state": { "type": "string", "enum": ["queued", "running", "succeeded", "failed", "canceled", "lost"], "description": "List mode: only jobs in this state." },
+                    "label_prefix": { "type": "string", "description": "List mode: only jobs whose label starts with this prefix." },
+                    "project": { "type": "string", "description": "List mode: only jobs recorded for this project name." },
+                    "mine": { "type": "boolean", "description": "List mode: only jobs whose agent and project match this caller's detected values." }
                 }
             }),
             ToolHints::read_only("Check VM Quartus Fit Status"),
         ),
         tool_def(
+            "pocket_quartus_fit_cancel",
+            "Cancel ONE detached SSH Quartus fit job by explicit job_id: SIGTERM to the queued/running job's own child and wrapper process group, marks it canceled. Never touches a job, lock or process the caller did not name. Same payload as pocket_quartus_fit_status (job state after the cancel). `pocket_quartus_fit_status` with cancel=true still works.",
+            json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "job_id": { "type": "string", "description": "Job ID returned by pocket_quartus_fit_start (required: cancel never applies to 'all' or 'mine')." }
+                }
+            }),
+            ToolHints::destructive("Cancel VM Quartus Fit Job", true, true),
+        ),
+        tool_def(
+            "pocket_quartus_fit_events",
+            "Derived, append-only events for one detached SSH Quartus fit job (queued, waiting_on, started, phase_started/phase_finished, settings_confirmed/settings_mismatch, error_seen, succeeded/failed/canceled/lost), read-only on the VM. after=N returns only events with seq > N; wait_secs (0-55) long-polls for a new event. Result: {job, events, next_after, terminal, signals, status}.",
+            json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "job_id": { "type": "string", "description": "Job ID returned by pocket_quartus_fit_start." },
+                    "after": { "type": "integer", "minimum": 0, "description": "Return only events with seq greater than this (default 0 = all)." },
+                    "wait_secs": { "type": "integer", "minimum": 0, "maximum": 55, "description": "Long-poll: return as soon as a new event exists (or the job is terminal), or after this many seconds (default 0)." }
+                }
+            }),
+            ToolHints::read_only("Quartus Fit Job Events"),
+        ),
+        tool_def(
+            "pocket_quartus_fit_history",
+            "Read the local Quartus fit job registry (quartus-fit-jobs.jsonl in the apdt config dir): one merged entry per job started from this Mac or seen terminal by any apdt command (label, project, branch, requested settings, queued/started/finished UTC, duration, exit code, apdt version + commit). Read-only; never contacts the VM.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "label_prefix": { "type": "string", "description": "Only jobs whose label starts with this prefix." },
+                    "project": { "type": "string", "description": "Only jobs recorded for this project name." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Max jobs returned, newest first (default 20)." }
+                }
+            }),
+            ToolHints::read_only("Quartus Fit Job History"),
+        ),
+        tool_def(
             "pocket_quartus_fit_pull",
-            "Pull .map.rpt/.fit.rpt/.sta.rpt/.asm.rpt (and optionally .rbf/extra globs) from a finished SSH VM job into local_out_dir (searching output_files/, then project root, then recursively discovering the newest *.fit/map/sta.rpt under remote_dir, and failing cleanly if 0 files match), then automatically analyze/compare reports.",
+            "Pull .map/.fit/.sta/.asm.rpt, *.summary, *.flow.rpt, *.smsg, *.done (and optionally .rbf/extra globs) plus the job record (_apdt_job/: fit.log, meta.env, run.sh, exit_code, manifest.json with sha256 of every pulled file) from a finished SSH VM job into local_out_dir (searching output_files/, then project root, then recursively discovering the newest *.fit/map/sta.rpt under remote_dir, and failing cleanly if 0 files match), then automatically analyze/compare reports.",
             json!({
                 "type": "object",
                 "required": ["local_out_dir"],
@@ -1778,6 +1831,7 @@ fn call_tool_inner(
             };
             let cfg_dir = quartus_fit::resolve_default_config_dir();
             let res = quartus_fit::start_fit(&SystemSshTransport, &cfg_dir, &input)?;
+            quartus_registry::record_start(&cfg_dir, &input, &res);
             json_tool_ok(&res)
         }
         "pocket_quartus_fit_status" => {
@@ -1791,9 +1845,71 @@ fn call_tool_inner(
                 job_id: opt_str(args, "job_id").map(str::to_string),
                 tail_lines: opt_usize(args, "tail_lines")?,
                 cancel: opt_bool(args, "cancel").unwrap_or(false),
+                limit: opt_usize(args, "limit")?,
+                state: opt_str(args, "state").map(str::to_string),
+                label_prefix: opt_str(args, "label_prefix").map(str::to_string),
+                project: opt_str(args, "project").map(str::to_string),
+                mine: opt_bool(args, "mine").unwrap_or(false),
             };
             let cfg_dir = quartus_fit::resolve_default_config_dir();
             let res = quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &input)?;
+            quartus_registry::record_status(&cfg_dir, &res);
+            let mut out = serde_json::to_value(&res)
+                .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+            quartus_registry::annotate_status_json(&cfg_dir, &res, &mut out);
+            json_tool_ok(&out)
+        }
+        "pocket_quartus_fit_cancel" => {
+            let input = FitStatusInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                job_id: Some(req_str(args, "job_id")?.to_string()),
+                tail_lines: None,
+                cancel: true,
+                limit: None,
+                state: None,
+                label_prefix: None,
+                project: None,
+                mine: false,
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &input)?;
+            quartus_registry::record_status(&cfg_dir, &res);
+            let mut out = serde_json::to_value(&res)
+                .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+            quartus_registry::annotate_status_json(&cfg_dir, &res, &mut out);
+            json_tool_ok(&out)
+        }
+        "pocket_quartus_fit_events" => {
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_events::events_tool(
+                &SystemSshTransport,
+                &cfg_dir,
+                opt_str(args, "host"),
+                args.get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                opt_str(args, "identity_file"),
+                req_str(args, "job_id")?,
+                args.get("after").and_then(Value::as_u64).unwrap_or(0),
+                args.get("wait_secs").and_then(Value::as_u64).unwrap_or(0),
+            )?;
+            json_tool_ok(&res)
+        }
+        "pocket_quartus_fit_history" => {
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_registry::history(
+                &cfg_dir,
+                &quartus_registry::HistoryQuery {
+                    label_prefix: opt_str(args, "label_prefix").map(str::to_string),
+                    project: opt_str(args, "project").map(str::to_string),
+                    limit: opt_usize(args, "limit")?,
+                },
+            )?;
             json_tool_ok(&res)
         }
         "pocket_quartus_fit_pull" => {

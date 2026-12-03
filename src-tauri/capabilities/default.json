@@ -3,12 +3,14 @@
   "identifier": "default",
   "description": "Capabilities for Analogue Pocket Dev Tools main window.",
   "windows": [
-    "main"
+    "main",
+    "tray"
   ],
   "permissions": [
     "core:default",
     "core:event:default",
     "core:window:allow-set-theme",
-    "dialog:default"
+    "dialog:default",
+    "notification:default"
   ]
 }
