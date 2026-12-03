@@ -243,6 +243,7 @@
     display: flex;
     gap: 8px;
     padding-top: 12px;
+    margin-left: -10px; /* ghost buttons carry their own inner padding; align the text with the rows */
   }
   .st-accents {
     display: flex;
