@@ -454,12 +454,10 @@ const ok = (msg) => {
   await p.locator('.ms-list').first().getByText('Connected (HTTP)', { exact: true }).first().waitFor({ state: 'visible' });
   ok('MCP Server view toggles server, Hide to Tray, and Connect (HTTP)');
 
-  // Navigate to Skill & KB view and exercise Browse & Sync + Learn & Pull Requests tabs
+  // Navigate to Skill & KB view and exercise Browse, Learn & Pull Requests and Sync tabs
   await nav.getByRole('button', { name: 'Skill & KB', exact: true }).click();
   await p.locator('#skill-title').waitFor({ state: 'visible' });
 
-  await p.getByRole('button', { name: 'Check for Updates', exact: true }).click();
-  await p.locator('.sk-ok', { hasText: 'Updated to commit' }).waitFor({ state: 'visible' });
   await p.getByLabel('Search skill knowledge base').fill('interact');
   await p.getByLabel('Filter KB trust status').selectOption('hardware-validated');
   const kb79Btn = p.locator('.sk-doc-list').getByRole('button', { name: /KB-079/ });
@@ -468,12 +466,17 @@ const ok = (msg) => {
   const readerText = await p.locator('.sk-doc-reader').innerText();
   assert.ok(readerText.includes('KB-079'), 'Expected KB-079 in doc reader');
   assert.ok(readerText.includes('Analogue Pocket silently caps Interact UI variables.'), 'Expected KB-079 markdown body');
-  ok('Skill & KB Browse & Sync tab checks updates, filters KB entries, and reads KB-079');
+  ok('Skill & KB Browse tab filters KB entries and reads KB-079');
+
+  await p.getByRole('tab', { name: /^Sync/ }).click();
+  await p.getByRole('button', { name: 'Check for Updates', exact: true }).click();
+  await p.locator('.sk-ok', { hasText: 'Updated to commit' }).waitFor({ state: 'visible' });
+  ok('Skill & KB Sync tab checks updates');
 
   await p.getByRole('tab', { name: /Learn & Pull Requests/ }).click();
   await p.getByLabel('Entry Title').fill('SDRAM clock phase margin check');
   await p.getByLabel('Claim').fill('Shifting SDRAM clock by -2.5ns eliminates read errors at 133 MHz.');
-  await p.getByLabel(/^Evidence \(/).fill('Verified with 10 Quick Check runs on hardware.');
+  await p.locator('#learn-evidence').fill('Verified with 10 Quick Check runs on hardware.');
   await p.getByRole('button', { name: 'Preview Markdown', exact: true }).click();
   await p.locator('.sk-preview').waitFor({ state: 'visible' });
   await p.getByRole('button', { name: 'Save to Learn Queue', exact: true }).click();

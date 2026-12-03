@@ -4,9 +4,7 @@
 
 use apdt_core::{
     ErrorCode, TauError,
-    quartus_fit::{
-        self, CmdOut, FitStatusInput, PullFitInput, SshConn, SshTransport, render_run_script,
-    },
+    quartus_fit::{self, CmdOut, PullFitInput, SshConn, SshTransport, render_run_script},
     quartus_wait::{
         self, EXIT_JOB_CANCELED, EXIT_JOB_FAILED, EXIT_JOB_LOST, EXIT_NOT_FOUND, EXIT_OK,
         EXIT_OTHER, EXIT_TIMEOUT, EXIT_UNREACHABLE, RetryFailure, WaitClock, WaitEvent,
@@ -513,6 +511,7 @@ mod run_sh {
 #[cfg(unix)]
 mod local_status {
     use super::*;
+    use apdt_core::quartus_fit::FitStatusInput;
     use std::{io::Write, process::Command, process::Stdio};
 
     /// Runs the generated remote script with the local `sh` (no network).

@@ -1,0 +1,5 @@
+Info: Command: quartus_sh --flow compile x
+Info: Running Quartus Prime Analysis & Synthesis
+Info: Processing started: Thu Dec  3 10:20:05 2026
+Error (12007): Top-level design entity "probe" is undefined
+Error: Quartus Prime Analysis & Synthesis was unsuccessful. 1 error, 0 warnings

@@ -1,0 +1,9 @@
+Info: Command: quartus_sh --flow compile x
+Info: Running Quartus Prime Analysis & Synthesis
+Info: Processing started: Thu Dec  3 10:20:05 2026
+Info: Elaborating module 0
+Info: Elaborating module 1
+Info: Elaborating module 2
+Info: Elaborating module 3
+Info: Elaborating module 4
+Info: Elaborating module 5

@@ -192,8 +192,13 @@ let mockGhAuth = {
 };
 
 export function installDevMock(): void {
-  const w = window as unknown as { __TAURI_INTERNALS__?: Record<string, unknown> };
+  const w = window as unknown as {
+    __TAURI_INTERNALS__?: Record<string, unknown>;
+    __TAURI_EVENT_PLUGIN_INTERNALS__?: Record<string, unknown>;
+  };
   if (w.__TAURI_INTERNALS__) return;
+  // `unlisten()` from @tauri-apps/api/event calls this when a view stops listening.
+  w.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
 
   w.__TAURI_INTERNALS__ = {
     invoke: async (cmd: string, args: Record<string, unknown> = {}) => {

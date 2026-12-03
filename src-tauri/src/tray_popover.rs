@@ -251,6 +251,7 @@ pub fn tray_popover_hide(app: AppHandle) {
 pub fn tray_set_cores(app: AppHandle, used: Option<u32>, total: u32) -> Result<(), TauError> {
     // Dock icon badge (colored like the tray pill): count of cores in use (cleared when idle or unknown).
     if let Some(main) = app.get_webview_window("main") {
+        #[cfg(target_os = "macos")]
         let _ = main.set_badge_label(None::<String>);
         crate::dock_badge::set(&app, used.filter(|u| *u > 0), total);
     }

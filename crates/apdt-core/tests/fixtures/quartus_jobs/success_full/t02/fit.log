@@ -1,0 +1,7 @@
+Info: Command: quartus_sh --flow compile x
+Info: Running Quartus Prime Analysis & Synthesis
+Info: Processing started: Thu Dec  3 10:20:05 2026
+Info: Quartus Prime Analysis & Synthesis was successful. 0 errors, 4 warnings
+Info: Peak virtual memory: 1250 megabytes
+Info: Processing ended: Thu Dec  3 10:38:33 2026
+Info: Elapsed time: 00:18:28

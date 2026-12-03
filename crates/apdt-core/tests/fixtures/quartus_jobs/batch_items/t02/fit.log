@@ -1,0 +1,5 @@
+Info: Command: batch.sh
+APDT_ITEMS total=2
+APDT_ITEM name=alpha state=started
+APDT_ITEM name=alpha state=finished exit=0
+APDT_ITEM name=beta state=started
