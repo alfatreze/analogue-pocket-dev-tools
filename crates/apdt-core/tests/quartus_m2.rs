@@ -1357,7 +1357,28 @@ mod run_sh {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        assert!(saw, "waiting_on never listed the external process");
+        if !saw {
+            let ps = Command::new("sh")
+                .args([
+                    "-c",
+                    "ps -eo pid=,etime=,args= 2>&1 | grep -E 'quartus_|sleep' | head -n 20",
+                ])
+                .env("PATH", "/usr/bin:/bin")
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default();
+            let files: Vec<String> = fs::read_dir(env.job_dir())
+                .map(|d| {
+                    d.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect()
+                })
+                .unwrap_or_default();
+            panic!(
+                "waiting_on never listed the external process\nwaiting_on={:?}\njob dir files={files:?}\nps:\n{ps}",
+                env.read("waiting_on")
+            );
+        }
         // While queued, the derived events show the blocker (names/pids only).
         let evs = env.derive();
         let w = evs
