@@ -3,6 +3,8 @@
   import { Badge, Button, Icon, ToggleSwitch } from '@ui';
   import { errorMessage } from './backend';
   import {
+    cliSyncNow,
+    cliSyncStatus,
     hideToBackground,
     mcpClientConfigure,
     mcpClientsList,
@@ -12,13 +14,15 @@
     mcpServerStop,
     openMacosFolderPermissions,
   } from './tau-api';
-  import type { McpClientEntry, McpServerStatus } from './types';
+  import type { CliSyncStatus, McpClientEntry, McpServerStatus } from './types';
 
   export let onStatusChange: (running: boolean) => void = () => {};
   export let runInBackground = true;
   export let onToggleBackground: (enabled: boolean) => void = () => {};
 
   let status: McpServerStatus | null = null;
+  let cliStatus: CliSyncStatus | null = null;
+  let cliSyncBusy = false;
   let clients: McpClientEntry[] = [];
   let portInput = '41737';
   let exposeLan = false;
@@ -48,15 +52,31 @@
 
   async function refreshServer() {
     try {
-      const [s, c] = await Promise.all([mcpServerStatus(), mcpClientsList()]);
+      const [s, c, cs] = await Promise.all([mcpServerStatus(), mcpClientsList(), cliSyncStatus()]);
       status = s;
       clients = c;
+      cliStatus = cs;
       portInput = String(s.port || 41737);
       exposeLan = s.expose_lan;
       autoStart = s.auto_start;
       onStatusChange(s.running);
     } catch (e) {
       serverError = errorMessage(e);
+    }
+  }
+
+  async function syncCliNow() {
+    cliSyncBusy = true;
+    serverError = '';
+    try {
+      cliStatus = await cliSyncNow();
+      if (cliStatus.error) {
+        serverError = cliStatus.error;
+      }
+    } catch (e) {
+      serverError = errorMessage(e);
+    } finally {
+      cliSyncBusy = false;
     }
   }
 
@@ -277,6 +297,40 @@
           <Button variant="secondary" size="sm" on:click={openFolderPermissions}>
             <Icon name="gear" size={14} />
             Open Files &amp; Folders Settings
+          </Button>
+        </div>
+      {/if}
+
+      {#if cliStatus}
+        <div class="ms-row ms-subbar">
+          <div class="ms-perm-copy">
+            <div class="ms-status-ident">
+              <strong>Standalone <code>apdt</code> CLI</strong>
+              <Badge tone={cliStatus.in_sync ? 'accent' : cliStatus.bundled_available ? 'warn' : 'neutral'}>
+                {#if cliStatus.in_sync}
+                  v{cliStatus.installed_version || cliStatus.app_version} · in sync
+                {:else if cliStatus.bundled_available}
+                  Out of sync (app v{cliStatus.app_version})
+                {:else}
+                  Sidecar not bundled
+                {/if}
+              </Badge>
+            </div>
+            <span class="ms-hint">
+              {#if cliStatus.primary_path}
+                Auto-synced on launch to <code>{cliStatus.primary_path}</code>.
+              {:else}
+                Synced automatically to user PATH on launch.
+              {/if}
+            </span>
+          </div>
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={cliSyncBusy || !cliStatus.bundled_available}
+            on:click={syncCliNow}
+          >
+            {cliSyncBusy ? 'Syncing…' : cliStatus.in_sync ? 'Re-sync CLI' : 'Sync CLI'}
           </Button>
         </div>
       {/if}

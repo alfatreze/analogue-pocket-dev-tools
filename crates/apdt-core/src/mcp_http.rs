@@ -78,6 +78,7 @@ pub struct McpServerSnapshot {
 #[derive(Clone)]
 struct SessionInfo {
     protocol_version: String,
+    client_name: Option<String>,
     last_seen: u64,
 }
 
@@ -1092,6 +1093,7 @@ fn handle_connection(
 
             let now = unix_now();
             let mut active_proto: Option<String> = None;
+            let mut active_client: Option<String> = None;
             if let Some(ref sid) = req_session {
                 let is_terminated =
                     state
@@ -1111,16 +1113,16 @@ fn handle_connection(
                         &[],
                     );
                 }
-                let found_proto = state.sessions.lock().ok().and_then(|mut active| {
+                let found_session = state.sessions.lock().ok().and_then(|mut active| {
                     prune_sessions(&mut active, now);
                     if let Some(info) = active.get_mut(sid) {
                         info.last_seen = now;
-                        Some(info.protocol_version.clone())
+                        Some((info.protocol_version.clone(), info.client_name.clone()))
                     } else {
                         None
                     }
                 });
-                let Some(proto) = found_proto else {
+                let Some((proto, client_name)) = found_session else {
                     return write_json(
                         &mut stream,
                         "404 Not Found",
@@ -1130,7 +1132,42 @@ fn handle_connection(
                     );
                 };
                 active_proto = Some(proto);
+                active_client = client_name;
             }
+
+            let extract_client = |v: &Value| -> Option<String> {
+                let pick = |item: &Value| -> Option<String> {
+                    if item.get("method").and_then(Value::as_str) != Some("initialize") {
+                        return None;
+                    }
+                    item.pointer("/params/clientInfo/name")
+                        .and_then(Value::as_str)
+                        .map(mcp::normalize_agent_name)
+                        .filter(|s| !s.is_empty())
+                };
+                match v {
+                    Value::Array(items) => items.iter().find_map(pick),
+                    single => pick(single),
+                }
+            };
+            let ua_client = req
+                .headers
+                .get("user-agent")
+                .map(|u| mcp::normalize_agent_name(u))
+                .filter(|n| {
+                    matches!(
+                        n.as_str(),
+                        "claude-code"
+                            | "codex"
+                            | "antigravity"
+                            | "gemini-cli"
+                            | "cursor"
+                            | "windsurf"
+                            | "vscode"
+                    )
+                });
+            let init_client = extract_client(&payload).or(ua_client);
+            let effective_client = active_client.or_else(|| init_client.clone());
 
             let session_proto_hint = active_proto.as_deref().or_else(|| {
                 req.headers
@@ -1144,27 +1181,36 @@ fn handle_connection(
                 .unwrap_or(mcp::PROTOCOL_VERSION)
                 .to_string();
 
-            let out_value: Option<Value> = if let Some(items) = payload.as_array() {
-                let mut responses = Vec::new();
-                for item in items {
-                    let resp =
-                        mcp::handle_message_with_protocol(item, callbacks, session_proto_hint);
-                    log_rpc_result(state, item, resp.as_ref());
-                    if let Some(r) = resp {
-                        responses.push(r);
+            let out_value: Option<Value> =
+                mcp::with_caller_agent(effective_client.as_deref(), || {
+                    if let Some(items) = payload.as_array() {
+                        let mut responses = Vec::new();
+                        for item in items {
+                            let resp = mcp::handle_message_with_protocol(
+                                item,
+                                callbacks,
+                                session_proto_hint,
+                            );
+                            log_rpc_result(state, item, resp.as_ref());
+                            if let Some(r) = resp {
+                                responses.push(r);
+                            }
+                        }
+                        if responses.is_empty() {
+                            None
+                        } else {
+                            Some(Value::Array(responses))
+                        }
+                    } else {
+                        let resp = mcp::handle_message_with_protocol(
+                            &payload,
+                            callbacks,
+                            session_proto_hint,
+                        );
+                        log_rpc_result(state, &payload, resp.as_ref());
+                        resp
                     }
-                }
-                if responses.is_empty() {
-                    None
-                } else {
-                    Some(Value::Array(responses))
-                }
-            } else {
-                let resp =
-                    mcp::handle_message_with_protocol(&payload, callbacks, session_proto_hint);
-                log_rpc_result(state, &payload, resp.as_ref());
-                resp
-            };
+                });
 
             if let Some(ref v) = out_value
                 && let Some(p) = extract_negotiated_protocol(v)
@@ -1176,6 +1222,7 @@ fn handle_connection(
                         sid.clone(),
                         SessionInfo {
                             protocol_version: p.to_string(),
+                            client_name: init_client.clone(),
                             last_seen: now,
                         },
                     );

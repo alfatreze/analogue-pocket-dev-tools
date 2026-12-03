@@ -4689,6 +4689,95 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
 }
 
 #[test]
+fn quartus_active_fits_parses_phases_flow_rpt_agent_and_branch() {
+    use apdt_core::{
+        mcp::{normalize_agent_name, with_caller_agent},
+        quartus_fit::{
+            detect_caller_agent, detect_git_project_and_branch, parse_active_fits,
+            parse_elapsed_secs,
+        },
+    };
+
+    assert_eq!(parse_elapsed_secs("01:46"), Some(106));
+    assert_eq!(parse_elapsed_secs("01:03:30"), Some(3810));
+    assert_eq!(parse_elapsed_secs("1-02:03:04"), Some(93784));
+
+    assert_eq!(normalize_agent_name("Claude Code"), "claude-code");
+    assert_eq!(normalize_agent_name("OpenAI Codex CLI"), "codex");
+    assert_eq!(normalize_agent_name("Antigravity 2.0"), "antigravity");
+    assert_eq!(normalize_agent_name("gemini-cli"), "gemini-cli");
+
+    with_caller_agent(Some("Antigravity"), || {
+        assert_eq!(detect_caller_agent(None), "antigravity");
+        assert_eq!(detect_caller_agent(Some("claude")), "claude-code");
+    });
+
+    let repo_dir = ScratchDir::new("apdt-git-repo");
+    fs::create_dir_all(repo_dir.path().join(".git")).unwrap();
+    fs::write(
+        repo_dir.path().join(".git/HEAD"),
+        "ref: refs/heads/feat/quartus-phases\n",
+    )
+    .unwrap();
+    let nested = repo_dir.path().join("src/fpga");
+    fs::create_dir_all(&nested).unwrap();
+    let (proj, branch) = detect_git_project_and_branch(Some(&nested.to_string_lossy()));
+    assert_eq!(
+        proj.as_deref(),
+        repo_dir.path().file_name().and_then(|n| n.to_str())
+    );
+    assert_eq!(branch.as_deref(), Some("feat/quartus-phases"));
+
+    let sample = "\
+---APDT_JOBS_START---
+fit-1796300000-probe_area90|running|probe_area90|/home/taualpha/tau-local/probe_area90|2026-12-03T11:34:00Z||2026-12-03T11:34:02Z||claude-code|dethrace-clash|feat/gpu-int5
+---APDT_JOBS_END---
+---APDT_JOB_PIDS_START---
+fit-1796300000-probe_area90\tprobe_area90\t205400\t205422
+---APDT_JOB_PIDS_END---
+---APDT_PROC_DETAIL_START---
+205422 205400 taualpha 0.1 1.8 01:03:30 quartus_sh --flow compile probe.qpf -c probe
+258692 205422 taualpha 152.0 13.0 01:46 quartus_sta --ipc_flow=15 --ipc_mode --smart probe -c probe
+---APDT_PROC_DETAIL_END---
+---APDT_FIT_TELEMETRY_START---
+FIT_JOB\tfit-1796300000-probe_area90\tprobe_area90\t2026-12-03T11:34:02Z\t/home/taualpha/tau-local/probe_area90\t\tclaude-code\tdethrace-clash\tfeat/gpu-int5
+RPT\t; Flow Elapsed Time ;;;
+RPT\t; Analysis & Synthesis ; 00:03:18 ; 3.4 ; 5180 MB ;
+RPT\t; Fitter ; 00:57:54 ; 2.9 ; 7420 MB ;
+RPT\t; Assembler ; 00:00:22 ; 1.0 ; 4910 MB ;
+RPT\t; Total ; 01:01:34 ; -- ; -- ;
+MIL\tInfo: Quartus Prime Fitter was successful. 0 errors, 3 warnings
+MIL\tInfo: Fitter placement operations ending: elapsed time is 00:11:42
+MIL\tInfo: Running Quartus Prime Timing Analyzer
+TAIL\tInfo (332104): Reading SDC File: probe.sdc
+FIT_END
+---APDT_FIT_TELEMETRY_END---
+";
+
+    let fits = parse_active_fits(sample);
+    assert_eq!(fits.len(), 1);
+    let fit = &fits[0];
+    assert_eq!(fit.source, "apdt");
+    assert_eq!(fit.agent.as_deref(), Some("claude-code"));
+    assert_eq!(fit.project_name.as_deref(), Some("dethrace-clash"));
+    assert_eq!(fit.git_branch.as_deref(), Some("feat/gpu-int5"));
+    assert_eq!(fit.project.as_deref(), Some("probe.qpf"));
+    assert_eq!(fit.revision.as_deref(), Some("probe"));
+    assert_eq!(fit.current_phase.as_deref(), Some("sta"));
+    assert_eq!(fit.current_phase_label.as_deref(), Some("Timing Analyzer"));
+    assert_eq!(fit.total_elapsed.as_deref(), Some("01:03:30"));
+    assert_eq!(fit.phases.len(), 4);
+    assert_eq!(fit.phases[0].state, "done");
+    assert_eq!(fit.phases[0].elapsed.as_deref(), Some("03:18"));
+    assert_eq!(fit.phases[1].state, "done");
+    assert_eq!(fit.phases[1].peak_memory.as_deref(), Some("7420 MB"));
+    assert_eq!(fit.phases[2].state, "done");
+    assert_eq!(fit.phases[3].state, "running");
+    assert_eq!(fit.phases[3].elapsed.as_deref(), Some("01:46"));
+    assert_eq!(fit.log_tail.len(), 1);
+}
+
+#[test]
 fn quartus_fit_status_telemetry_parses_resources_folders_and_owners() {
     use apdt_core::quartus_fit::{
         CmdOut, FitStatusInput, QuartusVmConfig, SshConn, SshTransport, check_status,

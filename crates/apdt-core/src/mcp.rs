@@ -33,6 +33,73 @@ pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", 
 pub const SERVER_NAME: &str = "analogue-pocket-dev-tools";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+std::thread_local! {
+    static CALLER_AGENT_CTX: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn normalize_agent_name(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    if lower.contains("claude") || lower.contains("anthropic") {
+        return "claude-code".to_string();
+    }
+    if lower.contains("codex") || lower.contains("openai") || lower.contains("chatgpt") {
+        return "codex".to_string();
+    }
+    if lower.contains("antigravity") || lower == "agy" || lower.starts_with("agy-") {
+        return "antigravity".to_string();
+    }
+    if lower.contains("gemini") {
+        return "gemini-cli".to_string();
+    }
+    if lower.contains("cursor") {
+        return "cursor".to_string();
+    }
+    if lower.contains("windsurf") || lower.contains("codeium") {
+        return "windsurf".to_string();
+    }
+    if lower.contains("copilot") || lower.contains("vscode") || lower.contains("visual studio code")
+    {
+        return "vscode".to_string();
+    }
+    let clean: String = lower
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    clean.trim_matches('-').to_string()
+}
+
+pub fn current_caller_agent() -> Option<String> {
+    CALLER_AGENT_CTX.with(|c| c.borrow().clone())
+}
+
+struct CallerAgentReset(Option<String>);
+impl Drop for CallerAgentReset {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        CALLER_AGENT_CTX.with(|c| *c.borrow_mut() = prev);
+    }
+}
+
+pub fn with_caller_agent<R>(agent: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let normalized = agent.map(normalize_agent_name).filter(|s| !s.is_empty());
+    let prev = CALLER_AGENT_CTX.with(|c| c.borrow_mut().replace(normalized.unwrap_or_default()));
+    if CALLER_AGENT_CTX.with(|c| c.borrow().as_deref() == Some("")) {
+        CALLER_AGENT_CTX.with(|c| *c.borrow_mut() = prev.clone());
+        return f();
+    }
+    let _guard = CallerAgentReset(prev);
+    f()
+}
+
 const LIBRARY_PLATFORMS_JSON: &str = include_str!("../data/library_platforms.json");
 
 type SubmitCallback =
@@ -667,7 +734,10 @@ pub fn list_tools() -> Vec<Value> {
                     "sanitize_identifiers": { "type": "boolean", "description": "Rewrite Clash IEEE-1364 escaped identifiers (\\foo.bar ) inside VM copies of .v/.sv files before compiling while preserving strings and comments (default false)." },
                     "update_mif": { "type": "string", "description": "Local .mif file to upload and swap into db/ before running quartus_cdb --update_mif && quartus_asm (requires existing remote_dir or local_src)." },
                     "update_mif_target": { "type": "string", "description": "Optional glob/path relative to project dir for update_mif (defaults to 'db/*.ram0_sprom_*.hdl.mif')." },
-                    "qsf_append_files": { "type": "array", "items": { "type": "string" }, "description": "Local QSF fragment files (macros/assignments) uploaded and appended to the target .qsf before compiling, placed before apdt seed/global overrides." }
+                    "qsf_append_files": { "type": "array", "items": { "type": "string" }, "description": "Local QSF fragment files (macros/assignments) uploaded and appended to the target .qsf before compiling, placed before apdt seed/global overrides." },
+                    "agent": { "type": "string", "description": "Optional caller/AI agent identifier (auto-detected from MCP clientInfo or environment when omitted)." },
+                    "project_name": { "type": "string", "description": "Optional local project/repo name override (auto-detected from git root or local_src when omitted)." },
+                    "git_branch": { "type": "string", "description": "Optional local git branch override (auto-detected from .git/HEAD when omitted)." }
                 }
             }),
             ToolHints {
@@ -1702,6 +1772,9 @@ fn call_tool_inner(
                 update_mif: opt_str(args, "update_mif").map(str::to_string),
                 update_mif_target: opt_str(args, "update_mif_target").map(str::to_string),
                 qsf_append_files: str_vec(args, "qsf_append_files"),
+                agent: opt_str(args, "agent").map(str::to_string),
+                project_name: opt_str(args, "project_name").map(str::to_string),
+                git_branch: opt_str(args, "git_branch").map(str::to_string),
             };
             let cfg_dir = quartus_fit::resolve_default_config_dir();
             let res = quartus_fit::start_fit(&SystemSshTransport, &cfg_dir, &input)?;
@@ -2791,6 +2864,22 @@ fn dispatch_stdio_frame(
     }
 }
 
+fn extract_initialize_client_name(val: &Value) -> Option<String> {
+    let pick = |item: &Value| -> Option<String> {
+        if item.get("method").and_then(Value::as_str) != Some("initialize") {
+            return None;
+        }
+        item.pointer("/params/clientInfo/name")
+            .and_then(Value::as_str)
+            .map(normalize_agent_name)
+            .filter(|s| !s.is_empty())
+    };
+    match val {
+        Value::Array(items) => items.iter().find_map(pick),
+        single => pick(single),
+    }
+}
+
 /// Runs the newline-delimited JSON-RPC 2.0 MCP server loop over `reader` and `writer`.
 pub fn serve_stdio<R: BufRead, W: Write>(
     mut reader: R,
@@ -2799,6 +2888,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
 ) -> io::Result<()> {
     let mut line = String::new();
     let mut protocol: Option<String> = None;
+    let mut client_name: Option<String> = None;
     loop {
         line.clear();
         let n = reader.read_line(&mut line)?;
@@ -2810,7 +2900,14 @@ pub fn serve_stdio<R: BufRead, W: Write>(
             continue;
         }
         let reply = match serde_json::from_str::<Value>(trimmed) {
-            Ok(msg) => dispatch_stdio_frame(&msg, callbacks, &mut protocol),
+            Ok(msg) => {
+                if let Some(cn) = extract_initialize_client_name(&msg) {
+                    client_name = Some(cn);
+                }
+                with_caller_agent(client_name.as_deref(), || {
+                    dispatch_stdio_frame(&msg, callbacks, &mut protocol)
+                })
+            }
             Err(e) => Some(rpc_err(Value::Null, -32700, format!("Parse error: {e}"))),
         };
         if let Some(frame) = reply {

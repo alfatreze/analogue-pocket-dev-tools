@@ -1003,6 +1003,12 @@ pub struct StartFitInput {
     pub update_mif_target: Option<String>,
     /// Local QSF fragment files (macros/assignments) uploaded and appended to the target `.qsf` before overrides.
     pub qsf_append_files: Vec<String>,
+    /// Caller/AI agent identifier (auto-detected from MCP clientInfo or environment when omitted).
+    pub agent: Option<String>,
+    /// Local project/repo name override (auto-detected from git root or local_src when omitted).
+    pub project_name: Option<String>,
+    /// Local git branch override (auto-detected from .git/HEAD when omitted).
+    pub git_branch: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -1021,6 +1027,21 @@ pub struct StartFitResult {
     pub vm_busy: bool,
     #[cfg_attr(feature = "serde", serde(default))]
     pub queued_behind: Vec<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub agent: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub project_name: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub git_branch: Option<String>,
 }
 
 static JOB_ID_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -1489,6 +1510,133 @@ pub fn build_qsf_append_snippet(qsf_name: Option<&str>, staged_files: &[String])
     out
 }
 
+fn sanitize_meta_val(s: &str) -> String {
+    s.trim()
+        .chars()
+        .map(|c| {
+            if c == '|' || c == '\t' || c == '\n' || c == '\r' || c == '$' || c == '`' {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+pub fn detect_caller_agent(explicit: Option<&str>) -> String {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return crate::mcp::normalize_agent_name(raw);
+    }
+    if let Some(mcp_agent) = crate::mcp::current_caller_agent()
+        && !mcp_agent.is_empty()
+    {
+        return mcp_agent;
+    }
+    if let Ok(v) = std::env::var("APDT_AGENT")
+        && !v.trim().is_empty()
+    {
+        return crate::mcp::normalize_agent_name(&v);
+    }
+    let has_nonempty = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+    if has_nonempty("CLAUDECODE") || has_nonempty("CLAUDE_CODE_ENTRYPOINT") {
+        return "claude-code".to_string();
+    }
+    if has_nonempty("CODEX_CI") || has_nonempty("CODEX_SANDBOX") || has_nonempty("CODEX_THREAD_ID")
+    {
+        return "codex".to_string();
+    }
+    if has_nonempty("GEMINI_CLI") || has_nonempty("GEMINI_CLI_SESSION") {
+        return "gemini-cli".to_string();
+    }
+    if has_nonempty("ANTIGRAVITY_AGENT") || has_nonempty("ANTIGRAVITY_CLI") {
+        return "antigravity".to_string();
+    }
+    if has_nonempty("CURSOR_TRACE_ID") || has_nonempty("CURSOR_AGENT") {
+        return "cursor".to_string();
+    }
+    if has_nonempty("WINDSURF_SESSION") || has_nonempty("CODEIUM_API_KEY") {
+        return "windsurf".to_string();
+    }
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        let norm = crate::mcp::normalize_agent_name(&tp);
+        if matches!(
+            norm.as_str(),
+            "antigravity"
+                | "cursor"
+                | "windsurf"
+                | "vscode"
+                | "claude-code"
+                | "codex"
+                | "gemini-cli"
+        ) {
+            return norm;
+        }
+    }
+    "cli".to_string()
+}
+
+pub fn detect_git_project_and_branch(local_src: Option<&str>) -> (Option<String>, Option<String>) {
+    let start_dir: Option<PathBuf> = local_src
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| std::env::current_dir().ok());
+    let Some(mut cur) = start_dir else {
+        return (None, None);
+    };
+    if cur.is_file()
+        && let Some(p) = cur.parent()
+    {
+        cur = p.to_path_buf();
+    }
+
+    let mut depth = 0usize;
+    let mut probe = Some(cur.as_path());
+    while let Some(dir) = probe {
+        let dot_git = dir.join(".git");
+        if dot_git.exists() {
+            let proj = dir.file_name().and_then(|n| n.to_str()).map(str::to_string);
+            let head_path = if dot_git.is_dir() {
+                dot_git.join("HEAD")
+            } else if let Ok(txt) = fs::read_to_string(&dot_git)
+                && let Some(gitdir) = txt.trim().strip_prefix("gitdir:")
+            {
+                let gp = PathBuf::from(gitdir.trim());
+                if gp.is_absolute() {
+                    gp.join("HEAD")
+                } else {
+                    dir.join(gp).join("HEAD")
+                }
+            } else {
+                dot_git.join("HEAD")
+            };
+            let branch = fs::read_to_string(&head_path).ok().and_then(|head| {
+                let t = head.trim();
+                if let Some(r) = t.strip_prefix("ref: refs/heads/") {
+                    Some(r.to_string())
+                } else if let Some(r) = t.strip_prefix("ref: ") {
+                    Some(r.to_string())
+                } else if t.len() >= 7 {
+                    Some(format!("@{}", &t[..7]))
+                } else {
+                    None
+                }
+            });
+            return (proj, branch);
+        }
+        depth += 1;
+        if depth > 12 {
+            break;
+        }
+        probe = dir.parent();
+    }
+
+    let fallback_proj = local_src
+        .and_then(|s| Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+    (fallback_proj, None)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_run_script(
     job_id: &str,
@@ -1498,6 +1646,41 @@ pub fn render_run_script(
     lock_file: &str,
     holder_file: &str,
     label: &str,
+    quartus_bin_dir: Option<&str>,
+    sanitize_snippet: &str,
+    qsf_prep: &str,
+    compile_cmd: &str,
+) -> String {
+    render_run_script_with_meta(
+        job_id,
+        remote_job_dir,
+        remote_dir,
+        project_subdir,
+        lock_file,
+        holder_file,
+        label,
+        None,
+        None,
+        None,
+        quartus_bin_dir,
+        sanitize_snippet,
+        qsf_prep,
+        compile_cmd,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_run_script_with_meta(
+    job_id: &str,
+    remote_job_dir: &str,
+    remote_dir: &str,
+    project_subdir: Option<&str>,
+    lock_file: &str,
+    holder_file: &str,
+    label: &str,
+    agent: Option<&str>,
+    project_name: Option<&str>,
+    git_branch: Option<&str>,
     quartus_bin_dir: Option<&str>,
     sanitize_snippet: &str,
     qsf_prep: &str,
@@ -1526,6 +1709,9 @@ pub fn render_run_script(
          LOCK_FILE={qlock}\n\
          HOLDER_FILE={qholder}\n\
          LABEL={qlabel}\n\
+         AGENT={qagent}\n\
+         PROJECT_NAME={qpname}\n\
+         GIT_BRANCH={qbranch}\n\
          OWNED_LOCK=0\n\
          trap 'if [ \"$OWNED_LOCK\" = \"1\" ]; then rm -f \"$HOLDER_FILE\"; fi' EXIT\n\
          QUEUED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
@@ -1536,6 +1722,9 @@ pub fn render_run_script(
          JOB_ID=$JOB_ID\n\
          STATE=$1\n\
          LABEL=$LABEL\n\
+         AGENT=$AGENT\n\
+         PROJECT_NAME=$PROJECT_NAME\n\
+         GIT_BRANCH=$GIT_BRANCH\n\
          REMOTE_DIR=$REMOTE_DIR\n\
          PROJECT_SUBDIR=$PROJECT_SUBDIR\n\
          QUEUED_AT=$QUEUED_AT\n\
@@ -1590,6 +1779,9 @@ pub fn render_run_script(
         qlock = shell_quote(lock_file),
         qholder = shell_quote(holder_file),
         qlabel = shell_quote(label),
+        qagent = shell_quote(&sanitize_meta_val(agent.unwrap_or(""))),
+        qpname = shell_quote(&sanitize_meta_val(project_name.unwrap_or(""))),
+        qbranch = shell_quote(&sanitize_meta_val(git_branch.unwrap_or(""))),
     )
 }
 
@@ -1999,7 +2191,24 @@ pub fn start_fit<T: SshTransport>(
     .collect();
     let prep_script = prep_parts.join("\n");
 
-    let run_sh = render_run_script(
+    let resolved_agent = detect_caller_agent(input.agent.as_deref());
+    let (auto_proj, auto_branch) = detect_git_project_and_branch(input.local_src.as_deref());
+    let resolved_project_name = input
+        .project_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(auto_proj);
+    let resolved_git_branch = input
+        .git_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(auto_branch);
+
+    let run_sh = render_run_script_with_meta(
         &job_id,
         &remote_job_dir,
         &remote_dir,
@@ -2007,6 +2216,9 @@ pub fn start_fit<T: SshTransport>(
         &lock_file,
         &holder_file,
         &label,
+        Some(resolved_agent.as_str()),
+        resolved_project_name.as_deref(),
+        resolved_git_branch.as_deref(),
         cfg.quartus_bin_dir.as_deref(),
         &sanitize_snippet,
         &prep_script,
@@ -2047,6 +2259,9 @@ pub fn start_fit<T: SshTransport>(
         synced,
         vm_busy,
         queued_behind,
+        agent: Some(resolved_agent),
+        project_name: resolved_project_name,
+        git_branch: resolved_git_branch,
     })
 }
 
@@ -2068,6 +2283,21 @@ pub struct FitJobSummary {
     pub job_id: String,
     pub state: String,
     pub label: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub agent: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub project_name: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub git_branch: Option<String>,
     pub remote_dir: Option<String>,
     pub queued_at: Option<String>,
     pub started_at: Option<String>,
@@ -2190,6 +2420,147 @@ pub struct VmResources {
     pub folders: Vec<VmFolderUsage>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FitPhaseInfo {
+    pub id: String,
+    pub label: String,
+    pub state: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub elapsed: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub elapsed_secs: Option<u64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub avg_processors: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub peak_memory: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FitDetailItem {
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ActiveFitSummary {
+    pub source: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub job_id: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub label: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub agent: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub project_name: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub git_branch: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub project: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub revision: Option<String>,
+    pub owner: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub remote_dir: Option<String>,
+    pub state: String,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub current_phase: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub current_phase_label: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub current_step: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub total_elapsed: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub total_elapsed_secs: Option<u64>,
+    pub total_cpu_percent: f64,
+    pub total_mem_percent: f64,
+    pub process_count: usize,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub started_at: Option<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub phases: Vec<FitPhaseInfo>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub details: Vec<FitDetailItem>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub log_tail: Vec<String>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub pids: Vec<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FitStatusResult {
@@ -2207,6 +2578,11 @@ pub struct FitStatusResult {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub active_processes: Vec<VmProcessInfo>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub active_fits: Vec<ActiveFitSummary>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub resources: Option<VmResources>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
@@ -2286,7 +2662,7 @@ struct ParsedJobPids {
     child_pid: Option<u32>,
 }
 
-pub fn parse_status_telemetry(stdout: &str) -> (Vec<VmProcessInfo>, Option<VmResources>) {
+fn collect_tagged_processes(stdout: &str) -> Vec<(u32, u32, VmProcessInfo)> {
     let mut job_pids: Vec<ParsedJobPids> = Vec::new();
     for line in extract_section(stdout, "JOB_PIDS") {
         let cols: Vec<&str> = line.split('\t').collect();
@@ -2294,38 +2670,71 @@ pub fn parse_status_telemetry(stdout: &str) -> (Vec<VmProcessInfo>, Option<VmRes
         if job_id.is_empty() {
             continue;
         }
-        let label = cols
-            .get(1)
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let wrapper_pid = cols.get(2).and_then(|s| s.trim().parse::<u32>().ok());
-        let child_pid = cols.get(3).and_then(|s| s.trim().parse::<u32>().ok());
         job_pids.push(ParsedJobPids {
             job_id: job_id.to_string(),
-            label,
-            wrapper_pid,
-            child_pid,
+            label: cols
+                .get(1)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            wrapper_pid: cols.get(2).and_then(|s| s.trim().parse::<u32>().ok()),
+            child_pid: cols.get(3).and_then(|s| s.trim().parse::<u32>().ok()),
         });
     }
 
-    let mut active_processes = Vec::new();
+    let mut rows: Vec<(u32, u32, VmProcessInfo)> = Vec::new();
     for line in extract_section(stdout, "PROC_DETAIL") {
-        if let Some((pid, ppid, mut info)) = parse_ps_detail_line(&line) {
-            if let Some(jp) = job_pids.iter().find(|jp| {
-                jp.wrapper_pid == Some(pid)
-                    || jp.child_pid == Some(pid)
-                    || jp.wrapper_pid == Some(ppid)
-                    || jp.child_pid == Some(ppid)
-                    || (!jp.job_id.is_empty() && info.command.contains(jp.job_id.as_str()))
-            }) {
-                info.source = "apdt".to_string();
-                info.job_id = Some(jp.job_id.clone());
-                info.job_label = jp.label.clone();
-            }
-            active_processes.push(info);
+        if let Some(row) = parse_ps_detail_line(&line) {
+            rows.push(row);
         }
     }
+
+    let pid_to_idx: BTreeMap<u32, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (pid, _, _))| (*pid, i))
+        .collect();
+
+    for i in 0..rows.len() {
+        let mut cur_pid = rows[i].0;
+        let mut cur_ppid = rows[i].1;
+        let cmd = rows[i].2.command.clone();
+        let mut guard = 0usize;
+        let mut matched: Option<&ParsedJobPids> = None;
+        loop {
+            if let Some(jp) = job_pids.iter().find(|jp| {
+                jp.wrapper_pid == Some(cur_pid)
+                    || jp.child_pid == Some(cur_pid)
+                    || jp.wrapper_pid == Some(cur_ppid)
+                    || jp.child_pid == Some(cur_ppid)
+                    || (guard == 0 && !jp.job_id.is_empty() && cmd.contains(jp.job_id.as_str()))
+            }) {
+                matched = Some(jp);
+                break;
+            }
+            if guard >= 16 || !pid_to_idx.contains_key(&cur_ppid) {
+                break;
+            }
+            let p_idx = pid_to_idx[&cur_ppid];
+            cur_pid = rows[p_idx].0;
+            cur_ppid = rows[p_idx].1;
+            guard += 1;
+        }
+        if let Some(jp) = matched {
+            rows[i].2.source = "apdt".to_string();
+            rows[i].2.job_id = Some(jp.job_id.clone());
+            rows[i].2.job_label = jp.label.clone();
+        }
+    }
+
+    rows
+}
+
+pub fn parse_status_telemetry(stdout: &str) -> (Vec<VmProcessInfo>, Option<VmResources>) {
+    let active_processes: Vec<VmProcessInfo> = collect_tagged_processes(stdout)
+        .into_iter()
+        .map(|(_, _, info)| info)
+        .collect();
 
     let sys_lines = extract_section(stdout, "SYS");
     let sys_refs: Vec<&str> = sys_lines.iter().map(String::as_str).collect();
@@ -2386,6 +2795,886 @@ pub fn parse_status_telemetry(stdout: &str) -> (Vec<VmProcessInfo>, Option<VmRes
     };
 
     (active_processes, resources)
+}
+
+pub fn parse_elapsed_secs(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (days, hms) = match trimmed.split_once('-') {
+        Some((d, rest)) => (d.trim().parse::<u64>().ok()?, rest.trim()),
+        None => (0, trimmed),
+    };
+    let parts: Vec<&str> = hms.split(':').collect();
+    let secs = match parts.as_slice() {
+        [mm, ss] => {
+            let m = mm.trim().parse::<u64>().ok()?;
+            let s = ss.trim().parse::<u64>().ok()?;
+            m.saturating_mul(60).saturating_add(s)
+        }
+        [hh, mm, ss] => {
+            let h = hh.trim().parse::<u64>().ok()?;
+            let m = mm.trim().parse::<u64>().ok()?;
+            let s = ss.trim().parse::<u64>().ok()?;
+            h.saturating_mul(3600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(s)
+        }
+        _ => return None,
+    };
+    Some(days.saturating_mul(86400).saturating_add(secs))
+}
+
+pub fn format_elapsed_hms(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn canonical_phase_for_name(name: &str) -> Option<(&'static str, &'static str)> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower == "total" {
+        return None;
+    }
+    if lower.contains("quartus_map")
+        || lower.contains("quartus_syn")
+        || lower.contains("analysis")
+        || lower.contains("synthesis")
+        || lower.contains("elaboration")
+    {
+        return Some(("map", "Analysis & Synthesis"));
+    }
+    if lower.contains("quartus_fit") || lower.contains("fitter") {
+        return Some(("fit", "Fitter"));
+    }
+    if lower.contains("quartus_asm") || lower.contains("assembler") {
+        return Some(("asm", "Assembler"));
+    }
+    if lower.contains("quartus_sta") || lower.contains("timing") || lower.contains("timequest") {
+        return Some(("sta", "Timing Analyzer"));
+    }
+    if lower.contains("quartus_eda") || lower.contains("eda") || lower.contains("netlist") {
+        return Some(("eda", "EDA Netlist Writer"));
+    }
+    if lower.contains("quartus_cdb") || lower.contains("update_mif") || lower.contains("database") {
+        return Some(("cdb", "MIF / DB Update"));
+    }
+    None
+}
+
+pub fn parse_flow_rpt_elapsed(lines: &[&str]) -> Vec<FitPhaseInfo> {
+    let mut phases = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if !trimmed.starts_with(';') {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed
+            .trim_matches(';')
+            .split(';')
+            .map(str::trim)
+            .collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let module_name = cols[0];
+        let elapsed_raw = cols[1];
+        if module_name.eq_ignore_ascii_case("Module Name")
+            || module_name.eq_ignore_ascii_case("Total")
+        {
+            continue;
+        }
+        let Some((id, label)) = canonical_phase_for_name(module_name) else {
+            continue;
+        };
+        let elapsed_secs = parse_elapsed_secs(elapsed_raw);
+        let elapsed = elapsed_secs.map(format_elapsed_hms).or_else(|| {
+            (!elapsed_raw.is_empty() && elapsed_raw != "--").then(|| elapsed_raw.to_string())
+        });
+        let avg_processors = cols
+            .get(2)
+            .copied()
+            .filter(|s| !s.is_empty() && *s != "--")
+            .map(str::to_string);
+        let peak_memory = cols
+            .get(3)
+            .copied()
+            .filter(|s| !s.is_empty() && *s != "--")
+            .map(str::to_string);
+        phases.push(FitPhaseInfo {
+            id: id.to_string(),
+            label: label.to_string(),
+            state: "done".to_string(),
+            elapsed,
+            elapsed_secs,
+            avg_processors,
+            peak_memory,
+            detail: None,
+        });
+    }
+    phases
+}
+
+#[derive(Default)]
+struct LogMilestoneSnapshot {
+    phases: BTreeMap<String, FitPhaseInfo>,
+    extra_details: Vec<FitDetailItem>,
+    current_step: Option<String>,
+    error_count: usize,
+    crit_warn_count: usize,
+}
+
+fn parse_fit_log_milestones(lines: &[&str]) -> LogMilestoneSnapshot {
+    let mut snap = LogMilestoneSnapshot::default();
+    let mut current_id: Option<&'static str> = None;
+
+    for raw in lines {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if trimmed.starts_with("Error (") || trimmed.starts_with("Error:") {
+            snap.error_count += 1;
+        } else if trimmed.starts_with("Critical Warning") {
+            snap.crit_warn_count += 1;
+        }
+
+        if let Some(idx) = trimmed.find("Running Quartus Prime ") {
+            let mod_part = trimmed[idx + "Running Quartus Prime ".len()..].trim();
+            if let Some((id, label)) = canonical_phase_for_name(mod_part) {
+                current_id = Some(id);
+                let entry = snap
+                    .phases
+                    .entry(id.to_string())
+                    .or_insert_with(|| FitPhaseInfo {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        state: "running".to_string(),
+                        ..Default::default()
+                    });
+                if entry.state != "done" && entry.state != "failed" {
+                    entry.state = "running".to_string();
+                }
+                snap.current_step = Some(format!("Running {label}"));
+            }
+            continue;
+        }
+
+        if let Some(idx) = trimmed.find("was successful") {
+            let prefix = &trimmed[..idx];
+            if let Some((id, label)) = canonical_phase_for_name(prefix) {
+                current_id = Some(id);
+                let entry = snap
+                    .phases
+                    .entry(id.to_string())
+                    .or_insert_with(|| FitPhaseInfo {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        state: "done".to_string(),
+                        ..Default::default()
+                    });
+                entry.state = "done".to_string();
+                let summary_tail = trimmed[idx + "was successful".len()..]
+                    .trim_start_matches(['.', ' '])
+                    .trim();
+                if !summary_tail.is_empty() {
+                    entry.detail = Some(summary_tail.to_string());
+                }
+            }
+            continue;
+        }
+
+        if let Some(idx) = trimmed.find("was unsuccessful") {
+            let prefix = &trimmed[..idx];
+            if let Some((id, label)) = canonical_phase_for_name(prefix) {
+                current_id = Some(id);
+                let entry = snap
+                    .phases
+                    .entry(id.to_string())
+                    .or_insert_with(|| FitPhaseInfo {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                        state: "failed".to_string(),
+                        ..Default::default()
+                    });
+                entry.state = "failed".to_string();
+            }
+            continue;
+        }
+
+        if lower.contains("fitter preparation operations ending") {
+            if let Some(dur) = lower.split("elapsed time is").nth(1) {
+                let d = dur.trim().trim_end_matches('.');
+                if !d.is_empty() {
+                    snap.extra_details.push(FitDetailItem {
+                        label: "Fitter Preparation".to_string(),
+                        value: d.to_string(),
+                    });
+                }
+            }
+            snap.current_step = Some("Fitter placement starting".to_string());
+            continue;
+        }
+        if lower.contains("fitter placement operations beginning") {
+            snap.current_step = Some("Fitter: Placement".to_string());
+            continue;
+        }
+        if lower.contains("fitter placement operations ending") {
+            if let Some(dur) = lower.split("elapsed time is").nth(1) {
+                let d = dur.trim().trim_end_matches('.');
+                if !d.is_empty() {
+                    snap.extra_details.push(FitDetailItem {
+                        label: "Fitter Placement".to_string(),
+                        value: d.to_string(),
+                    });
+                }
+            }
+            snap.current_step = Some("Fitter: Placement complete".to_string());
+            continue;
+        }
+        if lower.contains("fitter routing operations beginning") {
+            snap.current_step = Some("Fitter: Routing".to_string());
+            continue;
+        }
+        if lower.contains("fitter routing operations ending") {
+            if let Some(dur) = lower.split("elapsed time is").nth(1) {
+                let d = dur.trim().trim_end_matches('.');
+                if !d.is_empty() {
+                    snap.extra_details.push(FitDetailItem {
+                        label: "Fitter Routing".to_string(),
+                        value: d.to_string(),
+                    });
+                }
+            }
+            snap.current_step = Some("Fitter: Routing complete".to_string());
+            continue;
+        }
+
+        if let Some(after) = trimmed.split("Elapsed time:").nth(1)
+            && let Some(id) = current_id
+            && let Some(entry) = snap.phases.get_mut(id)
+        {
+            let raw_dur = after.trim().trim_end_matches('.');
+            if let Some(secs) = parse_elapsed_secs(raw_dur) {
+                entry.elapsed_secs = Some(secs);
+                entry.elapsed = Some(format_elapsed_hms(secs));
+            } else if !raw_dur.is_empty() {
+                entry.elapsed = Some(raw_dur.to_string());
+            }
+        }
+    }
+
+    snap
+}
+
+fn extract_project_and_revision(commands: &[&str]) -> (Option<String>, Option<String>) {
+    let mut project: Option<String> = None;
+    let mut revision: Option<String> = None;
+
+    for cmd in commands {
+        let tokens: Vec<&str> = cmd.split_whitespace().collect();
+        let mut i = 0usize;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if tok == "-c" || tok == "--rev" {
+                if let Some(next) = tokens.get(i + 1)
+                    && revision.is_none()
+                {
+                    revision = Some((*next).to_string());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(rev_val) = tok.strip_prefix("--rev=") {
+                if revision.is_none() && !rev_val.is_empty() {
+                    revision = Some(rev_val.to_string());
+                }
+                i += 1;
+                continue;
+            }
+            if tok.ends_with(".qpf") && project.is_none() {
+                let leaf = tok.rsplit('/').next().unwrap_or(tok);
+                project = Some(leaf.to_string());
+            }
+            i += 1;
+        }
+        if project.is_none()
+            && let Some(last) = tokens.last()
+        {
+            let clean = last.trim();
+            if !clean.starts_with('-') && !clean.starts_with("quartus_") {
+                project = Some(clean.rsplit('/').next().unwrap_or(clean).to_string());
+            }
+        }
+    }
+
+    (project, revision)
+}
+
+struct ParsedTelemetryBlock {
+    is_apdt_job: bool,
+    job_id: Option<String>,
+    label: Option<String>,
+    started_at: Option<String>,
+    remote_dir: Option<String>,
+    project_subdir: Option<String>,
+    agent: Option<String>,
+    project_name: Option<String>,
+    git_branch: Option<String>,
+    ext_pid: Option<u32>,
+    ext_cwd: Option<String>,
+    flow_rpt_lines: Vec<String>,
+    milestone_lines: Vec<String>,
+    log_tail: Vec<String>,
+}
+
+pub fn parse_active_fits(stdout: &str) -> Vec<ActiveFitSummary> {
+    let proc_rows = collect_tagged_processes(stdout);
+
+    let mut blocks: Vec<ParsedTelemetryBlock> = Vec::new();
+    let mut cur: Option<ParsedTelemetryBlock> = None;
+    for raw in extract_section(stdout, "FIT_TELEMETRY") {
+        if let Some(rest) = raw.strip_prefix("FIT_JOB\t") {
+            let cols: Vec<&str> = rest.split('\t').collect();
+            cur = Some(ParsedTelemetryBlock {
+                is_apdt_job: true,
+                job_id: cols
+                    .first()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                label: cols
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                started_at: cols
+                    .get(2)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                remote_dir: cols
+                    .get(3)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                project_subdir: cols
+                    .get(4)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                agent: cols
+                    .get(5)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                project_name: cols
+                    .get(6)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                git_branch: cols
+                    .get(7)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                ext_pid: None,
+                ext_cwd: None,
+                flow_rpt_lines: Vec::new(),
+                milestone_lines: Vec::new(),
+                log_tail: Vec::new(),
+            });
+        } else if let Some(rest) = raw.strip_prefix("FIT_EXT\t") {
+            let cols: Vec<&str> = rest.split('\t').collect();
+            cur = Some(ParsedTelemetryBlock {
+                is_apdt_job: false,
+                job_id: None,
+                label: None,
+                started_at: None,
+                remote_dir: None,
+                project_subdir: None,
+                agent: None,
+                project_name: cols
+                    .get(2)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                git_branch: cols
+                    .get(3)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                ext_pid: cols.first().and_then(|s| s.trim().parse::<u32>().ok()),
+                ext_cwd: cols
+                    .get(1)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                flow_rpt_lines: Vec::new(),
+                milestone_lines: Vec::new(),
+                log_tail: Vec::new(),
+            });
+        } else if raw == "FIT_END" {
+            if let Some(done) = cur.take() {
+                blocks.push(done);
+            }
+        } else if let Some(ref mut b) = cur {
+            if let Some(line) = raw.strip_prefix("RPT\t") {
+                b.flow_rpt_lines.push(line.to_string());
+            } else if let Some(line) = raw.strip_prefix("MIL\t") {
+                b.milestone_lines.push(line.to_string());
+            } else if let Some(line) = raw.strip_prefix("TAIL\t") {
+                b.log_tail.push(line.to_string());
+            }
+        }
+    }
+    if let Some(done) = cur.take() {
+        blocks.push(done);
+    }
+
+    let pid_set: BTreeMap<u32, usize> = proc_rows
+        .iter()
+        .enumerate()
+        .map(|(i, (pid, _, _))| (*pid, i))
+        .collect();
+
+    let ext_root_for = |idx: usize| -> u32 {
+        let (mut pid, mut ppid, _) = proc_rows[idx];
+        let mut guard = 0usize;
+        while guard < 16 && pid_set.contains_key(&ppid) {
+            let parent_idx = pid_set[&ppid];
+            pid = proc_rows[parent_idx].0;
+            ppid = proc_rows[parent_idx].1;
+            guard += 1;
+        }
+        pid
+    };
+
+    struct FitGroup {
+        key: String,
+        source: String,
+        job_id: Option<String>,
+        label: Option<String>,
+        proc_indices: Vec<usize>,
+    }
+
+    let mut groups: Vec<FitGroup> = Vec::new();
+    let mut group_idx_by_key: BTreeMap<String, usize> = BTreeMap::new();
+
+    for (idx, (_, _, info)) in proc_rows.iter().enumerate() {
+        let (key, source, job_id, label) = if info.source == "apdt" {
+            let jid = info
+                .job_id
+                .clone()
+                .unwrap_or_else(|| format!("apdt-{}", info.pid));
+            (
+                format!("apdt:{jid}"),
+                "apdt".to_string(),
+                info.job_id.clone(),
+                info.job_label.clone(),
+            )
+        } else {
+            let root = ext_root_for(idx);
+            (format!("ext:{root}"), "external".to_string(), None, None)
+        };
+        if let Some(&gi) = group_idx_by_key.get(&key) {
+            groups[gi].proc_indices.push(idx);
+        } else {
+            let gi = groups.len();
+            group_idx_by_key.insert(key.clone(), gi);
+            groups.push(FitGroup {
+                key,
+                source,
+                job_id,
+                label,
+                proc_indices: vec![idx],
+            });
+        }
+    }
+
+    for blk in &blocks {
+        if blk.is_apdt_job
+            && let Some(ref jid) = blk.job_id
+        {
+            let key = format!("apdt:{jid}");
+            if !group_idx_by_key.contains_key(&key) {
+                let gi = groups.len();
+                group_idx_by_key.insert(key.clone(), gi);
+                groups.push(FitGroup {
+                    key,
+                    source: "apdt".to_string(),
+                    job_id: Some(jid.clone()),
+                    label: blk.label.clone(),
+                    proc_indices: Vec::new(),
+                });
+            }
+        }
+    }
+
+    struct JobMetaEntry {
+        state: String,
+        label: Option<String>,
+        remote_dir: Option<String>,
+        started_at: Option<String>,
+        agent: Option<String>,
+        project_name: Option<String>,
+        git_branch: Option<String>,
+    }
+
+    let jobs_meta: BTreeMap<String, JobMetaEntry> = extract_section(stdout, "JOBS")
+        .into_iter()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.splitn(11, '|').collect();
+            let jid = parts.first()?.trim();
+            if jid.is_empty() {
+                return None;
+            }
+            Some((
+                jid.to_string(),
+                JobMetaEntry {
+                    state: parts
+                        .get(1)
+                        .map(|s| s.trim())
+                        .unwrap_or("running")
+                        .to_string(),
+                    label: parts
+                        .get(2)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    remote_dir: parts
+                        .get(3)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    started_at: parts
+                        .get(6)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    agent: parts
+                        .get(8)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    project_name: parts
+                        .get(9)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                    git_branch: parts
+                        .get(10)
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                },
+            ))
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(groups.len());
+
+    for g in groups {
+        let group_pids: Vec<u32> = g.proc_indices.iter().map(|&i| proc_rows[i].0).collect();
+        let group_procs: Vec<&VmProcessInfo> =
+            g.proc_indices.iter().map(|&i| &proc_rows[i].2).collect();
+
+        let matched_block = if let Some(ref jid) = g.job_id {
+            blocks
+                .iter()
+                .find(|b| b.is_apdt_job && b.job_id.as_deref() == Some(jid.as_str()))
+        } else {
+            blocks
+                .iter()
+                .find(|b| !b.is_apdt_job && b.ext_pid.is_some_and(|ep| group_pids.contains(&ep)))
+        };
+
+        let meta_entry = g.job_id.as_deref().and_then(|jid| jobs_meta.get(jid));
+        let owner = group_procs
+            .first()
+            .map(|p| p.user.clone())
+            .unwrap_or_else(|| "vm".to_string());
+        let label = g
+            .label
+            .clone()
+            .or_else(|| matched_block.and_then(|b| b.label.clone()))
+            .or_else(|| meta_entry.and_then(|m| m.label.clone()));
+        let started_at = matched_block
+            .and_then(|b| b.started_at.clone())
+            .or_else(|| meta_entry.and_then(|m| m.started_at.clone()));
+        let remote_dir = matched_block
+            .and_then(|b| match (&b.remote_dir, &b.project_subdir) {
+                (Some(rd), Some(sub)) => Some(format!("{}/{}", rd.trim_end_matches('/'), sub)),
+                (Some(rd), None) => Some(rd.clone()),
+                _ => b.ext_cwd.clone(),
+            })
+            .or_else(|| meta_entry.and_then(|m| m.remote_dir.clone()));
+
+        let cmds: Vec<&str> = group_procs.iter().map(|p| p.command.as_str()).collect();
+        let (project, revision) = extract_project_and_revision(&cmds);
+
+        let rpt_refs: Vec<&str> = matched_block
+            .map(|b| b.flow_rpt_lines.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let rpt_phases = parse_flow_rpt_elapsed(&rpt_refs);
+
+        let mil_refs: Vec<&str> = matched_block
+            .map(|b| b.milestone_lines.iter().map(String::as_str).collect())
+            .unwrap_or_default();
+        let mut log_snap = parse_fit_log_milestones(&mil_refs);
+
+        // Identify currently running phase(s) from child processes (prefer non-quartus_sh leaf tools).
+        let mut active_proc_phases: Vec<(&'static str, &'static str, &VmProcessInfo)> = Vec::new();
+        for proc in &group_procs {
+            if let Some((pid_id, pid_lbl)) = canonical_phase_for_name(&proc.command) {
+                active_proc_phases.push((pid_id, pid_lbl, proc));
+            }
+        }
+        let active_proc_phase = active_proc_phases.last().copied();
+
+        let is_flow_compile = cmds.iter().any(|c| c.contains("--flow compile"))
+            || !rpt_phases.is_empty()
+            || log_snap.phases.len() > 1;
+        let is_mif_flow = !is_flow_compile
+            && cmds
+                .iter()
+                .any(|c| c.contains("quartus_cdb") || c.contains("--update_mif"));
+
+        let mut skeleton: Vec<(&'static str, &'static str)> = if is_mif_flow {
+            vec![("cdb", "MIF / DB Update"), ("asm", "Assembler")]
+        } else if is_flow_compile {
+            vec![
+                ("map", "Analysis & Synthesis"),
+                ("fit", "Fitter"),
+                ("asm", "Assembler"),
+                ("sta", "Timing Analyzer"),
+            ]
+        } else if let Some((aid, albl, _)) = active_proc_phase {
+            vec![(aid, albl)]
+        } else {
+            vec![
+                ("map", "Analysis & Synthesis"),
+                ("fit", "Fitter"),
+                ("asm", "Assembler"),
+                ("sta", "Timing Analyzer"),
+            ]
+        };
+
+        let has_eda = rpt_phases.iter().any(|p| p.id == "eda")
+            || log_snap.phases.contains_key("eda")
+            || active_proc_phases.iter().any(|(id, _, _)| *id == "eda");
+        if has_eda && !skeleton.iter().any(|(id, _)| *id == "eda") {
+            skeleton.push(("eda", "EDA Netlist Writer"));
+        }
+
+        let active_skel_pos = active_proc_phases
+            .iter()
+            .filter_map(|(aid, _, _)| skeleton.iter().position(|(id, _)| *id == *aid))
+            .min();
+
+        let mut phases: Vec<FitPhaseInfo> = Vec::with_capacity(skeleton.len());
+        for (pos, (pid_id, pid_label)) in skeleton.iter().enumerate() {
+            let rpt_match = rpt_phases.iter().find(|p| p.id == *pid_id);
+            let log_match = log_snap.phases.get(*pid_id);
+            let cur_proc_match = active_proc_phases
+                .iter()
+                .rev()
+                .find(|(id, _, _)| *id == *pid_id)
+                .map(|(_, _, p)| *p);
+
+            let mut state = "pending".to_string();
+            let mut elapsed: Option<String> = None;
+            let mut elapsed_secs: Option<u64> = None;
+            let mut avg_processors: Option<String> = None;
+            let mut peak_memory: Option<String> = None;
+            let mut detail: Option<String> = None;
+
+            if let Some(rp) = rpt_match {
+                state = "done".to_string();
+                elapsed = rp.elapsed.clone();
+                elapsed_secs = rp.elapsed_secs;
+                avg_processors = rp.avg_processors.clone();
+                peak_memory = rp.peak_memory.clone();
+            }
+            if let Some(lp) = log_match {
+                if state != "done" {
+                    state = lp.state.clone();
+                }
+                if elapsed.is_none() {
+                    elapsed = lp.elapsed.clone();
+                    elapsed_secs = lp.elapsed_secs;
+                }
+                if lp.detail.is_some() {
+                    detail = lp.detail.clone();
+                }
+            }
+            if let Some(aproc) = cur_proc_match {
+                state = "running".to_string();
+                if let Some(secs) = parse_elapsed_secs(&aproc.elapsed) {
+                    elapsed_secs = Some(secs);
+                    elapsed = Some(format_elapsed_hms(secs));
+                } else {
+                    elapsed = Some(aproc.elapsed.clone());
+                }
+                detail = log_snap.current_step.clone().or(detail);
+            } else if state == "pending"
+                && let Some(cur_pos) = active_skel_pos
+                && pos < cur_pos
+            {
+                state = "done".to_string();
+            }
+
+            phases.push(FitPhaseInfo {
+                id: (*pid_id).to_string(),
+                label: (*pid_label).to_string(),
+                state,
+                elapsed,
+                elapsed_secs,
+                avg_processors,
+                peak_memory,
+                detail,
+            });
+        }
+
+        let current_phase_ref = phases
+            .iter()
+            .find(|p| p.state == "running")
+            .or_else(|| phases.iter().rfind(|p| p.state == "done"));
+        let current_phase = current_phase_ref.map(|p| p.id.clone());
+        let current_phase_label = current_phase_ref.map(|p| p.label.clone());
+
+        let sh_proc = group_procs
+            .iter()
+            .find(|p| p.command.contains("quartus_sh"));
+        let total_elapsed_secs = sh_proc
+            .and_then(|p| parse_elapsed_secs(&p.elapsed))
+            .or_else(|| {
+                let sum: u64 = phases.iter().filter_map(|p| p.elapsed_secs).sum();
+                if sum > 0 { Some(sum) } else { None }
+            });
+        let total_elapsed = sh_proc
+            .map(|p| {
+                parse_elapsed_secs(&p.elapsed)
+                    .map(format_elapsed_hms)
+                    .unwrap_or_else(|| p.elapsed.clone())
+            })
+            .or_else(|| total_elapsed_secs.map(format_elapsed_hms));
+
+        let total_cpu_percent: f64 = group_procs.iter().map(|p| p.cpu_percent).sum();
+        let total_mem_percent: f64 = group_procs.iter().map(|p| p.mem_percent).sum();
+
+        let state = meta_entry.map(|m| m.state.clone()).unwrap_or_else(|| {
+            if !group_procs.is_empty() {
+                "running".to_string()
+            } else {
+                "queued".to_string()
+            }
+        });
+
+        let agent = matched_block
+            .and_then(|b| b.agent.clone())
+            .or_else(|| meta_entry.and_then(|m| m.agent.clone()))
+            .or_else(|| (g.source == "apdt").then(|| "apdt".to_string()));
+        let project_name = matched_block
+            .and_then(|b| b.project_name.clone())
+            .or_else(|| meta_entry.and_then(|m| m.project_name.clone()));
+        let git_branch = matched_block
+            .and_then(|b| b.git_branch.clone())
+            .or_else(|| meta_entry.and_then(|m| m.git_branch.clone()));
+
+        let mut details: Vec<FitDetailItem> = Vec::new();
+        if let Some(ref ag) = agent {
+            details.push(FitDetailItem {
+                label: "Caller Agent".to_string(),
+                value: ag.clone(),
+            });
+        }
+        if let Some(ref pn) = project_name {
+            details.push(FitDetailItem {
+                label: "Repository / Project".to_string(),
+                value: pn.clone(),
+            });
+        }
+        if let Some(ref br) = git_branch {
+            details.push(FitDetailItem {
+                label: "Git Branch".to_string(),
+                value: br.clone(),
+            });
+        }
+        if let Some(ref jid) = g.job_id {
+            details.push(FitDetailItem {
+                label: "Job ID".to_string(),
+                value: jid.clone(),
+            });
+        }
+        if let Some(ref rd) = remote_dir {
+            details.push(FitDetailItem {
+                label: "Build Directory".to_string(),
+                value: rd.clone(),
+            });
+        }
+        if let Some(ref sa) = started_at {
+            details.push(FitDetailItem {
+                label: "Started At".to_string(),
+                value: sa.clone(),
+            });
+        }
+        if log_snap.crit_warn_count > 0 || log_snap.error_count > 0 {
+            details.push(FitDetailItem {
+                label: "Log Diagnostics".to_string(),
+                value: format!(
+                    "{} errors · {} critical warnings",
+                    log_snap.error_count, log_snap.crit_warn_count
+                ),
+            });
+        }
+        details.append(&mut log_snap.extra_details);
+        if let Some(sh) = sh_proc {
+            details.push(FitDetailItem {
+                label: "Flow Command".to_string(),
+                value: sh.command.clone(),
+            });
+        }
+
+        let _key = g.key;
+        out.push(ActiveFitSummary {
+            source: g.source,
+            job_id: g.job_id,
+            label,
+            agent,
+            project_name,
+            git_branch,
+            project,
+            revision,
+            owner,
+            remote_dir,
+            state,
+            current_phase,
+            current_phase_label,
+            current_step: log_snap.current_step,
+            total_elapsed,
+            total_elapsed_secs,
+            total_cpu_percent,
+            total_mem_percent,
+            process_count: group_procs.len(),
+            started_at,
+            phases,
+            details,
+            log_tail: matched_block
+                .map(|b| b.log_tail.clone())
+                .unwrap_or_default(),
+            pids: group_pids,
+        });
+    }
+
+    out
 }
 
 fn parse_env_kv(lines: &[&str]) -> BTreeMap<String, String> {
@@ -2566,11 +3855,15 @@ pub fn check_status<T: SshTransport>(
             lock_holder,
             external_quartus_procs,
             active_processes: Vec::new(),
+            active_fits: Vec::new(),
             resources: None,
             job: Some(FitJobSummary {
                 job_id,
                 state,
                 label: meta.get("LABEL").filter(|s| !s.is_empty()).cloned(),
+                agent: meta.get("AGENT").filter(|s| !s.is_empty()).cloned(),
+                project_name: meta.get("PROJECT_NAME").filter(|s| !s.is_empty()).cloned(),
+                git_branch: meta.get("GIT_BRANCH").filter(|s| !s.is_empty()).cloned(),
                 remote_dir: meta.get("REMOTE_DIR").filter(|s| !s.is_empty()).cloned(),
                 queued_at: meta.get("QUEUED_AT").filter(|s| !s.is_empty()).cloned(),
                 started_at: meta.get("STARTED_AT").filter(|s| !s.is_empty()).cloned(),
@@ -2589,7 +3882,7 @@ pub fn check_status<T: SshTransport>(
         "remote_base_dir",
     )?;
 
-    // List recent jobs, lock state, active process owners & VM resources when no job_id is given.
+    // List recent jobs, lock state, active process owners, phase telemetry & VM resources when no job_id is given.
     let list_script = format!(
         "echo '---APDT_LOCK_START---'\n\
          if command -v flock >/dev/null 2>&1; then\n\
@@ -2609,12 +3902,17 @@ pub fn check_status<T: SshTransport>(
              lb=$(awk -F= '/^LABEL=/{{print $2}}' \"$m\" 2>/dev/null)\n\
              rd=$(awk -F= '/^REMOTE_DIR=/{{print $2}}' \"$m\" 2>/dev/null)\n\
              qa=$(awk -F= '/^QUEUED_AT=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             sa=$(awk -F= '/^STARTED_AT=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             fa=$(awk -F= '/^FINISHED_AT=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             ag=$(awk -F= '/^AGENT=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             pn=$(awk -F= '/^PROJECT_NAME=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             gb=$(awk -F= '/^GIT_BRANCH=/{{print $2}}' \"$m\" 2>/dev/null)\n\
              ec=''\n\
              [ -f {qjobs}/\"$d\"/exit_code ] && ec=$(cat {qjobs}/\"$d\"/exit_code 2>/dev/null)\n\
              wp=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' \"$m\" 2>/dev/null)\n\
              al=0; [ -n \"$wp\" ] && kill -0 \"$wp\" 2>/dev/null && al=1\n\
              if [ -z \"$ec\" ] && [ \"$al\" = \"0\" ] && [ \"$st\" != \"canceled\" ]; then st='lost'; fi\n\
-             printf '%s|%s|%s|%s|%s|%s\\n' \"$d\" \"$st\" \"$lb\" \"$rd\" \"$qa\" \"$ec\"\n\
+             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$d\" \"$st\" \"$lb\" \"$rd\" \"$qa\" \"$ec\" \"$sa\" \"$fa\" \"$ag\" \"$pn\" \"$gb\"\n\
            done\n\
          fi\n\
          echo '---APDT_JOBS_END---'\n\
@@ -2635,6 +3933,58 @@ pub fn check_status<T: SshTransport>(
          echo '---APDT_PROC_DETAIL_START---'\n\
          LC_ALL=C ps -eo pid=,ppid=,user=,pcpu=,pmem=,etime=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
          echo '---APDT_PROC_DETAIL_END---'\n\
+         echo '---APDT_FIT_TELEMETRY_START---'\n\
+         APDT_DIRS='|'\n\
+         if [ -d {qjobs} ]; then\n\
+           for d in $(ls -1t {qjobs} 2>/dev/null | head -n 10); do\n\
+             m={qjobs}/\"$d\"/meta.env\n\
+             [ -f \"$m\" ] || continue\n\
+             [ -f {qjobs}/\"$d\"/exit_code ] && continue\n\
+             wp=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             [ -n \"$wp\" ] && kill -0 \"$wp\" 2>/dev/null || continue\n\
+             lb=$(awk -F= '/^LABEL=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             rd=$(awk -F= '/^REMOTE_DIR=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             psub=$(awk -F= '/^PROJECT_SUBDIR=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             sa=$(awk -F= '/^STARTED_AT=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             ag=$(awk -F= '/^AGENT=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             pn=$(awk -F= '/^PROJECT_NAME=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             gb=$(awk -F= '/^GIT_BRANCH=/{{print $2}}' \"$m\" 2>/dev/null)\n\
+             printf 'FIT_JOB\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \"$d\" \"$lb\" \"$sa\" \"$rd\" \"$psub\" \"$ag\" \"$pn\" \"$gb\"\n\
+             bdir=\"$rd\"\n\
+             [ -n \"$psub\" ] && [ -n \"$rd\" ] && bdir=\"${{rd%/}}/$psub\"\n\
+             [ -n \"$bdir\" ] && APDT_DIRS=\"$APDT_DIRS$bdir|\"\n\
+             rpt=''\n\
+             if [ -n \"$bdir\" ] && [ -d \"$bdir\" ]; then\n\
+               rpt=$(ls -1t \"$bdir\"/output_files/*.flow.rpt \"$bdir\"/*.flow.rpt 2>/dev/null | head -n 1)\n\
+             fi\n\
+             if [ -n \"$rpt\" ] && [ -f \"$rpt\" ] && [ \"$rpt\" -nt \"$m\" ]; then\n\
+               awk '/; Flow Elapsed Time/{{f=1}} f{{print \"RPT\\t\" $0; if(/^\\+[-+]+\\+$/){{c++; if(c>=3) exit}}}}' \"$rpt\" 2>/dev/null\n\
+             fi\n\
+             flog={qjobs}/\"$d\"/fit.log\n\
+             if [ -f \"$flog\" ]; then\n\
+               grep -E 'Running Quartus Prime|was successful|was unsuccessful|Elapsed time:|operations beginning|operations ending|Error \\([0-9]+\\)|Critical Warning' \"$flog\" 2>/dev/null | tail -n 80 | awk '{{print \"MIL\\t\" $0}}'\n\
+               tail -n 20 \"$flog\" 2>/dev/null | awk '{{print \"TAIL\\t\" $0}}'\n\
+             fi\n\
+             echo 'FIT_END'\n\
+           done\n\
+         fi\n\
+         for p in $(ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | awk '{{print $1}}'); do\n\
+           cwd=$(readlink -f \"/proc/$p/cwd\" 2>/dev/null || true)\n\
+           [ -n \"$cwd\" ] && [ -d \"$cwd\" ] || continue\n\
+           case \"$APDT_DIRS\" in *\"|$cwd|\"*) continue ;; esac\n\
+           rpt=$(ls -1t \"$cwd\"/output_files/*.flow.rpt \"$cwd\"/*.flow.rpt 2>/dev/null | head -n 1)\n\
+           if [ -n \"$rpt\" ] && [ -f \"$rpt\" ]; then\n\
+             egb=''; epn=''\n\
+             if command -v git >/dev/null 2>&1; then\n\
+               egroot=$(git -C \"$cwd\" rev-parse --show-toplevel 2>/dev/null || true)\n\
+               [ -n \"$egroot\" ] && epn=$(basename \"$egroot\") && egb=$(git -C \"$cwd\" rev-parse --abbrev-ref HEAD 2>/dev/null || true)\n\
+             fi\n\
+             printf 'FIT_EXT\\t%s\\t%s\\t%s\\t%s\\n' \"$p\" \"$cwd\" \"$epn\" \"$egb\"\n\
+             awk '/; Flow Elapsed Time/{{f=1}} f{{print \"RPT\\t\" $0; if(/^\\+[-+]+\\+$/){{c++; if(c>=3) exit}}}}' \"$rpt\" 2>/dev/null\n\
+             echo 'FIT_END'\n\
+           fi\n\
+         done\n\
+         echo '---APDT_FIT_TELEMETRY_END---'\n\
          echo '---APDT_SYS_START---'\n\
          CORES=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || true)\n\
          [ -n \"$CORES\" ] && echo \"CPU_CORES=$CORES\"\n\
@@ -2679,17 +4029,33 @@ pub fn check_status<T: SshTransport>(
         .filter(|s| !s.trim().is_empty())
         .collect();
     let (active_processes, resources) = parse_status_telemetry(&out.stdout);
+    let active_fits = parse_active_fits(&out.stdout);
     let vm_busy = lock_busy || !external_quartus_procs.is_empty() || !active_processes.is_empty();
 
     let mut recent_jobs = Vec::new();
     for line in extract_section(&out.stdout, "JOBS") {
-        let parts: Vec<&str> = line.splitn(6, '|').collect();
+        let parts: Vec<&str> = line.splitn(11, '|').collect();
         if parts.len() >= 2 && !parts[0].trim().is_empty() {
             recent_jobs.push(FitJobSummary {
                 job_id: parts[0].trim().to_string(),
                 state: parts[1].trim().to_string(),
                 label: parts
                     .get(2)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                agent: parts
+                    .get(8)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                project_name: parts
+                    .get(9)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                git_branch: parts
+                    .get(10)
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
@@ -2703,8 +4069,16 @@ pub fn check_status<T: SshTransport>(
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
-                started_at: None,
-                finished_at: None,
+                started_at: parts
+                    .get(6)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                finished_at: parts
+                    .get(7)
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 exit_code: parts.get(5).and_then(|s| s.trim().parse::<i32>().ok()),
             });
         }
@@ -2717,6 +4091,7 @@ pub fn check_status<T: SshTransport>(
         lock_holder,
         external_quartus_procs,
         active_processes,
+        active_fits,
         resources,
         job: None,
         log_tail: Vec::new(),

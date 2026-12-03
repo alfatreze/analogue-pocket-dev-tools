@@ -11,6 +11,7 @@
   import QuartusView from './lib/QuartusView.svelte';
   import McpServerView from './lib/McpServerView.svelte';
   import SkillView from './lib/SkillView.svelte';
+  import HelpView from './lib/HelpView.svelte';
   import AppToasts from './lib/AppToasts.svelte';
   import ChangelogModal from './lib/ChangelogModal.svelte';
   import UpdatePopover from './lib/UpdatePopover.svelte';
@@ -42,7 +43,7 @@
   import { setThemePreference, themePreference, type ThemePreference } from './lib/themeStore';
   import type { AppUpdateProgress, AppUpdateStatus, MountedCard } from './lib/types';
 
-  type Page = 'package-editor' | 'converter' | 'builds' | 'check' | 'diagnostics' | 'quartus' | 'mcp' | 'skill';
+  type Page = 'package-editor' | 'converter' | 'builds' | 'check' | 'diagnostics' | 'quartus' | 'mcp' | 'skill' | 'help';
   let page: Page = 'package-editor';
   let card = '';
   let mounted: MountedCard[] = [];
@@ -72,6 +73,7 @@
     { id: 'quartus', label: 'Quartus VM', icon: 'desktop-tower' },
     { id: 'mcp', label: 'MCP Server', icon: 'cpu' },
     { id: 'skill', label: 'Skill & KB', icon: 'info' },
+    { id: 'help', label: 'Help', icon: 'list-bullets' },
   ];
 
   onMount(async () => {
@@ -383,6 +385,8 @@
       />
     {:else if page === 'skill'}
       <SkillView />
+    {:else if page === 'help'}
+      <HelpView openMcpServer={() => (page = 'mcp')} />
     {/if}
   </div>
 </main>

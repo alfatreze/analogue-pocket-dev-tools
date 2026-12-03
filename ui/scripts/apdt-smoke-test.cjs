@@ -39,7 +39,7 @@ const ok = (msg) => {
   await p.locator('#pe-title').waitFor({ state: 'visible' });
   ok('Package Editor loads as the initial view');
 
-  // Verify 8-item sidebar navigation, live MCP dot, Background toggle, and Card Role switcher
+  // Verify 9-item sidebar navigation, live MCP dot, Background toggle, and Card Role switcher
   const nav = p.getByRole('navigation', { name: 'Main' });
   const navLabels = (await nav.locator('button').allInnerTexts()).map((s) => s.trim());
   assert.deepEqual(navLabels, [
@@ -51,10 +51,11 @@ const ok = (msg) => {
     'Quartus VM',
     'MCP Server',
     'Skill & KB',
+    'Help',
   ]);
   assert.ok(!navLabels.includes('Builder') && !navLabels.includes('Results'), 'Builder and Results must not appear in sidebar nav');
   await p.locator('#sidebar .nav-live-dot').waitFor({ state: 'visible' });
-  ok('Sidebar shows 8-item nav and displays live MCP dot');
+  ok('Sidebar shows 9-item nav and displays live MCP dot');
 
   // Background On/Off toggle in sidebar footer
   const bgBtn = p.locator('#sidebar .sb-foot').getByRole('button', { name: /^Background: / });
@@ -393,18 +394,50 @@ const ok = (msg) => {
   assert.ok(!decText.includes('0 tests'), 'Player / Info Report must never render "0 tests"');
   ok('Unified Diagnostics view renders all 4 tabs and decodes Screenshot Decoder telemetry cleanly');
 
-  // Navigate to Quartus VM view and verify resource monitor, active process owners, folder space & VM config tab
+  // Navigate to Quartus VM view and verify visual phases, collapsible process table, split refresh, dismissable alerts, Queue & Disk tabs, & VM config tab
   await nav.getByRole('button', { name: 'Quartus VM', exact: true }).click();
   await p.locator('#qv-title').waitFor({ state: 'visible' });
   await p.locator('.qv-metrics .qv-metric-card').first().waitFor({ state: 'visible' });
   assert.equal(await p.locator('.qv-metrics .qv-metric-card').count(), 3);
-  const procTableText = await p.locator('.qv-table').innerText();
-  assert.ok(procTableText.includes('taualpha') && procTableText.includes('otherdev'), 'Expected process owners in table');
-  assert.ok(await p.locator('.qv-folders li').count() >= 1, 'Expected occupied folder breakdown entries');
+  await p.locator('.qv-fit-card').first().waitFor({ state: 'visible' });
+  assert.ok((await p.locator('.qv-fit-card .qv-phase-box').count()) >= 4, 'Expected visual compile phase steps');
+  assert.ok(
+    (await p.locator('.qv-fit-card').first().innerText()).includes('Claude') &&
+      (await p.locator('.qv-fit-card').first().innerText()).includes('feat/gpu-int5-l1n'),
+    'Expected AI agent badge and git branch pill on active fit card',
+  );
+  // Open collapsible details drawer and add a custom detail
+  const fitDetails = p.locator('.qv-fit-card details.qv-fit-details').first();
+  await fitDetails.locator('summary').click();
+  const procTableText = await fitDetails.locator('.qv-table').last().innerText();
+  assert.ok(procTableText.includes('taualpha'), 'Expected process owner in collapsible details');
+  await fitDetails.getByRole('button', { name: 'Add detail', exact: true }).click();
+  await fitDetails.locator('input.qv-detail-input.label').fill('Note');
+  await fitDetails.locator('input.qv-detail-input.value').fill('Testing timing closure');
+  await fitDetails.getByRole('button', { name: 'Add', exact: true }).click();
+  assert.ok((await fitDetails.innerText()).includes('Testing timing closure'), 'Expected custom detail row added');
+  // Dismiss an alert and verify restore button works
+  const initialAlertCount = await p.locator('.qv-alerts .qv-alert').count();
+  assert.ok(initialAlertCount >= 1, 'Expected at least 1 VM alert to test dismissal');
+  await p.locator('.qv-alerts .qv-alert .qv-alert-dismiss').first().click();
+  assert.equal(await p.locator('.qv-alerts .qv-alert').count(), initialAlertCount - 1);
+  await p.locator('.qv-restore-alerts').click();
+  assert.equal(await p.locator('.qv-alerts .qv-alert').count(), initialAlertCount);
+  // Test split auto-refresh menu
+  await p.locator('.qv-split-timer').click();
+  await p.getByRole('menuitemradio', { name: 'Every 5s' }).click();
+  assert.match(await p.locator('.qv-split-timer').innerText(), /Auto · 5s/);
+  await p.locator('.qv-split-timer').click();
+  await p.getByRole('menuitemradio', { name: 'Off (Manual)' }).click();
+  // Switch through Queue & Jobs, Disk & Folders, and VM Configuration tabs
+  await p.getByRole('tab', { name: /Queue & Jobs/ }).click();
+  await p.locator('.qv-jobs li').first().waitFor({ state: 'visible' });
+  await p.getByRole('tab', { name: /Disk & Folders/ }).click();
+  await p.locator('.qv-folders li').first().waitFor({ state: 'visible' });
   await p.getByRole('tab', { name: 'VM Configuration' }).click();
   await p.locator('#qvm-heading').waitFor({ state: 'visible' });
-  await p.getByRole('tab', { name: 'Monitor & Queue' }).click();
-  ok('Quartus VM view renders resource meters, process attribution, folder usage, and VM Configuration tab');
+  await p.getByRole('tab', { name: /Live Monitor/ }).click();
+  ok('Quartus VM view renders visual compile phases, agent/branch tags, dismissable alerts, split refresh, and all 4 tabs');
 
   // Navigate to MCP Server view and exercise server toggle, Hide to Tray, and client connect
   await nav.getByRole('button', { name: 'MCP Server', exact: true }).click();
@@ -451,6 +484,16 @@ const ok = (msg) => {
   await p.locator('.sk-ok', { hasText: 'Opened Pull Request #77' }).waitFor({ state: 'visible' });
   await newLearnRow.getByRole('button', { name: /PR #77/ }).waitFor({ state: 'visible' });
   ok('Skill & KB Learn & Pull Requests tab saves draft to queue and opens PR #77');
+
+  // Navigate to Help documentation view and exercise search + chapter tabs
+  await nav.getByRole('button', { name: 'Help', exact: true }).click();
+  await p.locator('#help-title').waitFor({ state: 'visible' });
+  await p.getByRole('tab', { name: /MCP Tools/ }).click();
+  assert.ok((await p.locator('.hp-stack').innerText()).includes('pocket_quartus_fit_start'));
+  await p.getByLabel('Search CLI and MCP documentation').fill('virtual-pins');
+  assert.ok((await p.locator('.hp-stack').innerText()).includes('--virtual-pins'));
+  await p.getByRole('button', { name: 'Clear', exact: true }).click();
+  ok('Help view renders full MCP & CLI documentation tabs and live search');
 
   assert.deepEqual(errors, [], `No console/page/unmocked errors expected, got: ${errors.join('; ')}`);
   ok('no page errors and no unmocked commands');

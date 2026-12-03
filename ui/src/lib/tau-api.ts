@@ -281,3 +281,5 @@ export const appUpdateSetAutoCheck = (enabled: boolean) =>
 export const appUpdateHistory = (forceRefresh = false) =>
   invoke<AppReleaseHistoryEntry[]>('app_update_history', { forceRefresh });
 export const appUpdateInstall = () => invoke<AppUpdateInstallResult>('app_update_install');
+export const cliSyncStatus = () => invoke<import('./types').CliSyncStatus>('cli_sync_status');
+export const cliSyncNow = () => invoke<import('./types').CliSyncStatus>('cli_sync_now');

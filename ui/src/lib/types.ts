@@ -963,6 +963,9 @@ export type FitJobSummary = {
   job_id: string;
   state: string;
   label: string | null;
+  agent?: string | null;
+  project_name?: string | null;
+  git_branch?: string | null;
   remote_dir: string | null;
   queued_at: string | null;
   started_at: string | null;
@@ -1007,6 +1010,49 @@ export type VmResources = {
   folders?: VmFolderUsage[];
 };
 
+export type FitPhaseInfo = {
+  id: string;
+  label: string;
+  state: 'done' | 'running' | 'pending' | 'failed' | 'skipped' | string;
+  elapsed?: string | null;
+  elapsed_secs?: number | null;
+  avg_processors?: string | null;
+  peak_memory?: string | null;
+  detail?: string | null;
+};
+
+export type FitDetailItem = {
+  label: string;
+  value: string;
+};
+
+export type ActiveFitSummary = {
+  source: 'apdt' | 'external' | string;
+  job_id?: string | null;
+  label?: string | null;
+  agent?: string | null;
+  project_name?: string | null;
+  git_branch?: string | null;
+  project?: string | null;
+  revision?: string | null;
+  owner: string;
+  remote_dir?: string | null;
+  state: string;
+  current_phase?: string | null;
+  current_phase_label?: string | null;
+  current_step?: string | null;
+  total_elapsed?: string | null;
+  total_elapsed_secs?: number | null;
+  total_cpu_percent: number;
+  total_mem_percent: number;
+  process_count: number;
+  started_at?: string | null;
+  phases: FitPhaseInfo[];
+  details?: FitDetailItem[];
+  log_tail?: string[];
+  pids?: number[];
+};
+
 export type FitStatusResult = {
   host: string;
   vm_busy: boolean;
@@ -1014,6 +1060,7 @@ export type FitStatusResult = {
   lock_holder: string | null;
   external_quartus_procs?: string[];
   active_processes?: VmProcessInfo[];
+  active_fits?: ActiveFitSummary[];
   resources?: VmResources | null;
   job?: FitJobSummary | null;
   log_tail: string[];
@@ -1024,4 +1071,16 @@ export type QuartusVmSaveArgs = {
   config: QuartusVmConfig;
   test?: boolean;
   clear?: boolean;
+};
+
+export type CliSyncStatus = {
+  app_version: string;
+  bundled_available: boolean;
+  bundled_path: string | null;
+  primary_path: string | null;
+  installed_paths: string[];
+  installed_version: string | null;
+  in_sync: boolean;
+  auto_synced_on_launch: boolean;
+  error: string | null;
 };

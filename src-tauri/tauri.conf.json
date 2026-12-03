@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Analogue Pocket Dev Tools",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "identifier": "com.alfatreze.analogue-pocket-dev-tools",
   "build": {
     "beforeDevCommand": {
@@ -28,6 +28,9 @@
   },
   "bundle": {
     "active": true,
+    "externalBin": [
+      "binaries/apdt"
+    ],
     "targets": [
       "app",
       "dmg",

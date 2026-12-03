@@ -1165,7 +1165,7 @@ Subcommands:\n\
            [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]...\n\
            [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]...\n\
            [--qsf-append <file>]... [--verilog <file>]... [--sdc <file>]... [--sanitize-identifiers]\n\
-           [--if-busy queue|refuse] [--label <tag>] [--skip-sync]\n\
+           [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync]\n\
   status   [<job-id>] [--tail N] [--cancel]\n\
   cancel   <job-id>\n\
   wait     <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>]\n\
@@ -1192,7 +1192,7 @@ usage: apdt quartus-fit start [--host <user@vm>] [--port <n>] [--identity <key>]
          [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]...\n\
          [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]\n\
          [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers]\n\
-         [--if-busy queue|refuse] [--label <tag>] [--skip-sync] [--json]\n\
+         [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync] [--json]\n\
 \n\
 Note: Jobs run detached on the VM (`setsid` + `nohup`, `trap '' HUP`); `--if-busy queue`\n\
 survives SSH or local shell close. `--remote-dir` supports `~` / `~/`. `--virtual-pins`\n\
@@ -1268,6 +1268,15 @@ fn parse_start_payload(args: &[String]) -> Result<Value, String> {
     }
     if let Some(lbl) = value(args, "--label") {
         obj.insert("label".into(), json!(lbl));
+    }
+    if let Some(ag) = value(args, "--agent") {
+        obj.insert("agent".into(), json!(ag));
+    }
+    if let Some(pn) = value(args, "--project-name") {
+        obj.insert("project_name".into(), json!(pn));
+    }
+    if let Some(br) = value(args, "--branch") {
+        obj.insert("git_branch".into(), json!(br));
     }
     if flag(args, "--skip-sync") {
         obj.insert("skip_sync".into(), json!(true));
@@ -1610,7 +1619,38 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                             out.push_str(&format!("\n  resources: {}", parts.join(" · ")));
                         }
                     }
-                    if let Some(aprocs) =
+                    if let Some(afits) = res["active_fits"].as_array().filter(|a| !a.is_empty()) {
+                        for f in afits {
+                            let tag = match (
+                                f["source"].as_str(),
+                                f["label"].as_str(),
+                                f["job_id"].as_str(),
+                            ) {
+                                (Some("apdt"), Some(lb), _) => format!("apdt:{lb}"),
+                                (Some("apdt"), None, Some(jid)) => format!("apdt:{jid}"),
+                                _ => format!("external:{}", f["owner"].as_str().unwrap_or("?")),
+                            };
+                            let cur = f["current_phase_label"].as_str().unwrap_or("running");
+                            let tot = f["total_elapsed"].as_str().unwrap_or("—");
+                            let mut phase_bits = Vec::new();
+                            if let Some(phases) = f["phases"].as_array() {
+                                for ph in phases {
+                                    let pl = ph["label"].as_str().unwrap_or("?");
+                                    let ps = ph["state"].as_str().unwrap_or("?");
+                                    let el = ph["elapsed"].as_str().unwrap_or("—");
+                                    phase_bits.push(format!("{pl}={ps}({el})"));
+                                }
+                            }
+                            out.push_str(&format!(
+                                "\n  fit [{tag}] phase={cur} total={tot} cpu={:.1}% mem={:.1}%",
+                                f["total_cpu_percent"].as_f64().unwrap_or(0.0),
+                                f["total_mem_percent"].as_f64().unwrap_or(0.0),
+                            ));
+                            if !phase_bits.is_empty() {
+                                out.push_str(&format!(" · {}", phase_bits.join(", ")));
+                            }
+                        }
+                    } else if let Some(aprocs) =
                         res["active_processes"].as_array().filter(|a| !a.is_empty())
                     {
                         for p in aprocs {

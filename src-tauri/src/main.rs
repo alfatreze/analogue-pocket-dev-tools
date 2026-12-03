@@ -4,6 +4,7 @@
 mod builder_cmds;
 mod builds_cmds;
 mod check_cmds;
+mod cli_sync_cmds;
 mod device;
 mod diag_cmds;
 mod github_cmds;
@@ -427,6 +428,7 @@ fn main() {
             }
             skill_cmds::seed_and_maybe_autoupdate(handle.clone());
             update_cmds::maybe_check_on_startup(handle.clone());
+            cli_sync_cmds::auto_sync_on_startup();
             spawn_paint_watchdog(handle);
             Ok(())
         })
@@ -541,6 +543,8 @@ fn main() {
             update_cmds::app_update_set_auto_check,
             update_cmds::app_update_history,
             update_cmds::app_update_install,
+            cli_sync_cmds::cli_sync_status,
+            cli_sync_cmds::cli_sync_now,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Analogue Pocket Dev Tools")

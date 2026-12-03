@@ -36,6 +36,19 @@ jobs:
         env:
           APDT_GITHUB_OAUTH_CLIENT_ID: ${{ vars.APDT_GITHUB_OAUTH_CLIENT_ID }}
         run: cargo build --release --package apdt-cli --target ${{ matrix.target }}
+      - name: Stage apdt CLI sidecar for Tauri bundle (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p src-tauri/binaries
+          cp "target/${{ matrix.target }}/release/apdt" "src-tauri/binaries/apdt-${{ matrix.target }}"
+          chmod +x "src-tauri/binaries/apdt-${{ matrix.target }}"
+      - name: Stage apdt CLI sidecar for Tauri bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "src-tauri/binaries" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/apdt.exe" "src-tauri/binaries/apdt-${{ matrix.target }}.exe" -Force
       - run: npm ci && npm run build
         working-directory: ui
       - name: Build Tauri bundles

@@ -1,21 +1,45 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import { Badge, Button, EmptyState, Icon, Tabs, ToggleSwitch } from '@ui';
+  import { Badge, Button, EmptyState, Icon, Tabs } from '@ui';
   import QuartusVmCard from './QuartusVmCard.svelte';
   import { errorMessage } from './backend';
   import { quartusVmCancelJob, quartusVmConfigGet, quartusVmStatus } from './tau-api';
-  import type { FitStatusResult, QuartusVmConfig, VmConfigResult, VmFolderUsage } from './types';
+  import type {
+    ActiveFitSummary,
+    FitDetailItem,
+    FitJobSummary,
+    FitPhaseInfo,
+    FitStatusResult,
+    QuartusVmConfig,
+    VmConfigResult,
+    VmFolderUsage,
+    VmProcessInfo,
+  } from './types';
 
   export let onStatusChange: (badge: 'idle' | 'busy' | 'warn' | 'err' | null) => void = () => {};
 
-  type TabId = 'monitor' | 'config';
+  type TabId = 'monitor' | 'jobs' | 'folders' | 'config';
   type AlertItem = {
     id: string;
+    signature: string;
     tone: 'danger' | 'warn' | 'info' | 'accent';
     icon: string;
     title: string;
     detail: string;
   };
+  type CustomFitDetail = FitDetailItem & { id: string };
+
+  const REFRESH_OPTIONS = [
+    { secs: 0, label: 'Off (Manual)', short: 'Off' },
+    { secs: 5, label: 'Every 5s', short: '5s' },
+    { secs: 10, label: 'Every 10s', short: '10s' },
+    { secs: 30, label: 'Every 30s', short: '30s' },
+    { secs: 60, label: 'Every 60s', short: '60s' },
+  ] as const;
+
+  const LS_REFRESH_KEY = 'apdt.qv.refreshSecs';
+  const LS_DISMISSED_ALERTS_KEY = 'apdt.qv.dismissedAlerts';
+  const LS_CUSTOM_DETAILS_KEY = 'apdt.qv.customDetails';
 
   let tab: TabId = 'monitor';
   let config: QuartusVmConfig | null = null;
@@ -24,10 +48,65 @@
   let cancelingJobId = '';
   let sshError = '';
   let lastUpdated = '';
-  let autoRefresh = false;
+
+  let autoRefreshSecs = 0;
+  let refreshMenuOpen = false;
+  let refreshSplitEl: HTMLDivElement | undefined;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
 
+  let dismissedSignatures: Record<string, string> = {};
+  let customDetailsByFit: Record<string, CustomFitDetail[]> = {};
+  let addingDetailForFit: Record<string, boolean> = {};
+  let draftLabelByFit: Record<string, string> = {};
+  let draftValueByFit: Record<string, string> = {};
+
+  function readStorageJson<T>(key: string, fallback: T): T {
+    if (typeof window === 'undefined') return fallback;
+    try {
+      const raw = window.localStorage.getItem(key);
+      return raw ? (JSON.parse(raw) as T) : fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function writeStorageJson(key: string, value: unknown) {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(key, JSON.stringify(value));
+    } catch {
+      // Ignore storage quota/privacy failures cleanly.
+    }
+  }
+
+  function onWindowPointerDown(e: PointerEvent) {
+    if (!refreshMenuOpen || !refreshSplitEl) return;
+    if (!refreshSplitEl.contains(e.target as Node)) {
+      refreshMenuOpen = false;
+    }
+  }
+
+  function onWindowKeyDown(e: KeyboardEvent) {
+    if (!refreshMenuOpen) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      refreshMenuOpen = false;
+    }
+  }
+
   onMount(async () => {
+    const savedRefresh = readStorageJson<number>(LS_REFRESH_KEY, 0);
+    if (REFRESH_OPTIONS.some((o) => o.secs === savedRefresh)) {
+      autoRefreshSecs = savedRefresh;
+    }
+    dismissedSignatures = readStorageJson<Record<string, string>>(LS_DISMISSED_ALERTS_KEY, {});
+    customDetailsByFit = readStorageJson<Record<string, CustomFitDetail[]>>(LS_CUSTOM_DETAILS_KEY, {});
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pointerdown', onWindowPointerDown);
+      window.addEventListener('keydown', onWindowKeyDown);
+    }
+
     try {
       const res = await quartusVmConfigGet();
       config = res.config;
@@ -43,6 +122,10 @@
 
   onDestroy(() => {
     stopPolling();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('pointerdown', onWindowPointerDown);
+      window.removeEventListener('keydown', onWindowKeyDown);
+    }
   });
 
   function stopPolling() {
@@ -54,13 +137,19 @@
 
   $: {
     stopPolling();
-    if (autoRefresh && tab === 'monitor' && config?.host?.trim()) {
+    if (autoRefreshSecs > 0 && tab !== 'config' && config?.host?.trim()) {
       pollTimer = setInterval(() => {
         if (!loading && !cancelingJobId) {
           void refreshStatus();
         }
-      }, 10000);
+      }, autoRefreshSecs * 1000);
     }
+  }
+
+  function setAutoRefreshSecs(secs: number) {
+    autoRefreshSecs = secs;
+    refreshMenuOpen = false;
+    writeStorageJson(LS_REFRESH_KEY, secs);
   }
 
   async function refreshStatus() {
@@ -115,6 +204,272 @@
     }
   }
 
+  function dismissAlert(al: AlertItem) {
+    dismissedSignatures = {
+      ...dismissedSignatures,
+      [al.id]: al.signature,
+    };
+    writeStorageJson(LS_DISMISSED_ALERTS_KEY, dismissedSignatures);
+  }
+
+  function restoreDismissedAlerts() {
+    dismissedSignatures = {};
+    writeStorageJson(LS_DISMISSED_ALERTS_KEY, dismissedSignatures);
+  }
+
+  function fitKey(fit: ActiveFitSummary, idx: number): string {
+    if (fit.job_id) return `job:${fit.job_id}`;
+    return `${fit.source}:${fit.owner}:${fit.project ?? fit.label ?? idx}`;
+  }
+
+  function openAddDetail(key: string) {
+    addingDetailForFit = { ...addingDetailForFit, [key]: true };
+  }
+
+  function cancelAddDetail(key: string) {
+    addingDetailForFit = { ...addingDetailForFit, [key]: false };
+    draftLabelByFit = { ...draftLabelByFit, [key]: '' };
+    draftValueByFit = { ...draftValueByFit, [key]: '' };
+  }
+
+  function submitAddDetail(key: string) {
+    const label = (draftLabelByFit[key] ?? '').trim() || 'Note';
+    const value = (draftValueByFit[key] ?? '').trim();
+    if (!value) return;
+    const prev = customDetailsByFit[key] ?? [];
+    const nextItem: CustomFitDetail = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      label,
+      value,
+    };
+    customDetailsByFit = {
+      ...customDetailsByFit,
+      [key]: [...prev, nextItem],
+    };
+    writeStorageJson(LS_CUSTOM_DETAILS_KEY, customDetailsByFit);
+    cancelAddDetail(key);
+  }
+
+  function removeCustomDetail(key: string, id: string) {
+    const prev = customDetailsByFit[key] ?? [];
+    const next = prev.filter((item) => item.id !== id);
+    const updated = { ...customDetailsByFit };
+    if (next.length > 0) updated[key] = next;
+    else delete updated[key];
+    customDetailsByFit = updated;
+    writeStorageJson(LS_CUSTOM_DETAILS_KEY, customDetailsByFit);
+  }
+
+  function parseElapsedSecs(raw: string | null | undefined): number | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    let days = 0;
+    let hms = trimmed;
+    const dash = trimmed.indexOf('-');
+    if (dash !== -1) {
+      days = Number(trimmed.slice(0, dash));
+      hms = trimmed.slice(dash + 1);
+      if (!Number.isFinite(days)) return null;
+    }
+    const parts = hms.split(':').map((p) => Number(p));
+    if (parts.some((n) => !Number.isFinite(n))) return null;
+    if (parts.length === 2) return days * 86400 + parts[0] * 60 + parts[1];
+    if (parts.length === 3) return days * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2];
+    return null;
+  }
+
+  function detectPhaseFromCmd(cmd: string): { id: string; label: string } | null {
+    const l = cmd.toLowerCase();
+    if (l.includes('quartus_map') || l.includes('quartus_syn')) {
+      return { id: 'map', label: 'Analysis & Synthesis' };
+    }
+    if (l.includes('quartus_fit')) return { id: 'fit', label: 'Fitter' };
+    if (l.includes('quartus_asm')) return { id: 'asm', label: 'Assembler' };
+    if (l.includes('quartus_sta')) return { id: 'sta', label: 'Timing Analyzer' };
+    if (l.includes('quartus_eda')) return { id: 'eda', label: 'EDA Netlist Writer' };
+    if (l.includes('quartus_cdb') || l.includes('--update_mif')) {
+      return { id: 'cdb', label: 'MIF / DB Update' };
+    }
+    return null;
+  }
+
+  function deriveActiveFitsFallback(
+    list: VmProcessInfo[],
+    recentJobs: FitJobSummary[] | undefined,
+  ): ActiveFitSummary[] {
+    if (!list.length) return [];
+    const groups = new Map<string, VmProcessInfo[]>();
+    for (const p of list) {
+      const k = p.source === 'apdt' ? `apdt:${p.job_id ?? p.pid}` : `ext:${p.user}:${p.pid}`;
+      const arr = groups.get(k);
+      if (arr) arr.push(p);
+      else groups.set(k, [p]);
+    }
+    const out: ActiveFitSummary[] = [];
+    for (const [, gProcs] of groups) {
+      const first = gProcs[0];
+      const shProc = gProcs.find((p) => p.command.includes('quartus_sh'));
+      let activePhase: { id: string; label: string; proc: VmProcessInfo } | null = null;
+      for (const p of gProcs) {
+        const hit = detectPhaseFromCmd(p.command);
+        if (hit) activePhase = { ...hit, proc: p };
+      }
+      const isFlowCompile = gProcs.some((p) => p.command.includes('--flow compile'));
+      const skeleton = isFlowCompile
+        ? [
+            { id: 'map', label: 'Analysis & Synthesis' },
+            { id: 'fit', label: 'Fitter' },
+            { id: 'asm', label: 'Assembler' },
+            { id: 'sta', label: 'Timing Analyzer' },
+          ]
+        : activePhase
+          ? [{ id: activePhase.id, label: activePhase.label }]
+          : [
+              { id: 'map', label: 'Analysis & Synthesis' },
+              { id: 'fit', label: 'Fitter' },
+              { id: 'asm', label: 'Assembler' },
+              { id: 'sta', label: 'Timing Analyzer' },
+            ];
+      const activeIdx = activePhase ? skeleton.findIndex((s) => s.id === activePhase!.id) : -1;
+      const phases: FitPhaseInfo[] = skeleton.map((s, idx) => {
+        if (activePhase && s.id === activePhase.id) {
+          return {
+            id: s.id,
+            label: s.label,
+            state: 'running',
+            elapsed: activePhase.proc.elapsed,
+            elapsed_secs: parseElapsedSecs(activePhase.proc.elapsed),
+          };
+        }
+        if (activeIdx !== -1 && idx < activeIdx) {
+          return { id: s.id, label: s.label, state: 'done', elapsed: null, elapsed_secs: null };
+        }
+        return { id: s.id, label: s.label, state: 'pending', elapsed: null, elapsed_secs: null };
+      });
+      const matchedJob = first.job_id ? recentJobs?.find((j) => j.job_id === first.job_id) : undefined;
+      const totSecs = parseElapsedSecs(shProc?.elapsed ?? activePhase?.proc.elapsed ?? first.elapsed);
+      out.push({
+        source: first.source,
+        job_id: first.job_id ?? null,
+        label: first.job_label ?? matchedJob?.label ?? null,
+        agent: matchedJob?.agent ?? (first.source === 'apdt' ? 'apdt' : null),
+        project_name: matchedJob?.project_name ?? null,
+        git_branch: matchedJob?.git_branch ?? null,
+        project: first.job_label ?? matchedJob?.label ?? null,
+        revision: null,
+        owner: first.user,
+        remote_dir: matchedJob?.remote_dir ?? null,
+        state: 'running',
+        current_phase: activePhase?.id ?? null,
+        current_phase_label: activePhase?.label ?? null,
+        current_step: null,
+        total_elapsed: shProc?.elapsed ?? activePhase?.proc.elapsed ?? first.elapsed,
+        total_elapsed_secs: totSecs,
+        total_cpu_percent: gProcs.reduce((acc, p) => acc + p.cpu_percent, 0),
+        total_mem_percent: gProcs.reduce((acc, p) => acc + p.mem_percent, 0),
+        process_count: gProcs.length,
+        started_at: matchedJob?.started_at ?? null,
+        phases,
+        details: [
+          ...(first.job_id ? [{ label: 'Job ID', value: first.job_id }] : []),
+          ...(matchedJob?.remote_dir ? [{ label: 'Build Directory', value: matchedJob.remote_dir }] : []),
+          ...(shProc ? [{ label: 'Flow Command', value: shProc.command }] : []),
+        ],
+        log_tail: [],
+        pids: gProcs.map((p) => p.pid),
+      });
+    }
+    return out;
+  }
+
+  function procsForFit(fit: ActiveFitSummary, allProcs: VmProcessInfo[]): VmProcessInfo[] {
+    if (fit.pids?.length) {
+      const pidSet = new Set(fit.pids);
+      const matched = allProcs.filter((p) => pidSet.has(p.pid));
+      if (matched.length > 0) return matched;
+    }
+    if (fit.job_id) {
+      return allProcs.filter((p) => p.job_id === fit.job_id);
+    }
+    return allProcs.filter((p) => p.source !== 'apdt' && p.user === fit.owner);
+  }
+
+  function phaseTimelineSegments(phases: FitPhaseInfo[]) {
+    const timed = phases.filter((p) => (p.elapsed_secs ?? 0) > 0);
+    const totalSecs = timed.reduce((acc, p) => acc + (p.elapsed_secs ?? 0), 0);
+    if (!timed.length || totalSecs <= 0) return [];
+    return timed.map((p) => {
+      const secs = p.elapsed_secs ?? 0;
+      const pct = Math.max(2, Math.round((secs / totalSecs) * 100));
+      return {
+        id: p.id,
+        label: p.label,
+        state: p.state,
+        elapsed: p.elapsed ?? `${secs}s`,
+        secs,
+        rawPct: Math.round((secs / totalSecs) * 100),
+        widthPct: pct,
+      };
+    });
+  }
+
+  function phaseColorClass(id: string): string {
+    switch (id) {
+      case 'map':
+        return 'seg-map';
+      case 'fit':
+        return 'seg-fit';
+      case 'asm':
+        return 'seg-asm';
+      case 'sta':
+        return 'seg-sta';
+      case 'eda':
+        return 'seg-eda';
+      case 'cdb':
+        return 'seg-cdb';
+      default:
+        return 'seg-other';
+    }
+  }
+
+  function phaseShortName(id: string, fallback: string): string {
+    switch (id) {
+      case 'map':
+        return 'Synthesis';
+      case 'fit':
+        return 'Fitter';
+      case 'asm':
+        return 'Assembler';
+      case 'sta':
+        return 'Timing (STA)';
+      case 'eda':
+        return 'EDA';
+      case 'cdb':
+        return 'MIF Update';
+      default:
+        return fallback;
+    }
+  }
+
+  function hasPhaseMetrics(phases: FitPhaseInfo[]): boolean {
+    return phases.some((p) => Boolean(p.avg_processors || p.peak_memory || p.detail));
+  }
+
+  function peakFitMemoryLabel(phases: FitPhaseInfo[]): string | null {
+    let bestVal = 0;
+    let bestStr: string | null = null;
+    for (const p of phases) {
+      if (!p.peak_memory) continue;
+      const num = parseFloat(p.peak_memory);
+      if (Number.isFinite(num) && num >= bestVal) {
+        bestVal = num;
+        bestStr = p.peak_memory;
+      }
+    }
+    return bestStr;
+  }
+
   function formatKb(kb: number | null | undefined): string {
     if (kb == null || !Number.isFinite(kb)) return '—';
     const gb = kb / (1024 * 1024);
@@ -159,12 +514,74 @@
     return Math.max(1, ...folders.map((f) => f.size_kb));
   }
 
+  function totalFoldersKb(folders: VmFolderUsage[] | undefined): number {
+    if (!folders?.length) return 0;
+    return folders.reduce((acc, f) => acc + f.size_kb, 0);
+  }
+
+  function agentBadgeInfo(
+    agent: string | null | undefined,
+    source: string,
+    owner: string,
+  ): { label: string; icon: string; cls: string; title: string } {
+    const raw = (agent ?? '').trim().toLowerCase();
+    if (source !== 'apdt' && !raw) {
+      return {
+        label: `External · ${owner}`,
+        icon: 'warning',
+        cls: 'ag-external',
+        title: `Started outside apdt by ${owner}`,
+      };
+    }
+    if (raw.includes('claude')) {
+      return { label: 'Claude', icon: 'agent-claude', cls: 'ag-claude', title: 'Triggered by Claude Code' };
+    }
+    if (raw.includes('codex') || raw.includes('openai')) {
+      return { label: 'Codex', icon: 'agent-codex', cls: 'ag-codex', title: 'Triggered by OpenAI Codex' };
+    }
+    if (raw.includes('gemini')) {
+      return { label: 'Gemini', icon: 'agent-gemini', cls: 'ag-gemini', title: 'Triggered by Gemini CLI' };
+    }
+    if (raw.includes('antigravity') || raw === 'agy') {
+      return {
+        label: 'Antigravity',
+        icon: 'agent-antigravity',
+        cls: 'ag-antigravity',
+        title: 'Triggered by Antigravity',
+      };
+    }
+    if (raw.includes('cursor')) {
+      return { label: 'Cursor', icon: 'agent-cursor', cls: 'ag-cursor', title: 'Triggered by Cursor' };
+    }
+    if (raw.includes('windsurf') || raw.includes('codeium')) {
+      return { label: 'Windsurf', icon: 'agent-windsurf', cls: 'ag-windsurf', title: 'Triggered by Windsurf' };
+    }
+    if (raw.includes('vscode') || raw.includes('copilot')) {
+      return { label: 'VS Code', icon: 'terminal', cls: 'ag-vscode', title: 'Triggered from VS Code / Copilot' };
+    }
+    if (raw === 'cli') {
+      return { label: 'CLI', icon: 'terminal', cls: 'ag-cli', title: 'Triggered via apdt CLI' };
+    }
+    if (raw === 'mcp') {
+      return { label: 'MCP', icon: 'cpu', cls: 'ag-mcp', title: 'Triggered via MCP client' };
+    }
+    if (raw && raw !== 'apdt') {
+      return { label: agent!, icon: 'cpu', cls: 'ag-mcp', title: `Triggered by ${agent}` };
+    }
+    return { label: 'apdt', icon: 'terminal', cls: 'ag-apdt', title: 'Triggered via apdt' };
+  }
+
   $: hostConfigured = Boolean(config?.host?.trim());
   $: res = status?.resources ?? null;
   $: procs = status?.active_processes ?? [];
+  $: activeFits = status?.active_fits?.length
+    ? status.active_fits
+    : deriveActiveFitsFallback(procs, status?.recent_jobs);
   $: externalProcs = procs.filter((p) => p.source !== 'apdt');
   $: apdtProcs = procs.filter((p) => p.source === 'apdt');
-  $: lostJobs = (status?.recent_jobs ?? []).filter((j) => j.state === 'lost');
+  $: recentJobs = status?.recent_jobs ?? [];
+  $: lostJobs = recentJobs.filter((j) => j.state === 'lost');
+  $: activeJobsCount = recentJobs.filter((j) => j.state === 'running' || j.state === 'queued').length;
 
   $: memPct =
     res?.mem_total_mb && res.mem_used_mb != null && res.mem_total_mb > 0
@@ -179,11 +596,11 @@
   $: diskPct = res?.disk_used_percent ?? null;
 
   $: alerts = (() => {
-    const items: AlertItem[] = [];
-    if (!hostConfigured) return items;
+    const raw: Omit<AlertItem, 'signature'>[] = [];
+    if (!hostConfigured) return [];
 
     if (sshError) {
-      items.push({
+      raw.push({
         id: 'ssh-err',
         tone: 'danger',
         icon: 'warning',
@@ -193,7 +610,7 @@
     }
 
     if (diskPct != null && diskPct >= 92) {
-      items.push({
+      raw.push({
         id: 'disk-crit',
         tone: 'danger',
         icon: 'hard-drive',
@@ -201,7 +618,7 @@
         detail: `Only ${formatKb(res?.disk_avail_kb)} free on ${res?.disk_path ?? res?.disk_mount ?? 'VM disk'}. Clean old Quartus builds or db/ folders before starting new fits.`,
       });
     } else if (diskPct != null && diskPct >= 85) {
-      items.push({
+      raw.push({
         id: 'disk-warn',
         tone: 'warn',
         icon: 'hard-drive',
@@ -211,7 +628,7 @@
     }
 
     if (memPct != null && memPct >= 92) {
-      items.push({
+      raw.push({
         id: 'mem-crit',
         tone: 'danger',
         icon: 'memory',
@@ -219,7 +636,7 @@
         detail: `${formatMb(res?.mem_available_mb)} available. Quartus Fitter may hit OOM if another job launches concurrently.`,
       });
     } else if (memPct != null && memPct >= 85) {
-      items.push({
+      raw.push({
         id: 'mem-warn',
         tone: 'warn',
         icon: 'memory',
@@ -230,7 +647,7 @@
 
     if (externalProcs.length > 0) {
       const owners = Array.from(new Set(externalProcs.map((p) => p.user))).join(', ');
-      items.push({
+      raw.push({
         id: 'ext-procs',
         tone: 'warn',
         icon: 'warning',
@@ -239,7 +656,7 @@
           'Started outside apdt — new queued fits will automatically wait until these Quartus processes finish.',
       });
     } else if (status?.vm_busy) {
-      items.push({
+      raw.push({
         id: 'apdt-busy',
         tone: 'info',
         icon: 'cpu',
@@ -251,7 +668,7 @@
     }
 
     if (lostJobs.length > 0) {
-      items.push({
+      raw.push({
         id: 'lost-jobs',
         tone: 'warn',
         icon: 'clock-counter-clockwise',
@@ -260,15 +677,23 @@
       });
     }
 
-    return items;
+    return raw.map((item) => ({
+      ...item,
+      signature: `${item.id}|${item.title}|${item.detail}`,
+    }));
   })();
+
+  $: visibleAlerts = alerts.filter((a) => dismissedSignatures[a.id] !== a.signature);
+  $: dismissedCount = alerts.length - visibleAlerts.length;
+  $: selectedRefreshOption =
+    REFRESH_OPTIONS.find((o) => o.secs === autoRefreshSecs) ?? REFRESH_OPTIONS[0];
 
   $: {
     if (!hostConfigured) {
       onStatusChange(null);
-    } else if (sshError || alerts.some((a) => a.tone === 'danger')) {
+    } else if (sshError || visibleAlerts.some((a) => a.tone === 'danger')) {
       onStatusChange('err');
-    } else if (alerts.some((a) => a.tone === 'warn')) {
+    } else if (visibleAlerts.some((a) => a.tone === 'warn')) {
       onStatusChange('warn');
     } else if (status?.vm_busy) {
       onStatusChange('busy');
@@ -285,28 +710,66 @@
       <h1 id="qv-title">Quartus VM</h1>
       <p class="lede">
         {#if hostConfigured}
-          Live VM resource monitor, process ownership, folder disk footprint, and fit queue for
+          Live compile phases, VM load, disk footprint, and fit queue for
           <code>{config?.host}{config?.port ? `:${config.port}` : ''}</code>.
         {:else}
-          Monitor CPU, memory, disk space, and who is running Quartus builds on your shared UTM / Linux VM.
+          Monitor compile progress, CPU, memory, disk space, and who is running Quartus builds on your shared Linux VM.
         {/if}
       </p>
     </div>
 
     {#if hostConfigured}
       <div class="qv-header-ctrls">
-        <div class="qv-auto">
-          <ToggleSwitch
-            checked={autoRefresh}
-            label="Auto-refresh every 10 seconds"
-            on:click={() => (autoRefresh = !autoRefresh)}
-          />
-          <span class="qv-auto-lbl">Auto-refresh (10s)</span>
+        <div class="qv-refresh-split" role="group" aria-label="Refresh and auto-refresh timer" bind:this={refreshSplitEl}>
+          <button
+            type="button"
+            class="qv-split-refresh"
+            class:is-spinning={loading}
+            disabled={loading}
+            aria-label={loading ? 'Refreshing VM status' : 'Refresh VM status now'}
+            title={loading ? 'Refreshing…' : 'Refresh now'}
+            on:click={refreshStatus}
+          >
+            <Icon name="arrow-clockwise" size={15} />
+          </button>
+
+          <button
+            type="button"
+            class="qv-split-timer"
+            class:is-active={autoRefreshSecs > 0}
+            aria-haspopup="menu"
+            aria-expanded={refreshMenuOpen}
+            aria-label={`Auto-refresh timer: ${selectedRefreshOption.label}`}
+            title="Choose auto-refresh interval"
+            on:click={() => (refreshMenuOpen = !refreshMenuOpen)}
+          >
+            <span class="qv-timer-dot" class:on={autoRefreshSecs > 0} aria-hidden="true"></span>
+            <span class="qv-timer-txt">
+              {autoRefreshSecs > 0 ? `Auto · ${selectedRefreshOption.short}` : 'Manual'}
+            </span>
+            <Icon name="caret-down" size={12} />
+          </button>
+
+          {#if refreshMenuOpen}
+            <div class="qv-refresh-menu" role="menu" aria-label="Auto-refresh interval options">
+              {#each REFRESH_OPTIONS as opt (opt.secs)}
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={autoRefreshSecs === opt.secs}
+                  class="qv-refresh-opt"
+                  class:is-selected={autoRefreshSecs === opt.secs}
+                  on:click={() => setAutoRefreshSecs(opt.secs)}
+                >
+                  <span>{opt.label}</span>
+                  {#if autoRefreshSecs === opt.secs}
+                    <Icon name="check" size={13} />
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
         </div>
-        <Button variant="secondary" size="sm" disabled={loading} on:click={refreshStatus}>
-          <Icon name="arrow-clockwise" size={14} />
-          {loading ? 'Refreshing…' : 'Refresh Now'}
-        </Button>
       </div>
     {/if}
   </header>
@@ -315,9 +778,24 @@
     items={[
       {
         id: 'monitor',
-        label: 'Monitor & Queue',
+        label: 'Live Monitor',
         icon: 'cpu',
-        dot: Boolean(status?.vm_busy || alerts.some((a) => a.tone === 'danger' || a.tone === 'warn')),
+        count: activeFits.length || null,
+        dot: Boolean(status?.vm_busy || visibleAlerts.some((a) => a.tone === 'danger' || a.tone === 'warn')),
+      },
+      {
+        id: 'jobs',
+        label: 'Queue & Jobs',
+        icon: 'list-bullets',
+        count: recentJobs.length || null,
+        dot: activeJobsCount > 0,
+      },
+      {
+        id: 'folders',
+        label: 'Disk & Folders',
+        icon: 'folder',
+        count: res?.folders?.length || null,
+        dot: diskPct != null && diskPct >= 85,
       },
       { id: 'config', label: 'VM Configuration', icon: 'gear', dot: hostConfigured },
     ]}
@@ -326,255 +804,607 @@
     onChange={(id) => (tab = id as TabId)}
   />
 
-  <div class="qv-stack" hidden={tab !== 'monitor'}>
-    {#if !hostConfigured}
-      <EmptyState
-        icon="desktop-tower"
-        title="No Quartus VM configured yet"
-        description="Connect your Linux or UTM virtual machine over SSH to monitor CPU load, RAM pressure, disk occupancy, running Quartus processes, and queued fits in real time."
-      >
-        <svelte:fragment slot="actions">
-          <Button variant="primary" size="md" on:click={() => (tab = 'config')}>
-            <Icon name="gear" size={15} />
-            Configure Quartus VM
-          </Button>
-        </svelte:fragment>
-      </EmptyState>
-    {:else}
-      <div class="qv-status-bar">
-        <div class="qv-badges">
-          <Badge tone={sshError ? 'danger' : status?.vm_busy ? 'info' : 'accent'}>
-            {sshError ? 'SSH Unreachable' : status?.vm_busy ? 'VM Busy' : 'VM Idle'}
-          </Badge>
-          <Badge tone={status?.lock_busy ? 'info' : 'neutral'}>
-            {status?.lock_busy ? 'flock Held' : 'Lock Free'}
-          </Badge>
-          {#if status?.lock_holder}
-            <code class="qv-holder" title={status.lock_holder}>{status.lock_holder}</code>
-          {/if}
+  {#if tab !== 'config'}
+    <div class="qv-stack">
+      {#if !hostConfigured}
+        <EmptyState
+          icon="desktop-tower"
+          title="No Quartus VM configured yet"
+          description="Connect your Linux or UTM virtual machine over SSH to monitor live compile phases, CPU load, RAM pressure, disk occupancy, and queued fits."
+        >
+          <svelte:fragment slot="actions">
+            <Button variant="primary" size="md" on:click={() => (tab = 'config')}>
+              <Icon name="gear" size={15} />
+              Configure Quartus VM
+            </Button>
+          </svelte:fragment>
+        </EmptyState>
+      {:else}
+        <div class="qv-status-bar">
+          <div class="qv-badges">
+            <Badge tone={sshError ? 'danger' : status?.vm_busy ? 'info' : 'accent'}>
+              {sshError ? 'SSH Unreachable' : status?.vm_busy ? 'VM Busy' : 'VM Idle'}
+            </Badge>
+            <Badge tone={status?.lock_busy ? 'info' : 'neutral'}>
+              {status?.lock_busy ? 'flock Held' : 'Lock Free'}
+            </Badge>
+            {#if status?.lock_holder}
+              <code class="qv-holder" title={status.lock_holder}>{status.lock_holder}</code>
+            {/if}
+          </div>
+          <div class="qv-status-right">
+            {#if dismissedCount > 0}
+              <button
+                type="button"
+                class="qv-restore-alerts"
+                on:click={restoreDismissedAlerts}
+              >
+                Show {dismissedCount} dismissed {dismissedCount === 1 ? 'alert' : 'alerts'}
+              </button>
+            {/if}
+            {#if lastUpdated}
+              <span class="qv-ts">Updated {lastUpdated}</span>
+            {/if}
+          </div>
         </div>
-        {#if lastUpdated}
-          <span class="qv-ts">Updated {lastUpdated}</span>
-        {/if}
-      </div>
 
-      {#if alerts.length > 0}
-        <div class="qv-alerts" aria-label="VM Alerts">
-          {#each alerts as al (al.id)}
-            <div
-              class={`qv-alert tone-${al.tone}`}
-              role={al.tone === 'danger' || al.tone === 'warn' ? 'alert' : 'status'}
-            >
-              <span class="qv-alert-ic" aria-hidden="true"><Icon name={al.icon} size={18} /></span>
-              <div class="qv-alert-body">
-                <strong>{al.title}</strong>
-                <p>{al.detail}</p>
+        {#if visibleAlerts.length > 0}
+          <div class="qv-alerts" aria-label="VM Alerts">
+            {#each visibleAlerts as al (al.id)}
+              <div
+                class={`qv-alert tone-${al.tone}`}
+                role={al.tone === 'danger' || al.tone === 'warn' ? 'alert' : 'status'}
+              >
+                <span class="qv-alert-ic" aria-hidden="true"><Icon name={al.icon} size={18} /></span>
+                <div class="qv-alert-body">
+                  <strong>{al.title}</strong>
+                  <p>{al.detail}</p>
+                </div>
+                <button
+                  type="button"
+                  class="qv-alert-dismiss"
+                  aria-label={`Dismiss alert: ${al.title}`}
+                  title="Dismiss alert"
+                  on:click={() => dismissAlert(al)}
+                >
+                  <Icon name="x" size={14} />
+                </button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if tab === 'monitor'}
+          <div class="qv-metrics">
+            <article class="qv-metric-card">
+              <div class="qv-metric-head">
+                <span class="qv-metric-label"><Icon name="cpu" size={15} /> CPU &amp; Load</span>
+                <Badge tone={cpuPct != null && cpuPct >= 90 ? 'warn' : 'neutral'}>
+                  {res?.cpu_cores ? `${res.cpu_cores} cores` : 'Cores —'}
+                </Badge>
+              </div>
+              <div class="qv-metric-val">
+                <strong>{res?.load_1m != null ? res.load_1m.toFixed(2) : '—'}</strong>
+                <small>1m load avg</small>
+              </div>
+              <div class="qv-meter" role="progressbar" aria-valuenow={cpuPct ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                <div class={`qv-meter-fill tone-${toneClass(cpuPct)}`} style={`width:${cpuPct ?? 0}%`}></div>
+              </div>
+              <p class="qv-metric-sub">
+                1m / 5m / 15m: {res?.load_1m != null ? res.load_1m.toFixed(2) : '—'} ·
+                {res?.load_5m != null ? res.load_5m.toFixed(2) : '—'} ·
+                {res?.load_15m != null ? res.load_15m.toFixed(2) : '—'}
+              </p>
+            </article>
+
+            <article class="qv-metric-card">
+              <div class="qv-metric-head">
+                <span class="qv-metric-label"><Icon name="memory" size={15} /> Memory (RAM)</span>
+                <Badge tone={memPct != null && memPct >= 92 ? 'danger' : memPct != null && memPct >= 85 ? 'warn' : 'neutral'}>
+                  {memPct != null ? `${memPct}%` : '—'}
+                </Badge>
+              </div>
+              <div class="qv-metric-val">
+                <strong>{formatMb(res?.mem_used_mb)}</strong>
+                <small>of {formatMb(res?.mem_total_mb)}</small>
+              </div>
+              <div class="qv-meter" role="progressbar" aria-valuenow={memPct ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                <div class={`qv-meter-fill tone-${toneClass(memPct)}`} style={`width:${memPct ?? 0}%`}></div>
+              </div>
+              <p class="qv-metric-sub">
+                Available: {formatMb(res?.mem_available_mb)}
+                {#if res?.swap_used_mb}
+                  · Swap used: {formatMb(res.swap_used_mb)} / {formatMb(res.swap_total_mb)}
+                {/if}
+              </p>
+            </article>
+
+            <article class="qv-metric-card">
+              <div class="qv-metric-head">
+                <span class="qv-metric-label"><Icon name="hard-drive" size={15} /> Disk Space</span>
+                <Badge tone={diskPct != null && diskPct >= 92 ? 'danger' : diskPct != null && diskPct >= 85 ? 'warn' : 'neutral'}>
+                  {diskPct != null ? `${diskPct}%` : '—'}
+                </Badge>
+              </div>
+              <div class="qv-metric-val">
+                <strong>{formatKb(res?.disk_used_kb)}</strong>
+                <small>of {formatKb(res?.disk_total_kb)}</small>
+              </div>
+              <div class="qv-meter" role="progressbar" aria-valuenow={diskPct ?? 0} aria-valuemin={0} aria-valuemax={100}>
+                <div class={`qv-meter-fill tone-${toneClass(diskPct)}`} style={`width:${diskPct ?? 0}%`}></div>
+              </div>
+              <p class="qv-metric-sub" title={res?.disk_path ?? undefined}>
+                Free: {formatKb(res?.disk_avail_kb)} · Mount {res?.disk_mount ?? '—'}
+              </p>
+            </article>
+          </div>
+
+          <section class="qv-fits-sec" aria-labelledby="qv-fits-heading">
+            <div class="qv-section-head">
+              <div>
+                <h2 id="qv-fits-heading">Active Quartus Fits</h2>
+                <p class="qv-sub">
+                  Current stage, phase durations, resource load, and collapsible process telemetry.
+                </p>
+              </div>
+              <div class="qv-head-badges">
+                <Badge tone={activeFits.length ? 'info' : 'neutral'}>
+                  {activeFits.length} {activeFits.length === 1 ? 'active fit' : 'active fits'}
+                </Badge>
+                {#if procs.length > 0}
+                  <Badge tone="neutral">
+                    {procs.length} {procs.length === 1 ? 'process' : 'processes'}
+                  </Badge>
+                {/if}
               </div>
             </div>
-          {/each}
-        </div>
-      {/if}
 
-      <div class="qv-metrics">
-        <article class="qv-metric-card">
-          <div class="qv-metric-head">
-            <span class="qv-metric-label"><Icon name="cpu" size={15} /> CPU &amp; Load</span>
-            <Badge tone={cpuPct != null && cpuPct >= 90 ? 'warn' : 'neutral'}>
-              {res?.cpu_cores ? `${res.cpu_cores} cores` : 'Cores —'}
-            </Badge>
-          </div>
-          <div class="qv-metric-val">
-            <strong>{res?.load_1m != null ? res.load_1m.toFixed(2) : '—'}</strong>
-            <small>1m load avg</small>
-          </div>
-          <div class="qv-meter" role="progressbar" aria-valuenow={cpuPct ?? 0} aria-valuemin={0} aria-valuemax={100}>
-            <div class={`qv-meter-fill tone-${toneClass(cpuPct)}`} style={`width:${cpuPct ?? 0}%`}></div>
-          </div>
-          <p class="qv-metric-sub">
-            1m / 5m / 15m: {res?.load_1m != null ? res.load_1m.toFixed(2) : '—'} ·
-            {res?.load_5m != null ? res.load_5m.toFixed(2) : '—'} ·
-            {res?.load_15m != null ? res.load_15m.toFixed(2) : '—'}
-          </p>
-        </article>
+            {#if activeFits.length === 0}
+              <div class="qv-card">
+                <p class="qv-empty-note">No Quartus processes are currently compiling on the VM.</p>
+              </div>
+            {:else}
+              <div class="qv-fits-list">
+                {#each activeFits as fit, fitIdx (fitKey(fit, fitIdx))}
+                  {@const fKey = fitKey(fit, fitIdx)}
+                  {@const fitProcs = procsForFit(fit, procs)}
+                  {@const segs = phaseTimelineSegments(fit.phases)}
+                  {@const peakMem = peakFitMemoryLabel(fit.phases)}
+                  {@const customItems = customDetailsByFit[fKey] ?? []}
+                  {@const allDetails = [...(fit.details ?? []), ...customItems]}
+                  {@const ag = agentBadgeInfo(fit.agent, fit.source, fit.owner)}
+                  {@const fitTitle = fit.label || fit.project || 'Quartus Compile'}
+                  {@const showProjectSub = Boolean(fit.project && fit.project !== fitTitle)}
+                  {@const showStepSub = Boolean(
+                    fit.current_step &&
+                      fit.current_step.toLowerCase() !== `running ${fit.current_phase_label ?? ''}`.toLowerCase(),
+                  )}
+                  <article class="qv-fit-card" aria-label={fitTitle}>
+                    <div class="qv-fit-top">
+                      <div class="qv-fit-ident">
+                        <div class="qv-fit-title-row">
+                          <h3 class="qv-fit-name">{fitTitle}</h3>
+                          {#if showProjectSub}
+                            <code class="qv-fit-rev">{fit.project}</code>
+                          {/if}
+                          {#if fit.revision && fit.revision !== fit.project?.replace(/\.qpf$/, '')}
+                            <code class="qv-fit-rev">-c {fit.revision}</code>
+                          {/if}
+                          {#if fit.current_phase_label}
+                            <span class="qv-live-pill">
+                              <span class="qv-pulse" aria-hidden="true"></span>
+                              {fit.current_phase_label}
+                            </span>
+                          {/if}
+                        </div>
 
-        <article class="qv-metric-card">
-          <div class="qv-metric-head">
-            <span class="qv-metric-label"><Icon name="memory" size={15} /> Memory (RAM)</span>
-            <Badge tone={memPct != null && memPct >= 92 ? 'danger' : memPct != null && memPct >= 85 ? 'warn' : 'neutral'}>
-              {memPct != null ? `${memPct}%` : '—'}
-            </Badge>
-          </div>
-          <div class="qv-metric-val">
-            <strong>{formatMb(res?.mem_used_mb)}</strong>
-            <small>of {formatMb(res?.mem_total_mb)}</small>
-          </div>
-          <div class="qv-meter" role="progressbar" aria-valuenow={memPct ?? 0} aria-valuemin={0} aria-valuemax={100}>
-            <div class={`qv-meter-fill tone-${toneClass(memPct)}`} style={`width:${memPct ?? 0}%`}></div>
-          </div>
-          <p class="qv-metric-sub">
-            Available: {formatMb(res?.mem_available_mb)}
-            {#if res?.swap_used_mb}
-              · Swap used: {formatMb(res.swap_used_mb)} / {formatMb(res.swap_total_mb)}
-            {/if}
-          </p>
-        </article>
+                        <div class="qv-fit-context-row">
+                          <span class={`qv-agent-pill sm ${ag.cls}`} title={ag.title}>
+                            <Icon name={ag.icon} size={12} />
+                            <span>{ag.label}</span>
+                          </span>
+                          {#if fit.project_name || fit.git_branch}
+                            <span
+                              class="qv-branch-pill sm"
+                              title={[fit.project_name, fit.git_branch].filter(Boolean).join(' @ ')}
+                            >
+                              <Icon name="git-branch" size={11} />
+                              <span>
+                                {#if fit.project_name}{fit.project_name}{/if}{#if fit.project_name && fit.git_branch} · {/if}{#if fit.git_branch}{fit.git_branch}{/if}
+                              </span>
+                            </span>
+                          {/if}
+                          {#if showStepSub}
+                            <span class="qv-fit-step">{fit.current_step}</span>
+                          {/if}
+                        </div>
+                      </div>
 
-        <article class="qv-metric-card">
-          <div class="qv-metric-head">
-            <span class="qv-metric-label"><Icon name="hard-drive" size={15} /> Disk Space</span>
-            <Badge tone={diskPct != null && diskPct >= 92 ? 'danger' : diskPct != null && diskPct >= 85 ? 'warn' : 'neutral'}>
-              {diskPct != null ? `${diskPct}%` : '—'}
-            </Badge>
-          </div>
-          <div class="qv-metric-val">
-            <strong>{formatKb(res?.disk_used_kb)}</strong>
-            <small>of {formatKb(res?.disk_total_kb)}</small>
-          </div>
-          <div class="qv-meter" role="progressbar" aria-valuenow={diskPct ?? 0} aria-valuemin={0} aria-valuemax={100}>
-            <div class={`qv-meter-fill tone-${toneClass(diskPct)}`} style={`width:${diskPct ?? 0}%`}></div>
-          </div>
-          <p class="qv-metric-sub" title={res?.disk_path ?? undefined}>
-            Free: {formatKb(res?.disk_avail_kb)} · Mount {res?.disk_mount ?? '—'}
-          </p>
-        </article>
-      </div>
-
-      <article class="qv-card">
-        <div class="qv-card-head">
-          <div>
-            <h2>Active Quartus Processes</h2>
-            <p class="qv-sub">Shows what is currently compiling on the VM and which user or job owns it.</p>
-          </div>
-          <Badge tone={procs.length ? 'info' : 'neutral'}>
-            {procs.length} {procs.length === 1 ? 'process' : 'processes'}
-          </Badge>
-        </div>
-
-        {#if procs.length === 0}
-          <p class="qv-empty-note">No Quartus processes are currently running on the VM.</p>
-        {:else}
-          <div class="qv-table-wrap">
-            <table class="qv-table">
-              <thead>
-                <tr>
-                  <th>Source</th>
-                  <th>Owner</th>
-                  <th>Command</th>
-                  <th class="num">CPU%</th>
-                  <th class="num">RAM%</th>
-                  <th class="num">Elapsed</th>
-                  <th class="num">PID</th>
-                </tr>
-              </thead>
-              <tbody>
-                {#each procs as proc (proc.pid)}
-                  <tr>
-                    <td>
-                      {#if proc.source === 'apdt'}
-                        <Badge tone="accent" title={proc.job_id ?? undefined}>
-                          apdt{proc.job_label ? ` · ${proc.job_label}` : ''}
-                        </Badge>
-                      {:else}
-                        <Badge tone="warn">External</Badge>
-                      {/if}
-                    </td>
-                    <td><code>{proc.user}</code></td>
-                    <td class="qv-cmd" title={proc.command}><code>{proc.command}</code></td>
-                    <td class="num">{proc.cpu_percent.toFixed(1)}%</td>
-                    <td class="num">{proc.mem_percent.toFixed(1)}%</td>
-                    <td class="num">{proc.elapsed}</td>
-                    <td class="num">{proc.pid}</td>
-                  </tr>
-                {/each}
-              </tbody>
-            </table>
-          </div>
-        {/if}
-      </article>
-
-      <div class="qv-two">
-        <article class="qv-card">
-          <div class="qv-card-head">
-            <div>
-              <h2>Occupied Space by Folder</h2>
-              <p class="qv-sub">Top build &amp; job folders under <code>{res?.disk_path ?? 'remote base dir'}</code>.</p>
-            </div>
-            <Icon name="folder" size={18} />
-          </div>
-
-          {#if !res?.folders?.length}
-            <p class="qv-empty-note">No build or job folders found yet on the VM.</p>
-          {:else}
-            {@const topKb = maxFolderKb(res.folders)}
-            <ul class="qv-folders">
-              {#each res.folders as f (f.path)}
-                <li>
-                  <div class="qv-folder-row">
-                    <div class="qv-folder-name">
-                      <strong>{f.name}</strong>
-                      <small title={f.path}>{f.path}</small>
+                      <div class="qv-fit-telemetry">
+                        <div class="qv-fit-kpis">
+                          <div class="qv-kpi" title="Total compile elapsed time">
+                            <span class="qv-kpi-lbl">Elapsed</span>
+                            <strong class="qv-kpi-val">{fit.total_elapsed ?? '—'}</strong>
+                          </div>
+                          <div class="qv-kpi" title="Combined CPU% across processes">
+                            <span class="qv-kpi-lbl">CPU</span>
+                            <strong class="qv-kpi-val">{fit.total_cpu_percent.toFixed(0)}%</strong>
+                          </div>
+                          <div class="qv-kpi" title="Combined RAM% across processes">
+                            <span class="qv-kpi-lbl">RAM</span>
+                            <strong class="qv-kpi-val">{fit.total_mem_percent.toFixed(1)}%</strong>
+                          </div>
+                        </div>
+                        {#if fit.source === 'apdt' && fit.job_id}
+                          <div class="qv-fit-act">
+                            <Button
+                              variant="danger"
+                              size="sm"
+                              disabled={cancelingJobId === fit.job_id}
+                              on:click={() => fit.job_id && cancelJob(fit.job_id)}
+                            >
+                              <Icon name="prohibit" size={14} />
+                              {cancelingJobId === fit.job_id ? 'Canceling…' : 'Cancel'}
+                            </Button>
+                          </div>
+                        {/if}
+                      </div>
                     </div>
-                    <span class="qv-folder-sz">{formatKb(f.size_kb)}</span>
-                  </div>
-                  <div class="qv-bar-track">
-                    <div class="qv-bar-fill" style={`width:${Math.max(4, Math.round((f.size_kb / topKb) * 100))}%`}></div>
-                  </div>
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </article>
 
-        <article class="qv-card">
-          <div class="qv-card-head">
-            <div>
-              <h2>Fit Queue &amp; Recent Jobs</h2>
-              <p class="qv-sub">Detached <code>apdt</code> jobs tracked on the VM.</p>
-            </div>
-            <Badge tone="neutral">{status?.recent_jobs?.length ?? 0}</Badge>
-          </div>
-
-          {#if !status?.recent_jobs?.length}
-            <p class="qv-empty-note">No <code>apdt quartus-fit</code> jobs recorded yet.</p>
-          {:else}
-            <ul class="qv-jobs">
-              {#each status.recent_jobs as job (job.job_id)}
-                <li>
-                  <div class="qv-job-main">
-                    <div class="qv-job-title">
-                      <Badge tone={jobTone(job.state)}>{job.state}</Badge>
-                      <strong>{job.label || job.job_id}</strong>
-                      {#if job.exit_code != null}
-                        <span class="qv-exit">exit {job.exit_code}</span>
-                      {/if}
-                    </div>
-                    <small class="qv-job-meta">
-                      <code>{job.job_id}</code>
-                      {#if job.queued_at} · {job.queued_at}{/if}
-                    </small>
-                    {#if job.remote_dir}
-                      <small class="qv-job-dir" title={job.remote_dir}>{job.remote_dir}</small>
+                    {#if fit.phases.length > 0}
+                      <ol
+                        class="qv-phases"
+                        class:is-single={fit.phases.length === 1}
+                        style={`grid-template-columns: repeat(${Math.min(Math.max(fit.phases.length, 1), 5)}, minmax(0, 1fr))`}
+                      >
+                        {#each fit.phases as phase, pIdx (phase.id)}
+                          <li class={`qv-phase-box st-${phase.state}`}>
+                            <div class="qv-phase-bar" aria-hidden="true"></div>
+                            <div class="qv-phase-head">
+                              <span class="qv-phase-title-wrap">
+                                <span class={`qv-phase-ic st-${phase.state}`} aria-hidden="true">
+                                  {#if phase.state === 'done'}
+                                    <Icon name="check" size={11} />
+                                  {:else if phase.state === 'failed'}
+                                    <Icon name="x" size={11} />
+                                  {:else if phase.state === 'running'}
+                                    <span class="qv-node-dot"></span>
+                                  {:else}
+                                    <span>{pIdx + 1}</span>
+                                  {/if}
+                                </span>
+                                <span class="qv-phase-name">{phase.label}</span>
+                              </span>
+                              <span class={`qv-phase-state st-${phase.state}`}>
+                                {#if phase.state === 'done'}
+                                  Done
+                                {:else if phase.state === 'running'}
+                                  Active
+                                {:else if phase.state === 'failed'}
+                                  Failed
+                                {:else}
+                                  Queued
+                                {/if}
+                              </span>
+                            </div>
+                            <div class="qv-phase-time">
+                              {phase.elapsed ?? (phase.state === 'done' ? 'Completed' : '—')}
+                            </div>
+                            {#if phase.detail}
+                              <small class="qv-phase-detail" title={phase.detail}>{phase.detail}</small>
+                            {/if}
+                          </li>
+                        {/each}
+                      </ol>
                     {/if}
-                  </div>
-                  {#if job.state === 'queued' || job.state === 'running'}
-                    <Button
-                      variant="danger"
-                      size="sm"
-                      disabled={cancelingJobId === job.job_id}
-                      on:click={() => cancelJob(job.job_id)}
-                    >
-                      <Icon name="prohibit" size={14} />
-                      {cancelingJobId === job.job_id ? 'Canceling…' : 'Cancel'}
-                    </Button>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          {/if}
-        </article>
-      </div>
-    {/if}
-  </div>
+
+                    {#if segs.length > 1}
+                      <div class="qv-timeline">
+                        <div class="qv-timeline-bar" role="img" aria-label="Phase time distribution">
+                          {#each segs as seg (seg.id)}
+                            <div
+                              class={`qv-tseg ${phaseColorClass(seg.id)}`}
+                              class:is-running={seg.state === 'running'}
+                              style={`flex-grow:${seg.secs}; min-width:${seg.widthPct > 4 ? 0 : 12}px`}
+                              title={`${seg.label}: ${seg.elapsed} (${seg.rawPct}%)`}
+                            ></div>
+                          {/each}
+                        </div>
+                        <div class="qv-timeline-legend">
+                          {#each segs as seg (seg.id)}
+                            <span class="qv-tleg-item">
+                              <span class={`qv-tleg-dot ${phaseColorClass(seg.id)}`} aria-hidden="true"></span>
+                              <span class="qv-tleg-name">{phaseShortName(seg.id, seg.label)}</span>
+                              <strong>{seg.elapsed}</strong>
+                              <small>({seg.rawPct}%)</small>
+                            </span>
+                          {/each}
+                        </div>
+                      </div>
+                    {/if}
+
+                    <details class="qv-fit-details">
+                      <summary>
+                        <span class="qv-details-title">
+                          <Icon name="caret-right" size={13} />
+                          Technical details, processes &amp; notes
+                        </span>
+                        <span class="qv-details-pills">
+                          <span>{fitProcs.length} {fitProcs.length === 1 ? 'process' : 'processes'}</span>
+                          {#if peakMem}
+                            <span>Peak {peakMem}</span>
+                          {/if}
+                          {#if fit.log_tail?.length}
+                            <span>Log tail ({fit.log_tail.length})</span>
+                          {/if}
+                          {#if customItems.length > 0}
+                            <span>{customItems.length} custom {customItems.length === 1 ? 'note' : 'notes'}</span>
+                          {/if}
+                        </span>
+                      </summary>
+
+                      <div class="qv-details-body">
+                        {#if hasPhaseMetrics(fit.phases)}
+                          <div class="qv-subsec">
+                            <h3>Phase Telemetry</h3>
+                            <div class="qv-table-wrap">
+                              <table class="qv-table">
+                                <thead>
+                                  <tr>
+                                    <th>Phase</th>
+                                    <th>State</th>
+                                    <th class="num">Duration</th>
+                                    <th class="num">Avg CPUs</th>
+                                    <th class="num">Peak Memory</th>
+                                    <th>Summary</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {#each fit.phases as p (p.id)}
+                                    <tr>
+                                      <td><strong>{p.label}</strong></td>
+                                      <td>{p.state}</td>
+                                      <td class="num">{p.elapsed ?? '—'}</td>
+                                      <td class="num">{p.avg_processors ?? '—'}</td>
+                                      <td class="num">{p.peak_memory ?? '—'}</td>
+                                      <td class="qv-dim">{p.detail ?? '—'}</td>
+                                    </tr>
+                                  {/each}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        {/if}
+
+                        <div class="qv-subsec">
+                          <div class="qv-subsec-head">
+                            <h3>Additional Details &amp; Notes</h3>
+                            {#if !addingDetailForFit[fKey]}
+                              <Button variant="ghost" size="xs" on:click={() => openAddDetail(fKey)}>
+                                <Icon name="plus" size={12} />
+                                Add detail
+                              </Button>
+                            {/if}
+                          </div>
+
+                          {#if addingDetailForFit[fKey]}
+                            <form
+                              class="qv-add-detail-form"
+                              on:submit|preventDefault={() => submitAddDetail(fKey)}
+                            >
+                              <input
+                                type="text"
+                                class="qv-detail-input label"
+                                placeholder="Label (e.g. Seed, Note)"
+                                bind:value={draftLabelByFit[fKey]}
+                              />
+                              <input
+                                type="text"
+                                class="qv-detail-input value"
+                                placeholder="Detail value…"
+                                bind:value={draftValueByFit[fKey]}
+                              />
+                              <Button variant="primary" size="xs" type="submit">Add</Button>
+                              <Button variant="ghost" size="xs" on:click={() => cancelAddDetail(fKey)}>
+                                Cancel
+                              </Button>
+                            </form>
+                          {/if}
+
+                          {#if allDetails.length > 0}
+                            <dl class="qv-kv-grid">
+                              {#each fit.details ?? [] as item, dIdx (`sys-${dIdx}-${item.label}`)}
+                                <div class="qv-kv-item">
+                                  <dt>{item.label}</dt>
+                                  <dd title={item.value}><code>{item.value}</code></dd>
+                                </div>
+                              {/each}
+                              {#each customItems as cItem (cItem.id)}
+                                <div class="qv-kv-item is-custom">
+                                  <dt>{cItem.label}</dt>
+                                  <dd>
+                                    <span>{cItem.value}</span>
+                                    <button
+                                      type="button"
+                                      class="qv-kv-del"
+                                      aria-label={`Remove detail ${cItem.label}`}
+                                      title="Remove detail"
+                                      on:click={() => removeCustomDetail(fKey, cItem.id)}
+                                    >
+                                      <Icon name="x" size={12} />
+                                    </button>
+                                  </dd>
+                                </div>
+                              {/each}
+                            </dl>
+                          {:else}
+                            <p class="qv-empty-note">No extra metadata recorded yet.</p>
+                          {/if}
+                        </div>
+
+                        {#if fitProcs.length > 0}
+                          <div class="qv-subsec">
+                            <h3>OS Processes ({fitProcs.length})</h3>
+                            <div class="qv-table-wrap">
+                              <table class="qv-table">
+                                <thead>
+                                  <tr>
+                                    <th>Owner</th>
+                                    <th>Command</th>
+                                    <th class="num">CPU%</th>
+                                    <th class="num">RAM%</th>
+                                    <th class="num">Elapsed</th>
+                                    <th class="num">PID</th>
+                                  </tr>
+                                </thead>
+                                <tbody>
+                                  {#each fitProcs as proc (proc.pid)}
+                                    <tr>
+                                      <td><code>{proc.user}</code></td>
+                                      <td class="qv-cmd" title={proc.command}><code>{proc.command}</code></td>
+                                      <td class="num">{proc.cpu_percent.toFixed(1)}%</td>
+                                      <td class="num">{proc.mem_percent.toFixed(1)}%</td>
+                                      <td class="num">{proc.elapsed}</td>
+                                      <td class="num">{proc.pid}</td>
+                                    </tr>
+                                  {/each}
+                                </tbody>
+                              </table>
+                            </div>
+                          </div>
+                        {/if}
+
+                        {#if fit.log_tail?.length}
+                          <div class="qv-subsec">
+                            <h3>Recent Log Tail (<code>fit.log</code>)</h3>
+                            <pre class="qv-log-tail">{fit.log_tail.join('\n')}</pre>
+                          </div>
+                        {/if}
+                      </div>
+                    </details>
+                  </article>
+                {/each}
+              </div>
+            {/if}
+          </section>
+        {:else if tab === 'jobs'}
+          <article class="qv-card">
+            <div class="qv-card-head">
+              <div>
+                <h2>Fit Queue &amp; Recent Jobs</h2>
+                <p class="qv-sub">Detached <code>apdt</code> jobs tracked on the VM.</p>
+              </div>
+              <div class="qv-head-badges">
+                {#if activeJobsCount > 0}
+                  <Badge tone="info">{activeJobsCount} active</Badge>
+                {/if}
+                {#if lostJobs.length > 0}
+                  <Badge tone="warn">{lostJobs.length} lost</Badge>
+                {/if}
+                <Badge tone="neutral">{recentJobs.length} total</Badge>
+              </div>
+            </div>
+
+            {#if !recentJobs.length}
+              <p class="qv-empty-note">No <code>apdt quartus-fit</code> jobs recorded yet.</p>
+            {:else}
+              <ul class="qv-jobs">
+                {#each recentJobs as job (job.job_id)}
+                  {@const jag = agentBadgeInfo(job.agent, 'apdt', 'vm')}
+                  <li>
+                    <div class="qv-job-main">
+                      <div class="qv-job-title">
+                        <Badge tone={jobTone(job.state)}>{job.state}</Badge>
+                        <span class={`qv-agent-pill sm ${jag.cls}`} title={jag.title}>
+                          <Icon name={jag.icon} size={12} />
+                          <span>{jag.label}</span>
+                        </span>
+                        <strong>{job.label || job.job_id}</strong>
+                        {#if job.project_name || job.git_branch}
+                          <span class="qv-branch-pill sm" title={[job.project_name, job.git_branch].filter(Boolean).join(' @ ')}>
+                            <Icon name="git-branch" size={11} />
+                            <span>
+                              {#if job.project_name}{job.project_name}{/if}{#if job.project_name && job.git_branch} · {/if}{#if job.git_branch}{job.git_branch}{/if}
+                            </span>
+                          </span>
+                        {/if}
+                        {#if job.exit_code != null}
+                          <span class="qv-exit">exit {job.exit_code}</span>
+                        {/if}
+                      </div>
+                      <small class="qv-job-meta">
+                        <code>{job.job_id}</code>
+                        {#if job.queued_at} · Queued {job.queued_at}{/if}
+                        {#if job.started_at} · Started {job.started_at}{/if}
+                        {#if job.finished_at} · Finished {job.finished_at}{/if}
+                      </small>
+                      {#if job.remote_dir}
+                        <small class="qv-job-dir" title={job.remote_dir}>{job.remote_dir}</small>
+                      {/if}
+                    </div>
+                    {#if job.state === 'queued' || job.state === 'running'}
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        disabled={cancelingJobId === job.job_id}
+                        on:click={() => cancelJob(job.job_id)}
+                      >
+                        <Icon name="prohibit" size={14} />
+                        {cancelingJobId === job.job_id ? 'Canceling…' : 'Cancel'}
+                      </Button>
+                    {/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </article>
+        {:else if tab === 'folders'}
+          <article class="qv-card">
+            <div class="qv-card-head">
+              <div>
+                <h2>Occupied Space by Folder</h2>
+                <p class="qv-sub">
+                  Top build &amp; job folders under <code>{res?.disk_path ?? 'remote base dir'}</code>.
+                </p>
+              </div>
+              <div class="qv-head-badges">
+                {#if res?.folders?.length}
+                  <Badge tone="neutral">{formatKb(totalFoldersKb(res.folders))} across {res.folders.length} folders</Badge>
+                {/if}
+                {#if diskPct != null}
+                  <Badge tone={diskPct >= 92 ? 'danger' : diskPct >= 85 ? 'warn' : 'accent'}>
+                    {diskPct}% disk used · {formatKb(res?.disk_avail_kb)} free
+                  </Badge>
+                {/if}
+              </div>
+            </div>
+
+            {#if !res?.folders?.length}
+              <p class="qv-empty-note">No build or job folders found yet on the VM.</p>
+            {:else}
+              {@const topKb = maxFolderKb(res.folders)}
+              <ul class="qv-folders">
+                {#each res.folders as f (f.path)}
+                  <li>
+                    <div class="qv-folder-row">
+                      <div class="qv-folder-name">
+                        <strong>{f.name}</strong>
+                        <small title={f.path}>{f.path}</small>
+                      </div>
+                      <span class="qv-folder-sz">{formatKb(f.size_kb)}</span>
+                    </div>
+                    <div class="qv-bar-track">
+                      <div class="qv-bar-fill" style={`width:${Math.max(4, Math.round((f.size_kb / topKb) * 100))}%`}></div>
+                    </div>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+          </article>
+        {/if}
+      {/if}
+    </div>
+  {/if}
 
   <div class="qv-stack" hidden={tab !== 'config'}>
     <QuartusVmCard
@@ -587,23 +1417,145 @@
 </section>
 
 <style>
-  .qv-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; }
-  .qv-header-ctrls { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding-top: 6px; }
-  .qv-auto { display: inline-flex; align-items: center; gap: 8px; }
-  .qv-auto-lbl { font-size: 12.5px; color: var(--text-secondary); }
-  .qv-stack { padding-top: 22px; display: grid; gap: 18px; max-width: 1040px; }
+  .qv-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 16px; flex-wrap: wrap; max-width: 1060px; grid-template-columns: none; }
+  .qv-header > div:first-child { flex: 1 1 360px; min-width: 0; }
+  .qv-header-ctrls { display: flex; align-items: center; justify-content: flex-end; gap: 10px; padding-top: 6px; margin-left: auto; flex-shrink: 0; }
+
+  /* Split Refresh Button */
+  .qv-refresh-split {
+    position: relative;
+    display: inline-flex;
+    align-items: stretch;
+    border-radius: var(--ctrl-radius);
+    border: 1px solid var(--border-strong);
+    background: var(--bg-surface);
+    height: var(--ctrl-h-sm);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+  }
+  .qv-split-refresh,
+  .qv-split-timer {
+    appearance: none;
+    background: transparent;
+    border: 0;
+    color: var(--text);
+    font: inherit;
+    font-size: var(--ctrl-font-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+  .qv-split-refresh {
+    width: var(--ctrl-h-sm);
+    padding: 0;
+    border-top-left-radius: calc(var(--ctrl-radius) - 1px);
+    border-bottom-left-radius: calc(var(--ctrl-radius) - 1px);
+    border-right: 1px solid var(--border-subtle);
+  }
+  .qv-split-timer {
+    gap: 6px;
+    padding: 0 10px;
+    border-top-right-radius: calc(var(--ctrl-radius) - 1px);
+    border-bottom-right-radius: calc(var(--ctrl-radius) - 1px);
+    font-weight: 500;
+    white-space: nowrap;
+  }
+  .qv-split-refresh:hover:not(:disabled),
+  .qv-split-timer:hover {
+    background: var(--bg-hover);
+    color: var(--accent);
+  }
+  .qv-split-refresh:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .qv-split-timer.is-active {
+    background: var(--accent-soft-bg);
+    color: var(--accent-soft-text);
+  }
+  .qv-split-refresh.is-spinning :global(svg) {
+    animation: qv-spin 0.9s linear infinite;
+  }
+  .qv-timer-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--text-faint);
+  }
+  .qv-timer-dot.on {
+    background: var(--accent-solid);
+    box-shadow: 0 0 0 3px rgba(31, 109, 61, 0.18);
+  }
+  .qv-refresh-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 45;
+    min-width: 164px;
+    padding: 5px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    box-shadow: 0 12px 28px var(--shadow);
+    display: grid;
+    gap: 2px;
+  }
+  .qv-refresh-opt {
+    appearance: none;
+    background: transparent;
+    border: 0;
+    border-radius: 6px;
+    color: var(--text);
+    font: inherit;
+    font-size: 12.5px;
+    padding: 7px 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .qv-refresh-opt:hover {
+    background: var(--bg-hover);
+  }
+  .qv-refresh-opt.is-selected {
+    background: var(--accent-soft-bg);
+    color: var(--accent-soft-text);
+    font-weight: 600;
+  }
+
+  .qv-stack { padding-top: 20px; display: grid; gap: 18px; max-width: 1060px; }
   .qv-stack[hidden] { display: none; }
+
   .qv-status-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
-  .qv-badges { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .qv-badges, .qv-head-badges, .qv-status-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .qv-holder { font-size: 12px; padding: 3px 8px; border-radius: 6px; background: var(--bg-input); border: 1px solid var(--border); max-width: 440px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .qv-ts { font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .qv-restore-alerts {
+    appearance: none;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 3px 10px;
+    font: inherit;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .qv-restore-alerts:hover {
+    background: var(--bg-hover);
+    color: var(--text-strong);
+  }
 
+  /* Dismissable Alerts */
   .qv-alerts { display: grid; gap: 10px; }
   .qv-alert {
     display: flex;
     align-items: flex-start;
     gap: 12px;
-    padding: 13px 16px;
+    padding: 12px 14px 12px 16px;
     border-radius: 10px;
     border: 1px solid var(--border-subtle);
     background: var(--bg-card);
@@ -612,8 +1564,28 @@
   .qv-alert.tone-warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
   .qv-alert.tone-info { background: var(--info-bg); border-color: var(--info-border); color: var(--info-text); }
   .qv-alert-ic { display: inline-flex; padding-top: 2px; flex-shrink: 0; }
-  .qv-alert-body { display: grid; gap: 2px; font-size: 13px; }
+  .qv-alert-body { display: grid; gap: 2px; font-size: 13px; flex: 1; min-width: 0; }
   .qv-alert-body p { margin: 0; opacity: 0.92; line-height: 1.45; }
+  .qv-alert-dismiss {
+    appearance: none;
+    background: transparent;
+    border: 0;
+    color: currentColor;
+    opacity: 0.65;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: opacity 0.14s ease, background-color 0.14s ease;
+  }
+  .qv-alert-dismiss:hover {
+    opacity: 1;
+    background: rgba(128, 128, 128, 0.14);
+  }
 
   .qv-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
   .qv-metric-card, .qv-card {
@@ -622,10 +1594,10 @@
     border-radius: 12px;
     padding: 20px 22px;
     display: grid;
-    gap: 12px;
+    gap: 14px;
     align-content: start;
   }
-  .qv-metric-head, .qv-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  .qv-metric-head, .qv-card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
   .qv-metric-label { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-secondary); }
   .qv-metric-val { display: flex; align-items: baseline; gap: 8px; font-variant-numeric: tabular-nums; }
   .qv-metric-val strong { font-size: 24px; font-weight: 700; color: var(--text-strong); letter-spacing: -0.02em; }
@@ -640,16 +1612,462 @@
 
   .qv-card h2 { margin: 0; font-size: 14px; font-weight: 700; color: var(--text-strong); }
   .qv-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--text-muted); }
-  .qv-empty-note { margin: 0; font-size: 13px; color: var(--text-muted); padding: 10px 0 4px; }
+  .qv-empty-note { margin: 0; font-size: 13px; color: var(--text-muted); padding: 6px 0 2px; }
+
+  /* Active Fits Section (no outer wrapper box) */
+  .qv-fits-sec { display: grid; gap: 12px; }
+  .qv-section-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 4px 2px 0;
+  }
+  .qv-section-head h2 { margin: 0; font-size: 15px; font-weight: 700; color: var(--text-strong); }
+  .qv-fits-list { display: grid; gap: 14px; }
+  .qv-fit-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    padding: 20px 22px;
+    display: grid;
+    gap: 16px;
+  }
+  .qv-fit-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 18px;
+    flex-wrap: wrap;
+  }
+  .qv-fit-ident { display: grid; gap: 7px; min-width: 0; flex: 1 1 320px; }
+  .qv-fit-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .qv-fit-name {
+    margin: 0;
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--text-strong);
+    letter-spacing: -0.01em;
+  }
+  .qv-fit-rev {
+    font-size: 11.5px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+  }
+  .qv-live-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--info-bg);
+    color: var(--info-text);
+    border: 1px solid var(--info-border);
+  }
+  .qv-pulse {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: currentColor;
+    animation: qv-pulse 1.5s ease-in-out infinite;
+  }
+  .qv-fit-context-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .qv-fit-step {
+    font-size: 12px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .qv-fit-telemetry {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .qv-fit-kpis {
+    display: inline-flex;
+    align-items: stretch;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    overflow: hidden;
+    font-variant-numeric: tabular-nums;
+  }
+  .qv-kpi {
+    display: grid;
+    gap: 2px;
+    padding: 6px 12px;
+    min-width: 68px;
+    border-right: 1px solid var(--border-subtle);
+  }
+  .qv-kpi:last-child { border-right: none; }
+  .qv-kpi-lbl {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+  }
+  .qv-kpi-val {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text-strong);
+    line-height: 1.15;
+  }
+  .qv-fit-act {
+    padding-left: 4px;
+  }
+
+  /* Unified Phase Cards */
+  .qv-phases {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: grid;
+    gap: 10px;
+  }
+  .qv-phases.is-single {
+    max-width: 420px;
+  }
+  .qv-node-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: currentColor;
+    animation: qv-pulse 1.5s ease-in-out infinite;
+  }
+  .qv-phase-box {
+    position: relative;
+    overflow: hidden;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: 10px;
+    padding: 12px 13px 11px;
+    display: grid;
+    gap: 5px;
+    align-content: start;
+  }
+  .qv-phase-bar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: var(--border);
+  }
+  .qv-phase-box.st-done .qv-phase-bar { background: var(--accent-solid); }
+  .qv-phase-box.st-running .qv-phase-bar { background: var(--info-border); }
+  .qv-phase-box.st-failed .qv-phase-bar { background: var(--danger-border); }
+  .qv-phase-box.st-done { border-color: var(--accent-soft-border); }
+  .qv-phase-box.st-running {
+    border-color: var(--info-border);
+    background: var(--info-bg);
+  }
+  .qv-phase-box.st-failed {
+    border-color: var(--danger-border);
+    background: var(--danger-bg);
+  }
+  .qv-phase-box.st-pending { opacity: 0.7; }
+  .qv-phase-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+  }
+  .qv-phase-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .qv-phase-ic {
+    width: 18px;
+    height: 18px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 10px;
+    font-weight: 700;
+    flex-shrink: 0;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-card);
+    color: var(--text-muted);
+  }
+  .qv-phase-ic.st-done {
+    background: var(--accent-solid);
+    border-color: var(--accent-solid);
+    color: var(--accent-on-solid);
+  }
+  .qv-phase-ic.st-running {
+    background: var(--bg-card);
+    border-color: var(--info-border);
+    color: var(--info-text);
+  }
+  .qv-phase-ic.st-failed {
+    background: var(--danger-border);
+    border-color: var(--danger-border);
+    color: #fff;
+  }
+  .qv-phase-name {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-strong);
+    line-height: 1.25;
+  }
+  .qv-phase-state {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  .qv-phase-state.st-done { color: var(--accent-soft-text); }
+  .qv-phase-state.st-running { color: var(--info-text); }
+  .qv-phase-state.st-failed { color: var(--danger-text); }
+  .qv-phase-time {
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text-strong);
+    font-variant-numeric: tabular-nums;
+    letter-spacing: -0.01em;
+    padding-top: 2px;
+  }
+  .qv-phase-box.st-pending .qv-phase-time {
+    color: var(--text-muted);
+    font-weight: 500;
+  }
+  .qv-phase-detail {
+    font-size: 11px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Proportional Phase Time Allocation Bar */
+  .qv-timeline { display: grid; gap: 7px; }
+  .qv-timeline-bar {
+    height: 10px;
+    border-radius: 999px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+    display: flex;
+    gap: 2px;
+    padding: 1px;
+  }
+  .qv-tseg {
+    height: 100%;
+    border-radius: 999px;
+    transition: flex-grow 0.3s ease;
+  }
+  .qv-tseg.is-running {
+    background-image: linear-gradient(
+      -45deg,
+      rgba(255, 255, 255, 0.22) 25%,
+      transparent 25%,
+      transparent 50%,
+      rgba(255, 255, 255, 0.22) 50%,
+      rgba(255, 255, 255, 0.22) 75%,
+      transparent 75%,
+      transparent
+    );
+    background-size: 14px 14px;
+    animation: qv-stripe 1s linear infinite;
+  }
+  .seg-map { background-color: #2f7d57; }
+  .seg-fit { background-color: #2c7da0; }
+  .seg-asm { background-color: #c89b3c; }
+  .seg-sta { background-color: #7c68b8; }
+  .seg-eda { background-color: #b4656f; }
+  .seg-cdb { background-color: #4f8f8b; }
+  .seg-other { background-color: #7d8590; }
+
+  .qv-timeline-legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+  .qv-tleg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .qv-tleg-dot { width: 8px; height: 8px; border-radius: 999px; flex-shrink: 0; }
+  .qv-tleg-item small { color: var(--text-muted); }
+
+  /* Collapsible Low-Relevance Details */
+  .qv-fit-details {
+    border-top: 1px solid var(--border-subtle);
+    padding-top: 10px;
+  }
+  .qv-fit-details summary {
+    list-style: none;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    user-select: none;
+  }
+  .qv-fit-details summary::-webkit-details-marker { display: none; }
+  .qv-fit-details[open] .qv-details-title :global(svg) {
+    transform: rotate(90deg);
+  }
+  .qv-details-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .qv-details-title :global(svg) {
+    transition: transform 0.16s ease;
+  }
+  .qv-details-pills {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+  .qv-details-pills span {
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+  }
+  .qv-details-body {
+    padding-top: 14px;
+    display: grid;
+    gap: 16px;
+  }
+  .qv-subsec { display: grid; gap: 8px; }
+  .qv-subsec h3 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .qv-subsec-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .qv-add-detail-form {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    padding: 8px 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+  }
+  .qv-detail-input {
+    height: var(--ctrl-h-xs);
+    padding: 0 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-input);
+    color: var(--text);
+    font: inherit;
+    font-size: 12px;
+  }
+  .qv-detail-input.label { width: 150px; }
+  .qv-detail-input.value { flex: 1; min-width: 180px; }
+
+  .qv-kv-grid {
+    margin: 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 14px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .qv-kv-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+    font-size: 12px;
+  }
+  .qv-kv-item dt { color: var(--text-muted); flex-shrink: 0; }
+  .qv-kv-item dd {
+    margin: 0;
+    min-width: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    overflow: hidden;
+  }
+  .qv-kv-item dd code,
+  .qv-kv-item dd span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11.5px;
+    color: var(--text);
+  }
+  .qv-kv-del {
+    appearance: none;
+    background: transparent;
+    border: 0;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 2px;
+    display: inline-flex;
+    border-radius: 4px;
+  }
+  .qv-kv-del:hover { color: var(--danger-text); background: var(--danger-bg); }
+
+  .qv-log-tail {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-input);
+    font-size: 11.5px;
+    line-height: 1.45;
+    max-height: 180px;
+    overflow: auto;
+    color: var(--text-secondary);
+  }
 
   .qv-table-wrap { overflow-x: auto; }
   .qv-table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
-  .qv-table th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); }
-  .qv-table td { padding: 10px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
+  .qv-table th { text-align: left; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); padding: 7px 10px; border-bottom: 1px solid var(--border-subtle); }
+  .qv-table td { padding: 8px 10px; border-bottom: 1px solid var(--border-subtle); vertical-align: middle; }
+  .qv-table tr:last-child td { border-bottom: none; }
   .qv-table th.num, .qv-table td.num { text-align: right; white-space: nowrap; }
   .qv-cmd { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .qv-dim { color: var(--text-secondary); }
 
-  .qv-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .qv-folders, .qv-jobs { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
   .qv-folders li { display: grid; gap: 6px; }
   .qv-folder-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
@@ -665,7 +2083,7 @@
     justify-content: space-between;
     align-items: center;
     gap: 12px;
-    padding: 10px 0;
+    padding: 12px 0;
     border-top: 1px solid var(--border-subtle);
   }
   .qv-jobs li:first-child { border-top: none; padding-top: 0; }
@@ -674,7 +2092,125 @@
   .qv-exit { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
   .qv-job-meta, .qv-job-dir { font-size: 11.5px; color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+  /* AI Agent Brand Badges & Git Branch Pills */
+  .qv-agent-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 700;
+    line-height: 1.25;
+    border: 1px solid transparent;
+    white-space: nowrap;
+  }
+  .qv-agent-pill.sm {
+    padding: 2px 7px;
+    font-size: 11px;
+  }
+  .qv-agent-pill.ag-claude {
+    background: rgba(217, 119, 87, 0.14);
+    border-color: rgba(217, 119, 87, 0.36);
+    color: #c85a37;
+  }
+  .qv-agent-pill.ag-codex {
+    background: rgba(16, 163, 127, 0.14);
+    border-color: rgba(16, 163, 127, 0.36);
+    color: #0d8a6a;
+  }
+  .qv-agent-pill.ag-gemini {
+    background: rgba(78, 130, 238, 0.14);
+    border-color: rgba(78, 130, 238, 0.36);
+    color: #2563eb;
+  }
+  .qv-agent-pill.ag-antigravity {
+    background: rgba(14, 165, 233, 0.14);
+    border-color: rgba(14, 165, 233, 0.38);
+    color: #0284c7;
+  }
+  .qv-agent-pill.ag-cursor {
+    background: rgba(99, 102, 241, 0.14);
+    border-color: rgba(99, 102, 241, 0.36);
+    color: #4f46e5;
+  }
+  .qv-agent-pill.ag-windsurf {
+    background: rgba(13, 148, 136, 0.14);
+    border-color: rgba(13, 148, 136, 0.36);
+    color: #0f766e;
+  }
+  .qv-agent-pill.ag-vscode {
+    background: rgba(59, 130, 246, 0.13);
+    border-color: rgba(59, 130, 246, 0.32);
+    color: #1d4ed8;
+  }
+  .qv-agent-pill.ag-cli,
+  .qv-agent-pill.ag-apdt,
+  .qv-agent-pill.ag-mcp {
+    background: var(--accent-soft-bg);
+    border-color: var(--accent-soft-border);
+    color: var(--accent-soft-text);
+  }
+  .qv-agent-pill.ag-external {
+    background: var(--warn-bg);
+    border-color: var(--warn-border);
+    color: var(--warn-text);
+  }
+  @media (prefers-color-scheme: dark) {
+    .qv-agent-pill.ag-claude { color: #f29b7e; }
+    .qv-agent-pill.ag-codex { color: #4adeb8; }
+    .qv-agent-pill.ag-gemini { color: #8ab4f8; }
+    .qv-agent-pill.ag-antigravity { color: #56ccf2; }
+    .qv-agent-pill.ag-cursor { color: #a5b4fc; }
+    .qv-agent-pill.ag-windsurf { color: #5eead4; }
+    .qv-agent-pill.ag-vscode { color: #93c5fd; }
+  }
+
+  .qv-branch-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: var(--bg-input);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .qv-branch-pill.sm {
+    padding: 2px 7px;
+    font-size: 11px;
+  }
+  .qv-branch-pill span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  @keyframes qv-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  @keyframes qv-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.45; transform: scale(0.82); }
+  }
+  @keyframes qv-stripe {
+    from { background-position: 0 0; }
+    to { background-position: 14px 0; }
+  }
+
   @media (max-width: 960px) {
-    .qv-metrics, .qv-two { grid-template-columns: 1fr; }
+    .qv-metrics,
+    .qv-kv-grid { grid-template-columns: 1fr; }
+    .qv-phases { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
+  }
+  @media (max-width: 600px) {
+    .qv-phases { grid-template-columns: 1fr !important; }
   }
 </style>
