@@ -5768,6 +5768,7 @@ fn quartus_fit_upload_guard_vpin_except_update_mif_and_pull_fallback() {
         "{mif_script}"
     );
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let snippet_check = build_update_mif_snippet(
         "/tmp/jobs/1/update.mif",
         "db/*.ram0_sprom_*.hdl.mif",
@@ -6019,6 +6020,7 @@ fn quartus_fit_upload_guard_vpin_except_update_mif_and_pull_fallback() {
     );
     assert!(app_script.contains("SEED 3"), "{app_script}");
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let app_snippet =
         build_qsf_append_snippet(Some("ap_core.qsf"), &["/tmp/j/qsf_append_0.txt".into()]);
     #[cfg(unix)]
