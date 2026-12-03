@@ -811,18 +811,13 @@ fn meta_env(state: &str) -> String {
 }
 
 fn sha256(path: &Path) -> String {
-    use std::process::Command;
-    let out = Command::new("shasum")
-        .args(["-a", "256"])
-        .arg(path)
-        .output()
-        .or_else(|_| Command::new("sha256sum").arg(path).output())
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .next()
-        .unwrap()
-        .to_string()
+    // In-process, so it never depends on shasum/sha256sum being installed or on their
+    // path-escaping output (sha256sum prefixes a backslash for Windows paths).
+    use sha2::{Digest, Sha256};
+    Sha256::digest(fs::read(path).unwrap())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[test]
