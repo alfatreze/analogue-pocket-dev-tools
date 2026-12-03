@@ -63,6 +63,8 @@ pub(crate) struct Prefs {
     pub quartus_notify: bool,
     /// `mine` (registry) or `all` (every job on the VM).
     pub quartus_notify_scope: String,
+    /// macOS widget: keep the fit snapshot file fresh (off by default; polls the VM).
+    pub quartus_widget: bool,
 }
 
 impl Default for Prefs {
@@ -82,6 +84,7 @@ impl Default for Prefs {
             tray_background_poll: false,
             quartus_notify: false,
             quartus_notify_scope: "mine".into(),
+            quartus_widget: false,
         }
     }
 }
@@ -510,6 +513,8 @@ fn main() {
             quartus_notify::quartus_notify_settings_set,
             quartus_notify::quartus_notify_permission,
             quartus_notify::quartus_notify_take_focus,
+            quartus_notify::quartus_widget_settings_get,
+            quartus_notify::quartus_widget_settings_set,
             skill_cmds::skill_overview,
             skill_cmds::skill_read_doc,
             skill_cmds::skill_search,

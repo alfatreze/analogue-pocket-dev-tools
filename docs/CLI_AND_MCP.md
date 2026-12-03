@@ -72,7 +72,7 @@ apdt call <mcp-tool-name> [<json> | --args <json> | --args-file <path> | -]
 Starts the MCP JSON-RPC 2.0 server over **stdio** (default) or **Streamable HTTP** (`--http`).
 
 ```bash
-apdt mcp [--http] [--port <u16>] [--host <addr>] [--lan] [--token <secret>]
+apdt mcp [--http] [--port <u16>] [--host <addr>] [--lan] [--token <secret>] [-h|--help]
 ```
 
 | Flag | Default | Description |
@@ -82,6 +82,7 @@ apdt mcp [--http] [--port <u16>] [--host <addr>] [--lan] [--token <secret>]
 | `--host <addr>` | `127.0.0.1` | Bind address for HTTP mode. |
 | `--lan` | off | Binds `0.0.0.0` (overrides `--host`). Automatically generates a CSPRNG Bearer token unless `--token` or `APDT_MCP_TOKEN` is set, and prints the active `Bearer <token>` line to `stderr`. |
 | `--token <secret>` | none | Enforces `Authorization: Bearer <secret>` on HTTP endpoints even on loopback binds. |
+| `-h`, `--help` | | Prints this usage and exits `0` without starting a server. |
 
 > [!NOTE]
 > `apdt mcp` wires live host callbacks for `pocket_skill_sync`, `pocket_skill_submit_pr`, and `pocket_openfpga_submit` using credentials stored via `apdt auth login` or an active `gh` CLI login (`gh auth token`).

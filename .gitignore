@@ -6,3 +6,4 @@
 .DS_Store
 *.log
 !crates/apdt-core/tests/fixtures/**/*.log
+/src-tauri/widget/build

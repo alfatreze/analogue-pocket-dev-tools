@@ -13,7 +13,11 @@
       "cwd": "../ui"
     },
     "devUrl": "http://localhost:5173",
-    "frontendDist": "../ui/dist"
+    "frontendDist": "../ui/dist",
+    "beforeBundleCommand": {
+      "script": "node widget/build.cjs",
+      "cwd": "."
+    }
   },
   "app": {
     "macOSPrivateApi": true,
@@ -54,7 +58,10 @@
     "copyright": "MIT - Abel Santos",
     "macOS": {
       "minimumSystemVersion": "11.0",
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "files": {
+        "PlugIns/QuartusWidget.appex": "widget/build/QuartusWidget.appex"
+      }
     },
     "windows": {
       "nsis": {

@@ -909,3 +909,88 @@ fn card_subcommand_help_prints_flags_and_examples() {
     assert!(qfit_txt.contains("--virtual-pins-except"), "{qfit_txt}");
     assert!(qfit_txt.contains("--update-mif"), "{qfit_txt}");
 }
+
+#[test]
+fn apdt_mcp_help_prints_usage_and_exits_without_starting_a_server() {
+    for flag in ["--help", "-h"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_apdt"))
+            .args(["mcp", flag])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn apdt mcp --help");
+        // stdin stays open: a server that wrongly started would wait on it forever.
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().expect("poll child") {
+                break s;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(10) {
+                let _ = child.kill();
+                panic!("`apdt mcp {flag}` did not exit (it started the stdio server)");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert!(status.success(), "`apdt mcp {flag}` exits 0");
+        let mut out = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut out).unwrap();
+        assert!(out.contains("Usage: apdt mcp"), "{out}");
+        assert!(
+            out.contains("--http") && out.contains("--lan") && out.contains("--help"),
+            "{out}"
+        );
+    }
+}
+
+/// Every "<N> tools" / "<N> MCP tools" / "(<N> Tools)" claim in the docs and `apdt --help` must match
+/// the live tool list, so a new MCP tool cannot leave a stale count behind.
+#[test]
+fn documented_tool_counts_match_the_live_tool_list() {
+    let live = apdt_core::mcp::list_tools().len();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let help = Command::new(env!("CARGO_BIN_EXE_apdt"))
+        .arg("--help")
+        .output()
+        .expect("run apdt --help");
+    let help = String::from_utf8_lossy(&help.stdout).into_owned();
+    let docs = [
+        (
+            "README.md",
+            fs::read_to_string(root.join("README.md")).unwrap(),
+        ),
+        (
+            "docs/CLI_AND_MCP.md",
+            fs::read_to_string(root.join("docs/CLI_AND_MCP.md")).unwrap(),
+        ),
+        ("apdt --help", help),
+    ];
+    let mut seen = 0;
+    for (name, text) in &docs {
+        let words: Vec<&str> = text
+            .split(|c: char| c.is_whitespace() || matches!(c, '*' | '(' | ')' | '`' | ',' | '.'))
+            .filter(|w| !w.is_empty())
+            .collect();
+        for pair in words.windows(3) {
+            let (n, a, b) = (
+                pair[0],
+                pair[1].to_ascii_lowercase(),
+                pair[2].to_ascii_lowercase(),
+            );
+            let Ok(n) = n.parse::<usize>() else { continue };
+            let claim = a == "tools" || (a == "mcp" && b == "tools");
+            // Small numbers are ordinary prose ("these 3 tools"), not the server's tool count.
+            if claim && n >= 30 {
+                seen += 1;
+                assert_eq!(
+                    n, live,
+                    "{name} says {n} tools but the server exposes {live}"
+                );
+            }
+        }
+    }
+    assert!(
+        seen >= 4,
+        "expected several tool-count mentions, found {seen}"
+    );
+}

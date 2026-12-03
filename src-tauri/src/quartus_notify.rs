@@ -16,7 +16,7 @@ use apdt_core::{
     TauError,
     quartus_fit::{self, FitStatusInput, SystemSshTransport},
     quartus_notice::{Notice, NoticeState},
-    quartus_registry,
+    quartus_registry, quartus_widget,
 };
 use serde::Serialize;
 use std::{collections::BTreeSet, sync::Mutex, thread, time::Duration};
@@ -78,12 +78,17 @@ fn show(app: &AppHandle, n: &Notice) {
     }
 }
 
+/// The widget snapshot only exists on macOS (the widget is a macOS extension).
+const WIDGET_SUPPORTED: bool = cfg!(target_os = "macos");
+
 fn tick(app: &AppHandle) {
     let prefs = read_prefs(app).unwrap_or_default();
-    if !prefs.quartus_notify {
-        if let Ok(mut g) = STATE.lock() {
-            *g = None; // re-enabling re-seeds silently
-        }
+    let notify_on = prefs.quartus_notify;
+    let widget_on = prefs.quartus_widget && WIDGET_SUPPORTED;
+    if !notify_on && let Ok(mut g) = STATE.lock() {
+        *g = None; // re-enabling re-seeds silently
+    }
+    if !notify_on && !widget_on {
         return;
     }
     let cfg_dir = quartus_fit::resolve_default_config_dir();
@@ -97,13 +102,37 @@ fn tick(app: &AppHandle) {
         ..FitStatusInput::default()
     };
     let result = quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &input);
-    let Ok(mut guard) = STATE.lock() else { return };
-    let state = guard.get_or_insert_with(NoticeState::default);
-    match result {
+    match &result {
         Ok(res) => {
             if let Ok(mut g) = LAST_ERROR.lock() {
                 *g = None;
             }
+            if widget_on {
+                let snap = quartus_widget::build_snapshot(&cfg_dir, res, now);
+                let _ = quartus_widget::write_snapshot(&cfg_dir, &snap);
+            }
+        }
+        Err(e) => {
+            let line = e.message.lines().next().unwrap_or("").to_string();
+            if let Ok(mut g) = LAST_ERROR.lock() {
+                *g = Some(line.clone());
+            }
+            if widget_on {
+                let snap = quartus_widget::unreachable_snapshot(&line, now);
+                let _ = quartus_widget::write_snapshot(&cfg_dir, &snap);
+            }
+        }
+    }
+    if !notify_on {
+        if let Ok(res) = &result {
+            quartus_registry::record_status(&cfg_dir, res);
+        }
+        return;
+    }
+    let Ok(mut guard) = STATE.lock() else { return };
+    let state = guard.get_or_insert_with(NoticeState::default);
+    match result {
+        Ok(res) => {
             let merged = quartus_registry::merged_jobs(&cfg_dir);
             let pending: BTreeSet<String> = merged
                 .iter()
@@ -123,9 +152,6 @@ fn tick(app: &AppHandle) {
         }
         Err(e) => {
             let line = e.message.lines().next().unwrap_or("").to_string();
-            if let Ok(mut g) = LAST_ERROR.lock() {
-                *g = Some(line.clone());
-            }
             let notice = state.on_failure(&line, now);
             drop(guard);
             if let Some(n) = notice {
@@ -184,4 +210,47 @@ pub fn quartus_notify_permission(app: AppHandle) -> String {
 #[tauri::command(async)]
 pub fn quartus_notify_take_focus() -> Option<String> {
     PENDING_FOCUS.lock().ok().and_then(|mut g| g.take())
+}
+
+#[derive(Serialize)]
+pub struct WidgetSettings {
+    /// False off macOS: the widget is a macOS extension.
+    pub available: bool,
+    pub enabled: bool,
+    /// Where the snapshot is written (shown in Settings).
+    pub snapshot_path: String,
+}
+
+fn widget_settings(app: &AppHandle) -> WidgetSettings {
+    let p = read_prefs(app).unwrap_or_default();
+    WidgetSettings {
+        available: WIDGET_SUPPORTED,
+        enabled: p.quartus_widget && WIDGET_SUPPORTED,
+        snapshot_path: quartus_widget::snapshot_path(&quartus_fit::resolve_default_config_dir())
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
+#[tauri::command(async)]
+pub fn quartus_widget_settings_get(app: AppHandle) -> WidgetSettings {
+    widget_settings(&app)
+}
+
+#[tauri::command(async)]
+pub fn quartus_widget_settings_set(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<WidgetSettings, TauError> {
+    let mut prefs = read_prefs(&app).unwrap_or_default();
+    prefs.quartus_widget = enabled && WIDGET_SUPPORTED;
+    write_prefs(&app, &prefs)?;
+    if enabled && WIDGET_SUPPORTED {
+        // Fill the snapshot right away instead of waiting for the next poll.
+        let handle = app.clone();
+        thread::spawn(move || tick(&handle));
+    } else {
+        quartus_widget::remove_snapshot(&quartus_fit::resolve_default_config_dir());
+    }
+    Ok(widget_settings(&app))
 }

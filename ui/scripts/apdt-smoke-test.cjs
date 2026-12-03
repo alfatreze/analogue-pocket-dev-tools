@@ -68,6 +68,14 @@ const ok = (msg) => {
   await bgSwitch.click();
   assert.equal(await bgSwitch.getAttribute('aria-checked'), 'true');
   ok('Settings page Run in background switch toggles cleanly');
+  const widgetSwitch = p.locator('#settings-widget').getByRole('switch', { name: 'Share Quartus fits with the widget' });
+  await widgetSwitch.waitFor({ state: 'visible' });
+  assert.equal(await widgetSwitch.getAttribute('aria-checked'), 'false');
+  await widgetSwitch.click();
+  await p.waitForFunction(() => document.querySelector('#settings-widget [role=switch]')?.getAttribute('aria-checked') === 'true');
+  await widgetSwitch.click();
+  await p.waitForFunction(() => document.querySelector('#settings-widget [role=switch]')?.getAttribute('aria-checked') === 'false');
+  ok('Settings page widget data switch toggles cleanly');
   await p.locator('#sidebar nav').getByRole('button', { name: 'Package Editor' }).click();
 
   // Card Role (Real Card / Test Card) inside Sidebar Card Switcher popover

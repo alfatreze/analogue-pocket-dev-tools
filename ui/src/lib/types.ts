@@ -1097,6 +1097,12 @@ export type QuartusNotifySettings = {
   last_error: string | null;
 };
 
+export type QuartusWidgetSettings = {
+  available: boolean;
+  enabled: boolean;
+  snapshot_path: string;
+};
+
 export type QuartusVmSaveArgs = {
   config: QuartusVmConfig;
   test?: boolean;

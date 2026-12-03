@@ -916,7 +916,29 @@ pub(crate) fn cli_mcp_callbacks() -> McpCallbacks {
     }
 }
 
+fn mcp_help() {
+    println!(
+        "apdt mcp: start the Model Context Protocol server\n\
+         \n\
+         Usage: apdt mcp [--http] [--port <u16>] [--host <addr>] [--lan] [--token <secret>]\n\
+         \n\
+         With no flags it serves JSON-RPC over stdin/stdout (what MCP clients launch).\n\
+         \n\
+         Options:\n\
+           --http             Serve Streamable HTTP (+ /skill/* and /health) instead of stdio\n\
+           --port <u16>       HTTP listen port (default 41737; 0 picks a free port)\n\
+           --host <addr>      HTTP bind address (default 127.0.0.1)\n\
+           --lan              Bind 0.0.0.0 and require a Bearer token (generated unless given)\n\
+           --token <secret>   Require 'Authorization: Bearer <secret>' (or set APDT_MCP_TOKEN)\n\
+           -h, --help         Show this help and exit\n"
+    );
+}
+
 fn run_mcp(args: &[String]) -> Result<(), String> {
+    if flag(args, "--help") || flag(args, "-h") {
+        mcp_help();
+        return Ok(());
+    }
     let callbacks = cli_mcp_callbacks();
     if flag(args, "--http") {
         let host = if flag(args, "--lan") {
@@ -1253,7 +1275,7 @@ fn help() {
         "apdt — Analogue Pocket Dev Tools CLI & MCP Server (1:1 MCP parity)\n\
          \n\
          Commands:\n\
-           tools [--json]                         List all 39 MCP tools and their mapped CLI commands\n\
+           tools [--json]                         List all 42 MCP tools and their mapped CLI commands\n\
            call <tool> [<json>|--args-file <p>]   Invoke any MCP tool directly by name with JSON arguments\n\
            mcp [--http] [--port N] [--lan]        Start Model Context Protocol server (stdio or HTTP)\n\
            auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]\n\

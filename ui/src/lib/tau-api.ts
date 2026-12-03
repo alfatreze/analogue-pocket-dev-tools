@@ -255,6 +255,10 @@ export const quartusNotifySettingsGet = () =>
   invoke<import('./types').QuartusNotifySettings>('quartus_notify_settings_get');
 export const quartusNotifySettingsSet = (enabled: boolean, scope: string) =>
   invoke<import('./types').QuartusNotifySettings>('quartus_notify_settings_set', { enabled, scope });
+export const quartusWidgetSettingsGet = () =>
+  invoke<import('./types').QuartusWidgetSettings>('quartus_widget_settings_get');
+export const quartusWidgetSettingsSet = (enabled: boolean) =>
+  invoke<import('./types').QuartusWidgetSettings>('quartus_widget_settings_set', { enabled });
 export const quartusNotifyPermission = () => invoke<string>('quartus_notify_permission');
 export const quartusNotifyTakeFocus = () => invoke<string | null>('quartus_notify_take_focus');
 export const quartusVmCancelJob = (jobId: string) =>

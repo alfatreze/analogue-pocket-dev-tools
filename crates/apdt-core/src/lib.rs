@@ -44,6 +44,7 @@ pub mod quartus_notice;
 pub mod quartus_registry;
 pub mod quartus_report;
 pub mod quartus_wait;
+pub mod quartus_widget;
 pub mod results;
 pub mod run_notes;
 pub mod screenshots;

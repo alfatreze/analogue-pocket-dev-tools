@@ -368,7 +368,7 @@ if [ -f __LOG__ ]; then
 fi
 echo '---APDT_LOGIDX_END---'
 echo '---APDT_CPU_START---'
-ps -eo pcpu=,args= 2>/dev/null | grep -E '__QRE__' | awk '{s+=$1} END{printf "QUARTUS_CPU=%.1f\n", s+0}'
+ps -eo pcpu=,args= 2>/dev/null | grep -E '__QRE__' | grep -v '[<]defunct[^a-z]*$' | awk '{s+=$1} END{printf "QUARTUS_CPU=%.1f\n", s+0}'
 echo '---APDT_CPU_END---'
 M=__META__
 RD=''; PS=''
@@ -379,7 +379,7 @@ fi
 BD="$RD"
 if [ -n "$PS" ] && [ -n "$RD" ]; then BD="${RD%/}/$PS"; fi
 echo '---APDT_EXT_START---'
-for P in $(ps -eo pid=,args= 2>/dev/null | grep -E '__QRE__' | awk '{print $1}' | head -n 12); do
+for P in $(ps -eo pid=,args= 2>/dev/null | grep -E '__QRE__' | grep -v '[<]defunct[^a-z]*$' | awk '{print $1}' | head -n 12); do
   CW=$(readlink "/proc/$P/cwd" 2>/dev/null || true)
   if [ -n "$BD" ] && [ -n "$CW" ]; then
     case "$CW" in "$BD"|"$BD"/*) continue ;; esac
@@ -1623,6 +1623,10 @@ impl JobWatcher {
                 json!({
                     "last_log_line_age_secs": idle_secs,
                     "cpu_percent": poll.signals.quartus_cpu,
+                    // What the rule saw, so a suspicious stall can be traced from the event alone.
+                    "log_size": poll.signals.log_size,
+                    "stall_after_secs": cfg.stall_secs,
+                    "cpu_threshold_percent": CPU_PROGRESS_PERCENT,
                 }),
                 now_unix,
             ));

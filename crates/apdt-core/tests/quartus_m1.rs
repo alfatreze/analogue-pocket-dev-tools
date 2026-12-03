@@ -618,6 +618,106 @@ mod local_status {
             .collect()
     }
 
+    /// Runs the generated script with a fake `ps` first on PATH, so tests control the process table.
+    struct FakePs {
+        dir: PathBuf,
+    }
+
+    impl FakePs {
+        fn new(scratch: &Path, with_live_fit: bool) -> Self {
+            let dir = scratch.join("fakebin");
+            fs::create_dir_all(&dir).unwrap();
+            let live_simple = if with_live_fit {
+                "echo '  4243 /opt/intelFPGA/bin/quartus_fit --read_settings_files=on core_top'"
+            } else {
+                ":"
+            };
+            let live_detail = if with_live_fit {
+                "echo '  4243     1 vmuser  95.0  1.0 00:10 /opt/intelFPGA/bin/quartus_fit --read_settings_files=on core_top'"
+            } else {
+                ":"
+            };
+            let script = format!(
+                "#!/bin/sh\ncase \"$*\" in\n\
+                 *ppid=*) echo '  4242     1 vmuser   0.0  0.0 00:10 [quartus_map] <defunct>'; {live_detail} ;;\n\
+                 *pid=*) echo '  4242 [quartus_map] <defunct>'; {live_simple} ;;\n\
+                 *) echo '[quartus_map] <defunct>'; {live_simple_args} ;;\nesac\n",
+                live_simple_args = if with_live_fit {
+                    "echo '/opt/intelFPGA/bin/quartus_fit --read_settings_files=on core_top'"
+                } else {
+                    ":"
+                },
+            );
+            let ps = dir.join("ps");
+            fs::write(&ps, script).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+            Self { dir }
+        }
+    }
+
+    impl SshTransport for FakePs {
+        fn run_ssh(&self, c: &SshConn, script: &str) -> Result<CmdOut, TauError> {
+            let wrapped = format!(
+                "PATH='{}':\"$PATH\"; export PATH\n{script}",
+                self.dir.display()
+            );
+            LocalShell.run_ssh(c, &wrapped)
+        }
+        fn rsync_upload(
+            &self,
+            c: &SshConn,
+            a: &Path,
+            b: &str,
+            d: &[String],
+        ) -> Result<(), TauError> {
+            LocalShell.rsync_upload(c, a, b, d)
+        }
+        fn pull_outputs(
+            &self,
+            c: &SshConn,
+            a: &str,
+            b: &Path,
+            d: bool,
+            e: &[String],
+        ) -> Result<Vec<String>, TauError> {
+            LocalShell.pull_outputs(c, a, b, d, e)
+        }
+    }
+
+    #[test]
+    fn a_defunct_quartus_process_is_not_an_external_process_and_does_not_make_the_vm_busy() {
+        let (cfg, vm) = setup();
+        let ps = FakePs::new(vm.path(), false);
+        let res = quartus_fit::check_status(&ps, cfg.path(), &FitStatusInput::default()).unwrap();
+        assert!(
+            res.external_quartus_procs.is_empty(),
+            "zombie listed as external: {:?}",
+            res.external_quartus_procs
+        );
+        assert!(
+            res.active_processes.is_empty(),
+            "{:?}",
+            res.active_processes
+        );
+        assert!(!res.vm_busy, "a zombie must not hold the VM busy");
+    }
+
+    #[test]
+    fn a_live_quartus_process_is_still_reported_next_to_a_defunct_one() {
+        let (cfg, vm) = setup();
+        let ps = FakePs::new(vm.path(), true);
+        let res = quartus_fit::check_status(&ps, cfg.path(), &FitStatusInput::default()).unwrap();
+        assert_eq!(
+            res.external_quartus_procs.len(),
+            1,
+            "{:?}",
+            res.external_quartus_procs
+        );
+        assert!(res.external_quartus_procs[0].contains("quartus_fit"));
+        assert!(res.vm_busy);
+    }
+
     #[test]
     fn canceled_marker_is_listed_canceled_not_lost() {
         let (cfg, vm) = setup();
@@ -956,6 +1056,24 @@ fn rendered_script_has_exit_trap_and_fail_reason() {
     assert!(s.contains("trap on_exit EXIT"));
     assert!(s.contains("FAIL_REASON=wrapper_exit"));
     assert!(s.contains("trap '' HUP"));
+}
+
+#[test]
+fn rendered_script_never_waits_on_or_reports_a_defunct_quartus_process() {
+    let s = render_run_script(
+        "fit-1-x", "/j", "/r", None, "/l", "/h", "x", None, "", "", "true",
+    );
+    let lines: Vec<&str> = s.lines().filter(|l| l.contains("[q]uartus_(")).collect();
+    assert!(
+        lines.len() >= 2,
+        "expected the wait loop and the waiting-on helper: {lines:?}"
+    );
+    for l in lines {
+        assert!(
+            l.contains("grep -v '[<]defunct[^a-z]*$'"),
+            "ps pipeline would count a zombie as a running Quartus process: {l}"
+        );
+    }
 }
 
 mod upload_retry {

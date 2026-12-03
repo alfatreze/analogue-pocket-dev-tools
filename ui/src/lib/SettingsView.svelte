@@ -7,6 +7,8 @@
     quartusNotifyPermission,
     quartusNotifySettingsGet,
     quartusNotifySettingsSet,
+    quartusWidgetSettingsGet,
+    quartusWidgetSettingsSet,
   } from './tau-api';
   import {
     ACCENT_PRESETS,
@@ -16,7 +18,7 @@
     themePreference,
     type ThemePreference,
   } from './themeStore';
-  import type { AppUpdateStatus, QuartusNotifySettings } from './types';
+  import type { AppUpdateStatus, QuartusNotifySettings, QuartusWidgetSettings } from './types';
 
   export let runInBackground = true;
   export let onToggleBackground: (enabled: boolean) => void = () => {};
@@ -28,6 +30,7 @@
   let trayPoll = false;
   let notify: QuartusNotifySettings | null = null;
   let notifyPermission = 'granted';
+  let widget: QuartusWidgetSettings | null = null;
   let busy = false;
   let error = '';
 
@@ -50,6 +53,11 @@
     } catch {
       notify = null;
     }
+    try {
+      widget = await quartusWidgetSettingsGet();
+    } catch {
+      widget = null;
+    }
   });
 
   async function toggleTrayPoll() {
@@ -61,6 +69,18 @@
       trayPoll = s.background_poll;
     } catch (e) {
       error = errorMessage(e);
+    }
+  }
+
+  async function toggleWidget() {
+    busy = true;
+    error = '';
+    try {
+      widget = await quartusWidgetSettingsSet(!(widget?.enabled ?? false));
+    } catch (e) {
+      error = errorMessage(e);
+    } finally {
+      busy = false;
     }
   }
 
@@ -185,6 +205,27 @@
       <p class="st-hint">Notification settings are unavailable.</p>
     {/if}
   </div>
+
+  {#if widget?.available}
+    <div class="st-group" id="settings-widget">
+      <h2>macOS widget</h2>
+      <div class="st-row">
+        <div>
+          <strong>Share Quartus fits with the widget</strong>
+          <p class="st-hint">
+            Off by default. Polls the VM every minute while the app runs and writes the fits in progress to
+            <code>{widget.snapshot_path}</code> for the Quartus fits widget. Add the widget from Edit Widgets.
+          </p>
+        </div>
+        <ToggleSwitch
+          checked={widget.enabled}
+          disabled={busy}
+          label="Share Quartus fits with the widget"
+          on:click={toggleWidget}
+        />
+      </div>
+    </div>
+  {/if}
 
   <div class="st-group" id="settings-updates">
     <h2>Updates</h2>

@@ -639,6 +639,13 @@ export function installDevMock(): void {
         case 'quartus_notify_settings_get':
         case 'quartus_notify_settings_set':
           return { enabled: Boolean(args.enabled), scope: (args.scope as string) ?? 'mine', poll_secs: 60, last_error: null };
+        case 'quartus_widget_settings_get':
+        case 'quartus_widget_settings_set':
+          return {
+            available: true,
+            enabled: cmd === 'quartus_widget_settings_set' ? Boolean(args.enabled) : false,
+            snapshot_path: '~/Library/Application Support/com.alfatreze.analogue-pocket-dev-tools/widget-snapshot.json',
+          };
         case 'quartus_notify_permission':
           return 'granted';
         case 'quartus_notify_take_focus':

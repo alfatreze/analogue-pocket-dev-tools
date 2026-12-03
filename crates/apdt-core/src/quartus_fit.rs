@@ -1152,6 +1152,11 @@ fn next_job_id(label: &str) -> Result<String, TauError> {
 
 pub(crate) const QUARTUS_PROC_REGEX: &str = "[q]uartus_(sh|map|fit|sta|asm|syn|eda|cdb|pow|tan)";
 
+/// Shell stage dropped in after every `grep -E QUARTUS_PROC_REGEX`: a finished child that was not
+/// reaped shows up in `ps` as `[quartus_map] <defunct>`. It is not running, so it must not count as
+/// an external Quartus process, hold the VM busy, or block the queue.
+pub(crate) const DEFUNCT_FILTER: &str = "grep -v '[<]defunct[^a-z]*$'";
+
 fn format_qsf_assignment_arg(val: &str) -> String {
     if val.chars().any(char::is_whitespace) {
         format!("\"{val}\"")
@@ -1881,7 +1886,7 @@ pub fn render_run_script_full(
          start_waiter\n\
          exec 9>>\"$LOCK_FILE\"\n\
          flock -x 9\n\
-         while ps -eo args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' >/dev/null 2>&1; do\n\
+         while ps -eo args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} >/dev/null 2>&1; do\n\
            if [ -f \"$JOB_DIR/canceled\" ]; then break; fi\n\
            sleep 5\n\
          done\n\
@@ -1968,7 +1973,7 @@ write_waiting() {
   fi
   WH_JOB=$(json_safe "$WH_JOB"); WH_LABEL=$(json_safe "$WH_LABEL"); WH_STARTED=$(json_safe "$WH_STARTED")
   WH_AGENT=$(json_safe "$WH_AGENT"); WH_PROJECT=$(json_safe "$WH_PROJECT")
-  WH_EXT=$(ps -eo pid=,etime=,args= 2>/dev/null | grep -E '__QRE__' | grep -v ' grep ' | head -n 8 | while read -r P ET CMD _; do
+  WH_EXT=$(ps -eo pid=,etime=,args= 2>/dev/null | grep -E '__QRE__' | grep -v '[<]defunct[^a-z]*$' | grep -v ' grep ' | head -n 8 | while read -r P ET CMD _; do
     N=${CMD##*/}; D=$(readlink "/proc/$P/cwd" 2>/dev/null); D=${D##*/}
     printf '%s|%s|%s|%s\n' "$(json_safe "$N")" "$P" "$ET" "$(json_safe "$D")"
   done)
@@ -2295,7 +2300,7 @@ pub fn start_fit<T: SshTransport>(
              if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
              echo '---APDT_LOCK_END---'\n\
              echo '---APDT_PROCS_START---'\n\
-             ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+             ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} || true\n\
              echo '---APDT_PROCS_END---'\n",
             qlock = shell_quote(&lock_file),
             qholder = shell_quote(&holder_file),
@@ -2314,7 +2319,7 @@ pub fn start_fit<T: SshTransport>(
         let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
         let procs: Vec<String> = extract_section(&probe.stdout, "PROCS")
             .into_iter()
-            .filter(|s| !s.trim().is_empty())
+            .filter(|s| !s.trim().is_empty() && !s.contains("<defunct>"))
             .collect();
         if lock_busy || !procs.is_empty() {
             vm_busy = true;
@@ -2948,7 +2953,7 @@ fn parse_ps_detail_line(line: &str) -> Option<(u32, u32, VmProcessInfo)> {
         return None;
     }
     let command = trimmed[pos..].trim();
-    if command.is_empty() {
+    if command.is_empty() || command.contains("<defunct>") {
         return None;
     }
     let pid = fields[0].parse::<u32>().ok()?;
@@ -4088,7 +4093,7 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
          if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
          echo '---APDT_LOCK_END---'\n\
          echo '---APDT_PROCS_START---'\n\
-         ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+         ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} || true\n\
          echo '---APDT_PROCS_END---'\n\
          echo '---APDT_META_START---'\n\
          if [ -f {qmeta} ]; then cat {qmeta}; fi\n\
@@ -4134,7 +4139,7 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
     let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
     let external_quartus_procs: Vec<String> = extract_section(&out.stdout, "PROCS")
         .into_iter()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty() && !s.contains("<defunct>"))
         .collect();
     let vm_busy = lock_busy || !external_quartus_procs.is_empty();
 
@@ -4312,7 +4317,7 @@ pub fn check_status<T: SshTransport>(
          if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
          echo '---APDT_LOCK_END---'\n\
          echo '---APDT_PROCS_START---'\n\
-         ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+         ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} || true\n\
          echo '---APDT_PROCS_END---'\n\
          echo '---APDT_JOBS_START---'\n\
          if [ -d {qjobs} ]; then\n\
@@ -4352,7 +4357,7 @@ pub fn check_status<T: SshTransport>(
          fi\n\
          echo '---APDT_JOB_PIDS_END---'\n\
          echo '---APDT_PROC_DETAIL_START---'\n\
-         LC_ALL=C ps -eo pid=,ppid=,user=,pcpu=,pmem=,etime=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' || true\n\
+         LC_ALL=C ps -eo pid=,ppid=,user=,pcpu=,pmem=,etime=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} || true\n\
          echo '---APDT_PROC_DETAIL_END---'\n\
          echo '---APDT_FIT_TELEMETRY_START---'\n\
          APDT_DIRS='|'\n\
@@ -4392,7 +4397,7 @@ pub fn check_status<T: SshTransport>(
              echo 'FIT_END'\n\
            done\n\
          fi\n\
-         for p in $(ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | awk '{{print $1}}'); do\n\
+         for p in $(ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} | awk '{{print $1}}'); do\n\
            cwd=$(readlink -f \"/proc/$p/cwd\" 2>/dev/null || true)\n\
            [ -n \"$cwd\" ] && [ -d \"$cwd\" ] || continue\n\
            case \"$APDT_DIRS\" in *\"|$cwd|\"*) continue ;; esac\n\
@@ -4455,7 +4460,7 @@ pub fn check_status<T: SshTransport>(
     let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
     let external_quartus_procs: Vec<String> = extract_section(&out.stdout, "PROCS")
         .into_iter()
-        .filter(|s| !s.trim().is_empty())
+        .filter(|s| !s.trim().is_empty() && !s.contains("<defunct>"))
         .collect();
     let (active_processes, resources) = parse_status_telemetry(&out.stdout);
     let active_fits = parse_active_fits(&out.stdout);
