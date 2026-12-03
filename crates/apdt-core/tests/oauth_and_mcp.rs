@@ -6038,3 +6038,38 @@ fn quartus_fit_upload_guard_vpin_except_update_mif_and_pull_fallback() {
         );
     }
 }
+
+/// An early rejection (declared body over the limit) is answered while the client is still sending.
+/// The server must close gracefully so the client reads the 400 instead of "Connection reset".
+#[test]
+fn oversized_body_is_answered_not_reset_while_client_still_sends() {
+    let server = McpHttpServer::start(
+        McpHttpConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            auth_token: None,
+        },
+        None,
+    )
+    .expect("start McpHttpServer");
+    let port = server.snapshot().port;
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let declared = 17 << 20; // above the 16 MiB limit
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(head.as_bytes()).unwrap();
+    // Keep sending body bytes after the server has already decided to reject (ignore a late EPIPE).
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..32 {
+        if s.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    s.read_to_end(&mut out)
+        .expect("response must be readable, not a connection reset");
+    let txt = String::from_utf8_lossy(&out);
+    assert!(txt.starts_with("HTTP/1.1 400 "), "unexpected reply: {txt}");
+}

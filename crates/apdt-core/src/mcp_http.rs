@@ -11,7 +11,7 @@ use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
     io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -187,6 +187,9 @@ impl McpHttpServer {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut stream, _addr)) => {
+                        // The listener is non-blocking and BSD/macOS accepted sockets inherit that, which made
+                        // reads fail with EAGAIN mid-request. Connections use blocking I/O with timeouts.
+                        let _ = stream.set_nonblocking(false);
                         let prev = state_bg.active_connections.fetch_add(1, Ordering::AcqRel);
                         if prev >= MAX_CONCURRENT_CONNS {
                             state_bg.active_connections.fetch_sub(1, Ordering::AcqRel);
@@ -210,7 +213,11 @@ impl McpHttpServer {
                                 }
                             }
                             let _guard = ConnGuard(Arc::clone(&st));
+                            let closer = stream.try_clone().ok();
                             let _ = handle_connection(stream, &st, cb.as_deref());
+                            if let Some(c) = closer {
+                                linger_close(c);
+                            }
                         });
                     }
                     Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
@@ -792,6 +799,27 @@ fn check_bearer_auth(expected: Option<&str>, headers: &HashMap<String, String>) 
         return false;
     };
     scheme.eq_ignore_ascii_case("bearer") && ct_eq(tok.trim().as_bytes(), exp.as_bytes())
+}
+
+/// Graceful close after a response: send FIN, then drain what the client is still sending (bounded)
+/// before the socket is dropped. Closing with unread request bytes makes the OS send a RST, which
+/// can discard the response in the client's receive buffer (seen as "Connection reset by peer" on
+/// macOS when an early error such as an oversized body is answered before the body is read).
+fn linger_close(stream: TcpStream) {
+    const MAX_DRAIN: usize = 4 << 20;
+    const MAX_WAIT: Duration = Duration::from_millis(500);
+    let _ = stream.shutdown(Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+    let started = std::time::Instant::now();
+    let mut sink = [0u8; 8192];
+    let mut drained = 0usize;
+    let mut s = &stream;
+    while drained < MAX_DRAIN && started.elapsed() < MAX_WAIT {
+        match s.read(&mut sink) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => drained += n,
+        }
+    }
 }
 
 fn handle_connection(
