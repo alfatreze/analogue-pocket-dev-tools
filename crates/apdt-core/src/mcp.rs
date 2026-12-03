@@ -640,7 +640,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_quartus_fit_start",
-            "Sync project sources over rsync (if local_src is given) and start a disconnect-proof (setsid/nohup + SIGHUP-immune), flock-queued Quartus compile job on the configured SSH Linux VM. Survives local shell or SSH close and returns immediately with job_id.",
+            "Sync project sources over rsync (if local_src is given) and start a disconnect-proof (setsid/nohup + SIGHUP-immune), flock-queued Quartus compile job on the configured SSH Linux VM. Expands leading ~/ in remote paths, uploads optional qsf_append_files, returns vm_busy/queued_behind if queuing behind another job, and returns immediately with job_id.",
             json!({
                 "type": "object",
                 "properties": {
@@ -648,7 +648,7 @@ pub fn list_tools() -> Vec<Value> {
                     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
                     "identity_file": { "type": "string" },
                     "local_src": { "type": "string", "description": "Local project directory to rsync up before queuing the fit." },
-                    "remote_dir": { "type": "string", "description": "Target project directory on the VM (defaults to <remote_base_dir>/<project_name>)." },
+                    "remote_dir": { "type": "string", "description": "Target project directory on the VM (supports ~ / ~/, defaults to <remote_base_dir>/<job_id>)." },
                     "project": { "type": "string", "description": "Quartus .qpf project name/path relative to remote_dir (runs quartus_sh --flow compile)." },
                     "revision": { "type": "string", "description": "Optional Quartus revision (-c <revision>)." },
                     "command": { "type": "string", "description": "Custom shell command to execute inside remote_dir under the flock lock (instead of quartus_sh --flow compile)." },
@@ -656,14 +656,18 @@ pub fn list_tools() -> Vec<Value> {
                     "skip_sync": { "type": "boolean", "description": "Skip rsync upload even if local_src is provided." },
                     "extra_excludes": { "type": "array", "items": { "type": "string" } },
                     "if_busy": { "type": "string", "enum": ["queue", "refuse"], "description": "Behavior when VM flock lock or an external quartus_* process is running: 'queue' (default, waits in flock + external process loop) or 'refuse' (fails fast before syncing)." },
-                    "virtual_pins": { "type": "boolean", "description": "Inject VIRTUAL_PIN ON -to * into the target .qsf before running Quartus (default false)." },
+                    "virtual_pins": { "type": "boolean", "description": "Inject VIRTUAL_PIN ON -to * into the target .qsf before running Quartus (default false; excludes 'clk' unless virtual_pins_except is set)." },
+                    "virtual_pins_except": { "type": "array", "items": { "type": "string" }, "description": "Port patterns to keep non-virtual (VIRTUAL_PIN OFF -to <port>) when virtual_pins is true (defaults to ['clk']; pass ['none'] for all-virtual)." },
                     "top_entity": { "type": "string", "description": "Set TOP_LEVEL_ENTITY (and bootstrap Cyclone V 5CEBA4F23C8 .qpf/.qsf if missing, auto-discovering .sv/.v/.sdc unless verilog_files/sdc_files are given) before compiling." },
                     "seed": { "type": "integer", "minimum": 1, "description": "Set QSF global assignment SEED (>= 1) for deterministic seed sweeps before compiling." },
                     "optimization_mode": { "type": "string", "description": "Set QSF global assignment OPTIMIZATION_MODE (e.g. 'HIGH PERFORMANCE EFFORT', 'AGGRESSIVE PERFORMANCE', 'BALANCED')." },
                     "global_assignments": { "type": "array", "items": { "type": "string" }, "description": "Additional QSF global assignments in KEY=VALUE form (e.g. 'NUM_PARALLEL_PROCESSORS=ALL')." },
                     "verilog_files": { "type": "array", "items": { "type": "string" }, "description": "Explicit relative .v/.sv paths inside remote_dir to register in the target .qsf (instead of *.v/*.sv auto-discovery when bootstrapping)." },
                     "sdc_files": { "type": "array", "items": { "type": "string" }, "description": "Explicit relative .sdc constraint paths inside remote_dir to register in the target .qsf." },
-                    "sanitize_identifiers": { "type": "boolean", "description": "Rewrite Clash IEEE-1364 escaped identifiers (\\foo.bar ) inside VM copies of .v/.sv files before compiling while preserving strings and comments (default false)." }
+                    "sanitize_identifiers": { "type": "boolean", "description": "Rewrite Clash IEEE-1364 escaped identifiers (\\foo.bar ) inside VM copies of .v/.sv files before compiling while preserving strings and comments (default false)." },
+                    "update_mif": { "type": "string", "description": "Local .mif file to upload and swap into db/ before running quartus_cdb --update_mif && quartus_asm (requires existing remote_dir or local_src)." },
+                    "update_mif_target": { "type": "string", "description": "Optional glob/path relative to project dir for update_mif (defaults to 'db/*.ram0_sprom_*.hdl.mif')." },
+                    "qsf_append_files": { "type": "array", "items": { "type": "string" }, "description": "Local QSF fragment files (macros/assignments) uploaded and appended to the target .qsf before compiling, placed before apdt seed/global overrides." }
                 }
             }),
             ToolHints {
@@ -692,7 +696,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_quartus_fit_pull",
-            "Pull .map.rpt/.fit.rpt/.sta.rpt (and optionally .rbf) from a finished SSH VM job into local_out_dir, and automatically parse Quartus resource/timing/RAM summaries (and compare against baseline_dir if provided).",
+            "Pull .map.rpt/.fit.rpt/.sta.rpt/.asm.rpt (and optionally .rbf/extra globs) from a finished SSH VM job into local_out_dir (searching output_files/, then project root, then recursively discovering the newest *.fit/map/sta.rpt under remote_dir, and failing cleanly if 0 files match), then automatically analyze/compare reports.",
             json!({
                 "type": "object",
                 "required": ["local_out_dir"],
@@ -767,7 +771,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_check_card",
-            "Scan an Analogue Pocket SD card root, lint installed cores, and diagnose menu-visibility symptoms.",
+            "Scan an Analogue Pocket SD card root, lint installed cores, and diagnose menu-visibility symptoms. Returns checked_count, issue_count, core_count, and errors with NotFound if a filtered core_id is not installed.",
             json!({
                 "type": "object",
                 "required": ["card_root"],
@@ -1684,6 +1688,7 @@ fn call_tool_inner(
                 extra_excludes: str_vec(args, "extra_excludes"),
                 if_busy: opt_str(args, "if_busy").map(str::to_string),
                 virtual_pins: opt_bool(args, "virtual_pins").unwrap_or(false),
+                virtual_pins_except: str_vec(args, "virtual_pins_except"),
                 top_entity: opt_str(args, "top_entity").map(str::to_string),
                 seed: args
                     .get("seed")
@@ -1694,6 +1699,9 @@ fn call_tool_inner(
                 verilog_files: str_vec(args, "verilog_files"),
                 sdc_files: str_vec(args, "sdc_files"),
                 sanitize_identifiers: opt_bool(args, "sanitize_identifiers").unwrap_or(false),
+                update_mif: opt_str(args, "update_mif").map(str::to_string),
+                update_mif_target: opt_str(args, "update_mif_target").map(str::to_string),
+                qsf_append_files: str_vec(args, "qsf_append_files"),
             };
             let cfg_dir = quartus_fit::resolve_default_config_dir();
             let res = quartus_fit::start_fit(&SystemSshTransport, &cfg_dir, &input)?;
@@ -1875,15 +1883,27 @@ fn call_tool_inner(
                 .unwrap_or(false);
             let cores: Vec<_> = if let Some(id) = core_filter {
                 core_install::validate_core_id(id)?;
-                inspect_card_core(root, id)?.into_iter().collect()
+                let found = inspect_card_core(root, id)?.ok_or_else(|| {
+                    TauError::e(
+                        ErrorCode::NotFound,
+                        format!("core '{id}' is not installed under Cores/ on this card."),
+                    )
+                })?;
+                vec![found]
             } else {
                 inspect_card(root)?.cores
             };
+            let checked_count = cores.len();
+            let mut issue_count = 0usize;
             let mut reports = Vec::with_capacity(cores.len());
             for c in &cores {
                 let lint = core_lint::lint_card_core(root, &c.id)?;
                 let symptoms = menu_symptoms::symptoms_with_lint(root, &c.id, Some(&lint));
-                if only_issues && lint.errors == 0 && lint.warnings == 0 && symptoms.is_empty() {
+                let has_issue = lint.errors > 0 || lint.warnings > 0 || !symptoms.is_empty();
+                if has_issue {
+                    issue_count += 1;
+                }
+                if only_issues && !has_issue {
                     continue;
                 }
                 reports.push(json!({
@@ -1897,6 +1917,8 @@ fn call_tool_inner(
             json_tool_ok(&json!({
                 "card_root": root.to_string_lossy(),
                 "card_role": card_role::read(root),
+                "checked_count": checked_count,
+                "issue_count": issue_count,
                 "core_count": reports.len(),
                 "cores": reports,
             }))

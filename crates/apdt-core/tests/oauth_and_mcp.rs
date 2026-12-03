@@ -4208,6 +4208,7 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
         &transport,
         cfg_dir.path(),
         &StartFitInput {
+            remote_dir: Some("/home/abel/fpga/gpu_int5".into()),
             top_entity: Some("gpu_int5".into()),
             virtual_pins: true,
             seed: Some(7),
@@ -4230,6 +4231,7 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
     assert!(vpin_script.contains("setsid"));
     assert!(vpin_script.contains("TOP_LEVEL_ENTITY gpu_int5"));
     assert!(vpin_script.contains("VIRTUAL_PIN ON -to *"));
+    assert!(vpin_script.contains("VIRTUAL_PIN OFF -to clk"));
     assert!(vpin_script.contains("SEED 7"));
     assert!(vpin_script.contains("OPTIMIZATION_MODE \"HIGH PERFORMANCE EFFORT\""));
     assert!(vpin_script.contains("NUM_PARALLEL_PROCESSORS ALL"));
@@ -4909,6 +4911,8 @@ fn quartus_compare_detects_clash_chain_shift_and_dimension_renames() {
     assert_eq!(tsc["ram_diffs"]["removed_count"], 0, "{tsc}");
     assert_eq!(tsc["ram_diffs"]["changed_count"], 0, "{tsc}");
     assert_eq!(tsc["ram_diffs"]["renamed_count"], 1, "{tsc}");
+    assert_eq!(tsc["ram_diffs"]["added_m10k_delta"], 1, "{tsc}");
+    assert_eq!(tsc["ram_diffs"]["renamed_m10k_delta"], 0, "{tsc}");
     let hl = tsc["highlights"]
         .as_array()
         .unwrap()
@@ -4916,7 +4920,10 @@ fn quartus_compare_detects_clash_chain_shift_and_dimension_renames() {
         .filter_map(|v| v.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(hl.contains("1 renamed"), "{hl}");
+    assert!(
+        hl.contains("+1 added (+1 M10K), 0 removed, 0 changed, 1 renamed (0 M10K)"),
+        "{hl}"
+    );
     assert!(
         hl.contains("top: |gpu_int5n|t_2_RAM_rtl_0|altsyncram_cc33 +1 M10K"),
         "{hl}"
@@ -5027,7 +5034,13 @@ fn quartus_fit_isolates_remote_dir_handles_relative_project_and_extra_pull_files
     assert!(a.remote_dir.ends_with(&a.job_id), "{}", a.remote_dir);
     assert!(b.remote_dir.ends_with(&b.job_id), "{}", b.remote_dir);
     assert_eq!(a.command, "quartus_sh --flow compile 'ap_core.qpf'");
-    let script_a = tr.scripts.borrow()[0].clone();
+    let script_a = tr
+        .scripts
+        .borrow()
+        .iter()
+        .find(|s| s.contains("__APDT_RUN_SH__"))
+        .unwrap()
+        .clone();
     assert!(script_a.contains("PROJECT_SUBDIR='src/fpga'"), "{script_a}");
     assert!(
         script_a.contains("cd \"$PROJECT_SUBDIR\" || exit 1"),
@@ -5368,8 +5381,12 @@ fn pocket_check_card_skips_common_assets_and_filters_single_core() {
     fs::create_dir_all(&other_core).unwrap();
     fs::write(other_core.join("core.json"), b"{invalid-json").unwrap();
 
+    // Add a valid 36x36 icon.bin so dev.FastCore has zero errors, warnings, and symptoms.
+    fs::write(card.join("Cores/dev.FastCore/icon.bin"), vec![0u8; 2592]).unwrap();
+
     let lint = apdt_core::core_lint::lint_card_core(&card, "dev.FastCore").unwrap();
     assert_eq!(lint.errors, 0, "{:?}", lint.findings);
+    assert_eq!(lint.warnings, 0, "{:?}", lint.findings);
     assert!(
         !lint.has("L14") && !lint.has("L16"),
         "expected common/ junk to be skipped: {:?}",
@@ -5383,6 +5400,8 @@ fn pocket_check_card_skips_common_assets_and_filters_single_core() {
         None,
     );
     assert_eq!(checked["isError"], false, "{checked}");
+    assert_eq!(checked["structuredContent"]["checked_count"], 1);
+    assert_eq!(checked["structuredContent"]["issue_count"], 0);
     assert_eq!(checked["structuredContent"]["core_count"], 1);
     assert_eq!(
         checked["structuredContent"]["cores"][0]["id"],
@@ -5392,4 +5411,539 @@ fn pocket_check_card_skips_common_assets_and_filters_single_core() {
         checked["structuredContent"]["cores"][0]["lint"]["errors"],
         0
     );
+
+    let filtered_clean = tool_call(
+        5,
+        "pocket_check_card",
+        json!({ "card_root": card, "core_id": "dev.FastCore", "only_issues": true }),
+        None,
+    );
+    assert_eq!(filtered_clean["isError"], false, "{filtered_clean}");
+    assert_eq!(filtered_clean["structuredContent"]["checked_count"], 1);
+    assert_eq!(filtered_clean["structuredContent"]["issue_count"], 0);
+    assert_eq!(filtered_clean["structuredContent"]["core_count"], 0);
+
+    let missing_core = tool_call(
+        6,
+        "pocket_check_card",
+        json!({ "card_root": card, "core_id": "dev.Missing", "only_issues": true }),
+        None,
+    );
+    assert_eq!(missing_core["isError"], true, "{missing_core}");
+}
+
+#[test]
+fn quartus_fit_upload_guard_vpin_except_update_mif_and_pull_fallback() {
+    use apdt_core::quartus_fit::{
+        CmdOut, PullFitInput, QuartusVmConfig, SshConn, SshTransport, StartFitInput,
+        build_qsf_append_snippet, build_qsf_prep_snippet_with_except, build_update_mif_snippet,
+        pull_fit, start_fit, write_vm_config,
+    };
+    use std::cell::RefCell;
+
+    struct BacklogMock {
+        scripts: RefCell<Vec<String>>,
+        uploaded_files: RefCell<Vec<(PathBuf, String)>>,
+        pull_dirs: RefCell<Vec<String>>,
+        meta_reply: RefCell<String>,
+        discover_reply: RefCell<String>,
+        fallback_root_files: RefCell<bool>,
+        busy: RefCell<bool>,
+    }
+
+    impl SshTransport for BacklogMock {
+        fn run_ssh(
+            &self,
+            _conn: &SshConn,
+            remote_script: &str,
+        ) -> Result<CmdOut, apdt_core::TauError> {
+            self.scripts.borrow_mut().push(remote_script.to_string());
+            let stdout = if remote_script.contains("APDT_HOME") {
+                "---APDT_HOME_START---\n/home/taualpha\n---APDT_HOME_END---\n".to_string()
+            } else if remote_script.contains("APDT_DISCOVER") {
+                self.discover_reply.borrow().clone()
+            } else if remote_script.contains("APDT_LOCK_START") && *self.busy.borrow() {
+                "---APDT_LOCK_START---\n\
+                 LOCK_BUSY=1\n\
+                 HOLDER=fit-99 gpu_int5_l1n_s2 2026-12-03T07:00:00Z 4242\n\
+                 ---APDT_LOCK_END---\n\
+                 ---APDT_PROCS_START---\n\
+                 4243 quartus_fit gpu_int5_l1n_s2\n\
+                 ---APDT_PROCS_END---\n"
+                    .to_string()
+            } else {
+                self.meta_reply.borrow().clone()
+            };
+            Ok(CmdOut {
+                status: 0,
+                stdout,
+                stderr: String::new(),
+            })
+        }
+
+        fn rsync_upload(
+            &self,
+            _conn: &SshConn,
+            _local_dir: &Path,
+            _remote_dir: &str,
+            _excludes: &[String],
+        ) -> Result<(), apdt_core::TauError> {
+            Ok(())
+        }
+
+        fn upload_file(
+            &self,
+            _conn: &SshConn,
+            local_file: &Path,
+            remote_path: &str,
+        ) -> Result<(), apdt_core::TauError> {
+            self.uploaded_files
+                .borrow_mut()
+                .push((local_file.to_path_buf(), remote_path.to_string()));
+            Ok(())
+        }
+
+        fn pull_outputs(
+            &self,
+            _conn: &SshConn,
+            remote_output_dir: &str,
+            local_out_dir: &Path,
+            _include_rbf: bool,
+            _extra_files: &[String],
+        ) -> Result<Vec<String>, apdt_core::TauError> {
+            self.pull_dirs
+                .borrow_mut()
+                .push(remote_output_dir.to_string());
+            let should_emit = remote_output_dir
+                == "/home/taualpha/builds/fit-2/src/fpga/output_files"
+                || (*self.fallback_root_files.borrow()
+                    && !remote_output_dir.ends_with("output_files"));
+            if should_emit {
+                fs::create_dir_all(local_out_dir).unwrap();
+                let fit_p = local_out_dir.join("ap_core.fit.rpt");
+                fs::write(
+                    &fit_p,
+                    "+---------------------------------+-----------------------+\n\
+                     ; Device                          ; 5CEBA4F23C8           ;\n\
+                     ; Logic utilization (in ALMs)     ; 900 / 18,480 ( 5 % )  ;\n\
+                     +---------------------------------+-----------------------+\n",
+                )
+                .unwrap();
+                return Ok(vec![fit_p.to_string_lossy().into_owned()]);
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    let dir = ScratchDir::new("apdt-qfit-backlog");
+    let cfg_dir = dir.path().join("cfg");
+    let local_src = dir.path().join("src_proj");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::create_dir_all(&local_src).unwrap();
+    write_vm_config(
+        &cfg_dir,
+        &QuartusVmConfig {
+            host: Some("taualpha@127.0.0.1".into()),
+            remote_base_dir: Some("/home/taualpha/builds".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let tr = BacklogMock {
+        scripts: RefCell::new(Vec::new()),
+        uploaded_files: RefCell::new(Vec::new()),
+        pull_dirs: RefCell::new(Vec::new()),
+        meta_reply: RefCell::new(String::new()),
+        discover_reply: RefCell::new(String::new()),
+        fallback_root_files: RefCell::new(false),
+        busy: RefCell::new(false),
+    };
+
+    // 1. --verilog / --sdc upload guard refuses missing --local-src / --remote-dir, and missing local file.
+    let err_no_upload = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            top_entity: Some("gpu".into()),
+            verilog_files: vec!["rtl/gpu.v".into()],
+            ..Default::default()
+        },
+    )
+    .expect_err("must refuse --verilog without --local-src or --remote-dir");
+    assert_eq!(err_no_upload.code(), ErrorCode::InvalidPathReference);
+
+    let err_missing_file = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            local_src: Some(local_src.to_string_lossy().into_owned()),
+            top_entity: Some("gpu".into()),
+            verilog_files: vec!["rtl/does_not_exist.v".into()],
+            ..Default::default()
+        },
+    )
+    .expect_err("must refuse missing local --verilog file before sync");
+    assert_eq!(err_missing_file.code(), ErrorCode::NotFound);
+
+    // 2. --virtual-pins defaults to excluding clk; custom --virtual-pins-except overrides; "none" disables exclusion.
+    let prep_default = build_qsf_prep_snippet_with_except(
+        Some("core.qpf"),
+        None,
+        None,
+        true,
+        &[],
+        None,
+        None,
+        &[],
+        &[],
+        &[],
+    );
+    assert!(prep_default.contains("VIRTUAL_PIN ON -to *"));
+    assert!(prep_default.contains("VIRTUAL_PIN OFF -to clk"));
+
+    let prep_custom = build_qsf_prep_snippet_with_except(
+        Some("core.qpf"),
+        None,
+        None,
+        true,
+        &["clk_74a".into(), "rst_n".into()],
+        None,
+        None,
+        &[],
+        &[],
+        &[],
+    );
+    assert!(prep_custom.contains("VIRTUAL_PIN OFF -to clk_74a"));
+    assert!(prep_custom.contains("VIRTUAL_PIN OFF -to rst_n"));
+    assert!(!prep_custom.contains("VIRTUAL_PIN OFF -to clk\n"));
+
+    let prep_none = build_qsf_prep_snippet_with_except(
+        Some("core.qpf"),
+        None,
+        None,
+        true,
+        &["none".into()],
+        None,
+        None,
+        &[],
+        &[],
+        &[],
+    );
+    assert!(prep_none.contains("VIRTUAL_PIN ON -to *"));
+    assert!(!prep_none.contains("VIRTUAL_PIN OFF"));
+
+    // 3. --update-mif uploads .mif, auto-discovers db/*.ram0_sprom_*.hdl.mif, and runs quartus_cdb + quartus_asm.
+    let mif_file = dir.path().join("firmware.mif");
+    fs::write(&mif_file, "DEPTH = 16;\nWIDTH = 8;\nCONTENT BEGIN\nEND;\n").unwrap();
+
+    let err_mif_no_remote = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            update_mif: Some(mif_file.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect_err("must require existing --remote-dir or --local-src for --update-mif");
+    assert_eq!(err_mif_no_remote.code(), ErrorCode::InvalidPathReference);
+
+    let mif_job = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            remote_dir: Some("/home/taualpha/builds/fit-prev".into()),
+            project: Some("src/fpga/ap_core.qpf".into()),
+            update_mif: Some(mif_file.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .expect("start --update-mif fit");
+    assert_eq!(
+        mif_job.command,
+        "quartus_cdb 'ap_core' --update_mif && quartus_asm 'ap_core'"
+    );
+    assert_eq!(tr.uploaded_files.borrow().len(), 1);
+    assert!(
+        tr.uploaded_files.borrow()[0].1.ends_with("/update.mif"),
+        "{:?}",
+        tr.uploaded_files.borrow()
+    );
+    let mif_script = tr.scripts.borrow().last().unwrap().clone();
+    assert!(
+        mif_script.contains("db/*.ram0_sprom_*.hdl.mif"),
+        "{mif_script}"
+    );
+    assert!(
+        mif_script.contains("PROJECT_SUBDIR='src/fpga'"),
+        "{mif_script}"
+    );
+
+    let snippet_check = build_update_mif_snippet(
+        "/tmp/jobs/1/update.mif",
+        "db/*.ram0_sprom_*.hdl.mif",
+        "fw.mif",
+    );
+    #[cfg(unix)]
+    {
+        let sh_path = dir.path().join("mif.sh");
+        fs::write(&sh_path, &snippet_check).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-n", sh_path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "invalid sh: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 4. pull_fit falls back to project root when output_files/ has 0 files, and errors if both are empty.
+    *tr.meta_reply.borrow_mut() =
+        "JOB_ID=fit-1\nREMOTE_DIR=/home/taualpha/builds/fit-1\nPROJECT_SUBDIR=src/fpga\n".into();
+    let out_empty = dir.path().join("out_empty");
+    let err_zero = pull_fit(
+        &tr,
+        &cfg_dir,
+        &PullFitInput {
+            job_id: Some("fit-1".into()),
+            local_out_dir: out_empty.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .expect_err("must fail explicitly when 0 files are pulled");
+    assert_eq!(err_zero.code(), ErrorCode::NotFound);
+    assert_eq!(
+        tr.pull_dirs.borrow().as_slice(),
+        [
+            "/home/taualpha/builds/fit-1/src/fpga/output_files",
+            "/home/taualpha/builds/fit-1/src/fpga",
+        ]
+    );
+
+    tr.pull_dirs.borrow_mut().clear();
+    *tr.fallback_root_files.borrow_mut() = true;
+    let out_ok = dir.path().join("out_ok");
+    let pulled = pull_fit(
+        &tr,
+        &cfg_dir,
+        &PullFitInput {
+            job_id: Some("fit-1".into()),
+            local_out_dir: out_ok.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("must succeed via project-root fallback");
+    assert_eq!(
+        pulled.remote_output_dir,
+        "/home/taualpha/builds/fit-1/src/fpga"
+    );
+    assert_eq!(pulled.pulled_files.len(), 1);
+    assert_eq!(
+        pulled.report.as_ref().and_then(|r| r.resources.alms_used),
+        Some(900)
+    );
+
+    // 5. pull_fit recursively discovers nested output_files (e.g. --cmd compiling in src/fpga/)
+    //    and rejects discovered paths outside base remote_dir.
+    *tr.fallback_root_files.borrow_mut() = false;
+    *tr.meta_reply.borrow_mut() = "JOB_ID=fit-2\nREMOTE_DIR=/home/taualpha/builds/fit-2\n".into();
+    *tr.discover_reply.borrow_mut() =
+        "---APDT_DISCOVER_START---\n/etc/x.fit.rpt\n---APDT_DISCOVER_END---\n".into();
+    tr.pull_dirs.borrow_mut().clear();
+    let err_outside = pull_fit(
+        &tr,
+        &cfg_dir,
+        &PullFitInput {
+            job_id: Some("fit-2".into()),
+            local_out_dir: dir
+                .path()
+                .join("out_outside")
+                .to_string_lossy()
+                .into_owned(),
+            ..Default::default()
+        },
+    )
+    .expect_err("discovered path outside remote_dir must be ignored");
+    assert_eq!(err_outside.code(), ErrorCode::NotFound);
+    assert_eq!(
+        tr.pull_dirs.borrow().as_slice(),
+        [
+            "/home/taualpha/builds/fit-2/output_files",
+            "/home/taualpha/builds/fit-2",
+        ]
+    );
+
+    *tr.discover_reply.borrow_mut() =
+        "---APDT_DISCOVER_START---\n/home/taualpha/builds/fit-2/src/fpga/output_files/ap_core.fit.rpt\n---APDT_DISCOVER_END---\n"
+            .into();
+    tr.pull_dirs.borrow_mut().clear();
+    let pulled_disc = pull_fit(
+        &tr,
+        &cfg_dir,
+        &PullFitInput {
+            job_id: Some("fit-2".into()),
+            local_out_dir: dir.path().join("out_disc").to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .expect("must succeed via recursive nested output_files discovery");
+    assert!(
+        pulled_disc
+            .remote_output_dir
+            .ends_with("src/fpga/output_files"),
+        "{}",
+        pulled_disc.remote_output_dir
+    );
+    assert_eq!(pulled_disc.pulled_files.len(), 1);
+
+    // 6. Tilde expansion (`~` / `~/`) on --remote-dir for start_fit & pull_fit; `~other/x` rejected.
+    let tilde_started = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            remote_dir: Some("~/tau-local/proj".into()),
+            project: Some("ap_core.qpf".into()),
+            ..Default::default()
+        },
+    )
+    .expect("start_fit expands ~/");
+    assert_eq!(tilde_started.remote_dir, "/home/taualpha/tau-local/proj");
+    let tilde_script = tr.scripts.borrow().last().unwrap().clone();
+    assert!(
+        tilde_script.contains("REMOTE_DIR='/home/taualpha/tau-local/proj'"),
+        "{tilde_script}"
+    );
+    let err_tilde_user = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            remote_dir: Some("~other/x".into()),
+            project: Some("ap_core.qpf".into()),
+            ..Default::default()
+        },
+    )
+    .expect_err("~other/x must be rejected");
+    assert_eq!(err_tilde_user.code(), ErrorCode::InvalidPathReference);
+
+    tr.pull_dirs.borrow_mut().clear();
+    let _ = pull_fit(
+        &tr,
+        &cfg_dir,
+        &PullFitInput {
+            remote_dir: Some("~/tau-local/proj".into()),
+            local_out_dir: dir.path().join("out_tilde").to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        tr.pull_dirs.borrow().first().map(String::as_str),
+        Some("/home/taualpha/tau-local/proj/output_files")
+    );
+
+    // 7. Busy VM detection announces queued_behind in queue mode and errors in refuse mode.
+    *tr.busy.borrow_mut() = true;
+    let queued_res = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            remote_dir: Some("/home/taualpha/builds/fit-busy".into()),
+            project: Some("ap_core.qpf".into()),
+            ..Default::default()
+        },
+    )
+    .expect("queue mode succeeds while reporting vm_busy");
+    assert!(queued_res.vm_busy);
+    assert!(
+        queued_res
+            .queued_behind
+            .iter()
+            .any(|s| s.contains("gpu_int5_l1n_s2")),
+        "{:?}",
+        queued_res.queued_behind
+    );
+
+    let refused_res = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            remote_dir: Some("/home/taualpha/builds/fit-busy".into()),
+            project: Some("ap_core.qpf".into()),
+            if_busy: Some("refuse".into()),
+            ..Default::default()
+        },
+    )
+    .expect_err("refuse mode must fail when busy");
+    assert_eq!(refused_res.code(), ErrorCode::InstallRefused);
+    *tr.busy.borrow_mut() = false;
+
+    // 8. --qsf-append validates locally before SSH, uploads to qsf_append_0.txt, and emits block before overrides.
+    let err_missing_append = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            project: Some("ap_core.qpf".into()),
+            qsf_append_files: vec![
+                dir.path()
+                    .join("missing_append.txt")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            ..Default::default()
+        },
+    )
+    .expect_err("missing local --qsf-append file must fail before SSH");
+    assert_eq!(err_missing_append.code(), ErrorCode::NotFound);
+
+    let qsf_frag = dir.path().join("release_075_qsf_append.txt");
+    fs::write(
+        &qsf_frag,
+        "set_global_assignment -name VERILOG_MACRO \"FOO=1\"\n",
+    )
+    .unwrap();
+    tr.uploaded_files.borrow_mut().clear();
+    let app_res = start_fit(
+        &tr,
+        &cfg_dir,
+        &StartFitInput {
+            remote_dir: Some("/home/taualpha/builds/fit-app".into()),
+            project: Some("src/fpga/ap_core.qpf".into()),
+            seed: Some(3),
+            qsf_append_files: vec![qsf_frag.to_string_lossy().into_owned()],
+            ..Default::default()
+        },
+    )
+    .expect("start_fit with qsf_append_files");
+    assert_eq!(tr.uploaded_files.borrow().len(), 1, "{app_res:?}");
+    assert!(
+        tr.uploaded_files.borrow()[0]
+            .1
+            .ends_with("/qsf_append_0.txt"),
+        "{:?}",
+        tr.uploaded_files.borrow()
+    );
+    let app_script = tr.scripts.borrow().last().unwrap().clone();
+    assert!(
+        app_script.contains("# apdt:qsf_append:begin"),
+        "{app_script}"
+    );
+    assert!(app_script.contains("SEED 3"), "{app_script}");
+
+    let app_snippet =
+        build_qsf_append_snippet(Some("ap_core.qsf"), &["/tmp/j/qsf_append_0.txt".into()]);
+    #[cfg(unix)]
+    {
+        let app_sh = dir.path().join("append.sh");
+        fs::write(&app_sh, &app_snippet).unwrap();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-n", app_sh.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "invalid sh for qsf_append: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }

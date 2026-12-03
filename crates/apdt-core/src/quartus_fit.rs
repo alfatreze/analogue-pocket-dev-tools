@@ -76,6 +76,14 @@ pub trait SshTransport {
         remote_dir: &str,
         excludes: &[String],
     ) -> Result<(), TauError>;
+    fn upload_file(
+        &self,
+        _conn: &SshConn,
+        _local_file: &Path,
+        _remote_path: &str,
+    ) -> Result<(), TauError> {
+        Ok(())
+    }
     fn pull_outputs(
         &self,
         conn: &SshConn,
@@ -222,6 +230,59 @@ impl SshTransport for SystemSshTransport {
                     "rsync upload to {} failed: {}",
                     conn.host,
                     String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn upload_file(
+        &self,
+        conn: &SshConn,
+        local_file: &Path,
+        remote_path: &str,
+    ) -> Result<(), TauError> {
+        if let Some((parent, _)) = remote_path.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            let mkdir_out = self.run_ssh(conn, &format!("mkdir -p -- {}", shell_quote(parent)))?;
+            if mkdir_out.status != 0 {
+                return Err(TauError::e(
+                    ErrorCode::Io,
+                    format!(
+                        "failed to prepare remote directory '{}': {}",
+                        parent,
+                        mkdir_out.stderr.trim()
+                    ),
+                ));
+            }
+        }
+        let rsh = build_rsh_cmd(conn);
+        let dest_arg = format!("{}:{remote_path}", conn.host);
+        let mut rsync = Command::new("rsync");
+        rsync
+            .args(["-az", "-e", &rsh])
+            .arg(local_file.as_os_str())
+            .arg(&dest_arg);
+        if let Ok(out) = rsync.output()
+            && out.status.success()
+        {
+            return Ok(());
+        }
+        let mut scp = Command::new("scp");
+        push_ssh_args(&mut scp, conn, "-P");
+        let scp_out = scp
+            .arg(local_file.as_os_str())
+            .arg(&dest_arg)
+            .output()
+            .map_err(|e| TauError::e(ErrorCode::Io, format!("failed to upload file: {e}")))?;
+        if !scp_out.status.success() {
+            return Err(TauError::e(
+                ErrorCode::Io,
+                format!(
+                    "file upload to {} failed: {}",
+                    dest_arg,
+                    String::from_utf8_lossy(&scp_out.stderr).trim()
                 ),
             ));
         }
@@ -382,6 +443,67 @@ pub fn validate_remote_path(raw: &str, what: &str) -> Result<String, TauError> {
     Ok(p.to_string())
 }
 
+pub fn expand_remote_tilde<T: SshTransport>(
+    transport: &T,
+    conn: &SshConn,
+    raw: &str,
+    home_cache: &mut Option<String>,
+) -> Result<String, TauError> {
+    let trimmed = raw.trim();
+    let rest_opt = if trimmed == "~" {
+        Some("")
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        Some(rest)
+    } else if trimmed.starts_with('~') {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid remote path '{trimmed}': only '~' and '~/' are supported."),
+        ));
+    } else {
+        None
+    };
+    let Some(rest) = rest_opt else {
+        return Ok(trimmed.to_string());
+    };
+    let home = if let Some(cached) = home_cache.as_ref() {
+        cached.clone()
+    } else {
+        let out = transport.run_ssh(
+            conn,
+            "echo '---APDT_HOME_START---'\nprintf '%s\\n' \"$HOME\"\necho '---APDT_HOME_END---'\n",
+        )?;
+        if out.status != 0 {
+            return Err(TauError::e(
+                ErrorCode::Io,
+                format!(
+                    "could not resolve remote $HOME on {}: {}",
+                    conn.host,
+                    out.stderr.trim()
+                ),
+            ));
+        }
+        let resolved = extract_section(&out.stdout, "HOME")
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .find(|s| !s.is_empty())
+            .filter(|s| s.starts_with('/'))
+            .ok_or_else(|| {
+                TauError::e(
+                    ErrorCode::Io,
+                    format!("could not resolve remote $HOME on {}.", conn.host),
+                )
+            })?;
+        *home_cache = Some(resolved.clone());
+        resolved
+    };
+    let rest_clean = rest.trim_start_matches('/');
+    if rest_clean.is_empty() {
+        Ok(home)
+    } else {
+        Ok(format!("{}/{rest_clean}", home.trim_end_matches('/')))
+    }
+}
+
 pub fn validate_project_name(raw: &str, what: &str) -> Result<String, TauError> {
     let p = raw.trim();
     if p.is_empty()
@@ -488,6 +610,23 @@ pub fn validate_relative_input_path(raw: &str, what: &str) -> Result<String, Tau
         return Err(TauError::e(
             ErrorCode::InvalidPathReference,
             format!("invalid {what} path '{p}': '..' and absolute roots are disallowed."),
+        ));
+    }
+    Ok(p.to_string())
+}
+
+pub fn validate_qsf_port_pattern(raw: &str) -> Result<String, TauError> {
+    let p = raw.trim();
+    if p.is_empty()
+        || p.len() > 256
+        || !p.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '*' | '?' | '[' | ']' | '.' | ':' | '/' | '|' | '-')
+        })
+    {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("invalid virtual_pins_except port pattern '{p}'."),
         ));
     }
     Ok(p.to_string())
@@ -842,6 +981,8 @@ pub struct StartFitInput {
     pub if_busy: Option<String>,
     /// Inject `set_instance_assignment -name VIRTUAL_PIN ON -to *` into the target `.qsf` before compiling.
     pub virtual_pins: bool,
+    /// Port patterns to keep non-virtual (`VIRTUAL_PIN OFF -to <port>`) when `virtual_pins` is true (defaults to `["clk"]`; pass `["none"]` for all-virtual).
+    pub virtual_pins_except: Vec<String>,
     /// Override `TOP_LEVEL_ENTITY` (and bootstrap Cyclone V `.qpf`/`.qsf` if absent).
     pub top_entity: Option<String>,
     /// Set `set_global_assignment -name SEED <seed>` before compiling.
@@ -856,6 +997,12 @@ pub struct StartFitInput {
     pub sdc_files: Vec<String>,
     /// Rename IEEE-1364 escaped identifiers (`\foo.bar `) in VM copies of `.v`/`.sv` files before compiling.
     pub sanitize_identifiers: bool,
+    /// Local `.mif` file to upload and swap into `db/` before running `quartus_cdb --update_mif && quartus_asm`.
+    pub update_mif: Option<String>,
+    /// Optional target glob/path relative to project dir for `--update-mif` (defaults to `db/*.ram0_sprom_*.hdl.mif`).
+    pub update_mif_target: Option<String>,
+    /// Local QSF fragment files (macros/assignments) uploaded and appended to the target `.qsf` before overrides.
+    pub qsf_append_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -870,6 +1017,10 @@ pub struct StartFitResult {
     pub lock_file: String,
     pub command: String,
     pub synced: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub vm_busy: bool,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub queued_behind: Vec<String>,
 }
 
 static JOB_ID_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -1060,12 +1211,68 @@ fi
     .replace("__ARGS_SUFFIX__", &args_suffix)
 }
 
+pub fn build_update_mif_snippet(
+    remote_mif_staging: &str,
+    target_glob: &str,
+    local_label: &str,
+) -> String {
+    format!(
+        "if [ ! -f {qmif} ]; then\n\
+           echo 'apdt --update-mif: staged .mif missing on VM' >&2\n\
+           exit 1\n\
+         fi\n\
+         set -- {target_glob}\n\
+         if [ \"$#\" -eq 0 ] || {{ [ \"$#\" -eq 1 ] && [ ! -f \"$1\" ]; }}; then\n\
+           printf 'apdt --update-mif: no MIF file matching %s in %s\\n' {qglob} \"$(pwd)\" >&2\n\
+           ls -1 db/*.mif 2>/dev/null >&2 || true\n\
+           exit 1\n\
+         fi\n\
+         if [ \"$#\" -gt 1 ]; then\n\
+           printf 'apdt --update-mif: multiple MIF files match %s; pass --mif-target <path>:\\n' {qglob} >&2\n\
+           printf '  %s\\n' \"$@\" >&2\n\
+           exit 1\n\
+         fi\n\
+         cp {qmif} \"$1\" || exit 1\n\
+         printf 'apdt --update-mif: updated %s from %s\\n' \"$1\" {qlabel}\n",
+        qmif = shell_quote(remote_mif_staging),
+        qglob = shell_quote(target_glob),
+        qlabel = shell_quote(local_label),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_qsf_prep_snippet(
     project: Option<&str>,
     revision: Option<&str>,
     top_entity: Option<&str>,
     virtual_pins: bool,
+    seed: Option<u32>,
+    optimization_mode: Option<&str>,
+    globals: &[(String, String)],
+    verilog_files: &[String],
+    sdc_files: &[String],
+) -> String {
+    build_qsf_prep_snippet_with_except(
+        project,
+        revision,
+        top_entity,
+        virtual_pins,
+        &[],
+        seed,
+        optimization_mode,
+        globals,
+        verilog_files,
+        sdc_files,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_qsf_prep_snippet_with_except(
+    project: Option<&str>,
+    revision: Option<&str>,
+    top_entity: Option<&str>,
+    virtual_pins: bool,
+    virtual_pins_except: &[String],
     seed: Option<u32>,
     optimization_mode: Option<&str>,
     globals: &[(String, String)],
@@ -1095,6 +1302,15 @@ pub fn build_qsf_prep_snippet(
     let qpf_name = proj_base.as_ref().map(|b| format!("{b}.qpf"));
 
     let mut out = String::new();
+    for rel in verilog_files.iter().chain(sdc_files.iter()) {
+        out.push_str(&format!(
+            "if [ ! -f {qrel} ]; then\n\
+             printf 'apdt: missing specified file %s in project directory %s\\n' {qrel} \"$(pwd)\" >&2\n\
+             exit 1\n\
+             fi\n",
+            qrel = shell_quote(rel)
+        ));
+    }
     if let Some(ref qsf) = qsf_name {
         out.push_str(&format!("APDT_QSF={}\n", shell_quote(qsf)));
     } else {
@@ -1165,6 +1381,27 @@ pub fn build_qsf_prep_snippet(
     }
     if virtual_pins {
         override_lines.push("set_instance_assignment -name VIRTUAL_PIN ON -to *".to_string());
+        let all_none = !virtual_pins_except.is_empty()
+            && virtual_pins_except
+                .iter()
+                .all(|p| p.trim().eq_ignore_ascii_case("none"));
+        if !all_none {
+            let ports: Vec<&str> = if virtual_pins_except.is_empty() {
+                vec!["clk"]
+            } else {
+                virtual_pins_except
+                    .iter()
+                    .map(|p| p.trim())
+                    .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("none"))
+                    .collect()
+            };
+            for port in ports {
+                override_lines.push(format!(
+                    "set_instance_assignment -name VIRTUAL_PIN OFF -to {}",
+                    format_qsf_assignment_arg(port)
+                ));
+            }
+        }
     }
     if let Some(s) = seed {
         override_lines.push(format!("set_global_assignment -name SEED {s}"));
@@ -1202,6 +1439,53 @@ pub fn build_qsf_prep_snippet(
              fi\n"
         ));
     }
+    out
+}
+
+pub fn build_qsf_append_snippet(qsf_name: Option<&str>, staged_files: &[String]) -> String {
+    if staged_files.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    if let Some(qsf) = qsf_name {
+        out.push_str(&format!("APDT_QSF={}\n", shell_quote(qsf)));
+    } else {
+        out.push_str("APDT_QSF=$(ls -1 *.qsf 2>/dev/null | head -n 1)\n");
+    }
+    out.push_str(
+        "if [ -z \"$APDT_QSF\" ] || [ ! -f \"$APDT_QSF\" ]; then\n\
+         printf 'apdt --qsf-append: no .qsf found in %s\\n' \"$(pwd)\" >&2\n\
+         exit 1\n\
+         fi\n\
+         {\n\
+         echo '# apdt:qsf_append:begin'\n",
+    );
+    for staged in staged_files {
+        out.push_str(&format!(
+            "if [ ! -f {qst} ]; then echo 'apdt --qsf-append: staged file missing on VM' >&2; exit 1; fi\n\
+             cat {qst}\n\
+             printf '\\n'\n",
+            qst = shell_quote(staged),
+        ));
+    }
+    out.push_str(
+        "echo '# apdt:qsf_append:end'\n\
+         } > \"$JOB_DIR/qsf_append.block\"\n\
+         awk -v blk=\"$JOB_DIR/qsf_append.block\" '\n\
+           function emit_blk(  line) {\n\
+             if (!emitted) {\n\
+               while ((getline line < blk) > 0) print line;\n\
+               close(blk);\n\
+               emitted=1;\n\
+             }\n\
+           }\n\
+           /^# apdt:qsf_append:begin$/ { skip=1; next }\n\
+           /^# apdt:qsf_append:end$/ { skip=0; next }\n\
+           /^# apdt:overrides:begin$/ { emit_blk(); print; next }\n\
+           !skip { print }\n\
+           END { emit_blk() }\n\
+         ' \"$APDT_QSF\" > \"$APDT_QSF.apdt_tmp\" && mv \"$APDT_QSF.apdt_tmp\" \"$APDT_QSF\"\n",
+    );
     out
 }
 
@@ -1350,14 +1634,20 @@ pub fn start_fit<T: SshTransport>(
     for sf in &input.sdc_files {
         clean_sdc.push(validate_relative_input_path(sf, "sdc_file")?);
     }
-
-    let cfg = read_vm_config(cfg_dir)?;
-    let conn = conn_from_cfg_and_overrides(
-        &cfg,
-        input.host.as_deref(),
-        input.port,
-        input.identity_file.as_deref(),
-    )?;
+    let mut clean_vpin_except = Vec::with_capacity(input.virtual_pins_except.len());
+    for port in &input.virtual_pins_except {
+        clean_vpin_except.push(validate_qsf_port_pattern(port)?);
+    }
+    let clean_mif_target = input
+        .update_mif_target
+        .as_deref()
+        .map(validate_pull_glob)
+        .transpose()?;
+    let update_mif_local = input
+        .update_mif
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let (project_subdir, proj_file): (Option<String>, Option<String>) =
         match input.project.as_deref() {
@@ -1385,6 +1675,77 @@ pub fn start_fit<T: SshTransport>(
         .map(|r| validate_project_name(r, "revision"))
         .transpose()?;
 
+    let will_sync = input.local_src.is_some() && !input.skip_sync;
+    if !clean_verilog.is_empty() || !clean_sdc.is_empty() {
+        if !will_sync && input.remote_dir.is_none() {
+            return Err(TauError::e(
+                ErrorCode::InvalidPathReference,
+                "explicit --verilog / --sdc files will not be uploaded without --local-src <dir>; pass --local-src <dir> (or pass --remote-dir <existing-vm-dir> if the files are already on the VM).",
+            ));
+        }
+        if will_sync && let Some(ref src_raw) = input.local_src {
+            let local_root = Path::new(src_raw);
+            tcc_guard::check_path_accessible_default(local_root)?;
+            let base = match project_subdir {
+                Some(ref sub) => local_root.join(sub),
+                None => local_root.to_path_buf(),
+            };
+            for rel in clean_verilog.iter().chain(clean_sdc.iter()) {
+                if !base.join(rel).is_file() {
+                    return Err(TauError::e(
+                        ErrorCode::NotFound,
+                        format!(
+                            "specified file '{rel}' does not exist under '{}'.",
+                            base.display()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(raw_mif) = update_mif_local {
+        let mif_path = Path::new(raw_mif);
+        tcc_guard::check_path_accessible_default(mif_path)?;
+        if !mif_path.is_file() {
+            return Err(TauError::e(
+                ErrorCode::NotFound,
+                format!("update_mif file '{raw_mif}' does not exist or is not a file."),
+            ));
+        }
+        if !will_sync && input.remote_dir.is_none() {
+            return Err(TauError::e(
+                ErrorCode::InvalidPathReference,
+                "--update-mif requires an existing --remote-dir <dir> (or --local-src <dir>) containing compiled db/ artifacts.",
+            ));
+        }
+    }
+
+    let mut clean_qsf_append = Vec::with_capacity(input.qsf_append_files.len());
+    for raw_app in &input.qsf_append_files {
+        let trimmed = raw_app.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let app_path = Path::new(trimmed);
+        tcc_guard::check_path_accessible_default(app_path)?;
+        if !app_path.is_file() {
+            return Err(TauError::e(
+                ErrorCode::NotFound,
+                format!("qsf_append file '{trimmed}' does not exist or is not a file."),
+            ));
+        }
+        clean_qsf_append.push(trimmed.to_string());
+    }
+
+    let cfg = read_vm_config(cfg_dir)?;
+    let conn = conn_from_cfg_and_overrides(
+        &cfg,
+        input.host.as_deref(),
+        input.port,
+        input.identity_file.as_deref(),
+    )?;
+
     let compile_cmd = if let Some(ref custom) = input.command {
         let trimmed = custom.trim();
         if trimmed.is_empty() {
@@ -1394,6 +1755,23 @@ pub fn start_fit<T: SshTransport>(
             ));
         }
         trimmed.to_string()
+    } else if update_mif_local.is_some() {
+        let proj_base = proj_file
+            .as_deref()
+            .map(|p| p.trim_end_matches(".qpf"))
+            .or(clean_top.as_deref());
+        let rev_flag = clean_rev
+            .as_deref()
+            .map(|r| format!(" -c {}", shell_quote(r)))
+            .unwrap_or_default();
+        if let Some(proj) = proj_base {
+            let qp = shell_quote(proj);
+            format!("quartus_cdb {qp}{rev_flag} --update_mif && quartus_asm {qp}{rev_flag}")
+        } else {
+            format!(
+                "set -- *.qpf; if [ \"$#\" -ne 1 ] || [ ! -f \"$1\" ]; then echo \"apdt --update-mif: expected 1 .qpf in $(pwd) (found $#); pass --project <qpf>.\" >&2; exit 1; fi; APDT_MIF_PROJ=\"${{1%.qpf}}\"; quartus_cdb \"$APDT_MIF_PROJ\"{rev_flag} --update_mif && quartus_asm \"$APDT_MIF_PROJ\"{rev_flag}"
+            )
+        }
     } else if let Some(ref p) = proj_file {
         if let Some(ref r) = clean_rev {
             format!(
@@ -1410,7 +1788,7 @@ pub fn start_fit<T: SshTransport>(
     } else {
         return Err(TauError::e(
             ErrorCode::InvalidPathReference,
-            "provide `project` (for quartus_sh --flow compile), `top_entity`, or custom `command`.",
+            "provide `project` (for quartus_sh --flow compile), `top_entity`, `update_mif`, or custom `command`.",
         ));
     };
 
@@ -1425,37 +1803,50 @@ pub fn start_fit<T: SshTransport>(
         .or(clean_top.as_deref())
         .map(|p| p.trim_end_matches(".qpf"))
         .map(sanitize_slug);
+    let mif_leaf = update_mif_local
+        .and_then(|p| Path::new(p).file_stem())
+        .and_then(|n| n.to_str())
+        .map(sanitize_slug);
 
     let label = input
         .label
         .clone()
         .or_else(|| proj_leaf.clone())
         .or(local_leaf)
+        .or(mif_leaf)
         .unwrap_or_else(|| "fit".into());
     let job_id = next_job_id(&label)?;
 
+    let mut home_cache = None;
     let remote_dir = if let Some(ref rd) = input.remote_dir {
-        validate_remote_path(rd, "remote_dir")?
+        let valid = validate_remote_path(rd, "remote_dir")?;
+        expand_remote_tilde(transport, &conn, &valid, &mut home_cache)?
     } else {
-        let base = cfg
-            .remote_base_dir
-            .as_deref()
-            .unwrap_or("/tmp/apdt-quartus-builds")
-            .trim_end_matches('/');
-        format!("{base}/{job_id}")
+        let raw_base = validate_remote_path(
+            cfg.remote_base_dir
+                .as_deref()
+                .unwrap_or("/tmp/apdt-quartus-builds"),
+            "remote_base_dir",
+        )?;
+        let base = expand_remote_tilde(transport, &conn, &raw_base, &mut home_cache)?;
+        format!("{}/{job_id}", base.trim_end_matches('/'))
     };
 
-    let lock_file = validate_remote_path(
+    let raw_lock = validate_remote_path(
         cfg.lock_file.as_deref().unwrap_or(DEFAULT_LOCK_FILE),
         "lock_file",
     )?;
-    let jobs_dir = validate_remote_path(
+    let lock_file = expand_remote_tilde(transport, &conn, &raw_lock, &mut home_cache)?;
+    let raw_jobs = validate_remote_path(
         cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
         "jobs_dir",
     )?;
+    let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
     let holder_file = format!("{lock_file}.holder");
 
-    if if_busy == "refuse" {
+    let mut vm_busy = false;
+    let mut queued_behind = Vec::new();
+    {
         let busy_script = format!(
             "echo '---APDT_LOCK_START---'\n\
              if command -v flock >/dev/null 2>&1; then\n\
@@ -1486,24 +1877,36 @@ pub fn start_fit<T: SshTransport>(
             .filter(|s| !s.trim().is_empty())
             .collect();
         if lock_busy || !procs.is_empty() {
-            let mut details = Vec::new();
-            if lock_busy {
-                details.push(match lock_holder {
+            vm_busy = true;
+            let lock_desc = if lock_busy {
+                Some(match lock_holder {
                     Some(h) => format!("flock held by '{h}'"),
                     None => "flock held by another queued fit".into(),
-                });
+                })
+            } else {
+                None
+            };
+            if let Some(ref desc) = lock_desc {
+                queued_behind.push(desc.clone());
             }
-            if !procs.is_empty() {
-                details.push(format!("active Quartus process(es): {}", procs.join("; ")));
+            queued_behind.extend(procs.iter().cloned());
+            if if_busy == "refuse" {
+                let mut details = Vec::new();
+                if let Some(desc) = lock_desc {
+                    details.push(desc);
+                }
+                if !procs.is_empty() {
+                    details.push(format!("active Quartus process(es): {}", procs.join("; ")));
+                }
+                return Err(TauError::e(
+                    ErrorCode::InstallRefused,
+                    format!(
+                        "Refused: VM {} is busy ({}). Retry later or omit `if_busy: refuse` to queue cleanly.",
+                        conn.host,
+                        details.join("; ")
+                    ),
+                ));
             }
-            return Err(TauError::e(
-                ErrorCode::InstallRefused,
-                format!(
-                    "Refused: VM {} is busy ({}). Retry later or omit `if_busy: refuse` to queue cleanly.",
-                    conn.host,
-                    details.join("; ")
-                ),
-            ));
         }
     }
 
@@ -1533,22 +1936,68 @@ pub fn start_fit<T: SshTransport>(
     }
 
     let remote_job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
+    let mif_snippet = if let Some(raw_mif) = update_mif_local {
+        let remote_mif_staging = format!("{remote_job_dir}/update.mif");
+        transport.upload_file(&conn, Path::new(raw_mif), &remote_mif_staging)?;
+        let target_glob = clean_mif_target
+            .as_deref()
+            .unwrap_or("db/*.ram0_sprom_*.hdl.mif");
+        let local_label = Path::new(raw_mif)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(raw_mif);
+        build_update_mif_snippet(&remote_mif_staging, target_glob, local_label)
+    } else {
+        String::new()
+    };
+    let mut staged_qsf_append = Vec::with_capacity(clean_qsf_append.len());
+    for (idx, local_app) in clean_qsf_append.iter().enumerate() {
+        let remote_app = format!("{remote_job_dir}/qsf_append_{idx}.txt");
+        transport.upload_file(&conn, Path::new(local_app), &remote_app)?;
+        staged_qsf_append.push(remote_app);
+    }
     let sanitize_snippet = if input.sanitize_identifiers {
         build_sanitize_identifiers_snippet(&clean_verilog)
     } else {
         String::new()
     };
-    let qsf_prep = build_qsf_prep_snippet(
+    let qsf_prep = build_qsf_prep_snippet_with_except(
         proj_file.as_deref(),
         clean_rev.as_deref(),
         clean_top.as_deref(),
         input.virtual_pins,
+        &clean_vpin_except,
         clean_seed,
         clean_opt_mode.as_deref(),
         &clean_globals,
         &clean_verilog,
         &clean_sdc,
     );
+    let qsf_name_for_append: Option<String> = clean_rev
+        .as_deref()
+        .map(|r| format!("{}.qsf", r.trim_end_matches(".qsf")))
+        .or_else(|| {
+            proj_file
+                .as_deref()
+                .map(|p| {
+                    p.trim_end_matches(".qpf")
+                        .trim_end_matches(".qsf")
+                        .to_string()
+                })
+                .or(clean_top.clone())
+                .map(|b| format!("{b}.qsf"))
+        });
+    let qsf_append_snippet =
+        build_qsf_append_snippet(qsf_name_for_append.as_deref(), &staged_qsf_append);
+    let prep_parts: Vec<&str> = [
+        mif_snippet.as_str(),
+        qsf_prep.as_str(),
+        qsf_append_snippet.as_str(),
+    ]
+    .into_iter()
+    .filter(|s| !s.trim().is_empty())
+    .collect();
+    let prep_script = prep_parts.join("\n");
 
     let run_sh = render_run_script(
         &job_id,
@@ -1560,7 +2009,7 @@ pub fn start_fit<T: SshTransport>(
         &label,
         cfg.quartus_bin_dir.as_deref(),
         &sanitize_snippet,
-        &qsf_prep,
+        &prep_script,
         &compile_cmd,
     );
 
@@ -1596,6 +2045,8 @@ pub fn start_fit<T: SshTransport>(
         lock_file,
         command: compile_cmd,
         synced,
+        vm_busy,
+        queued_behind,
     })
 }
 
@@ -1988,14 +2439,17 @@ pub fn check_status<T: SshTransport>(
         input.port,
         input.identity_file.as_deref(),
     )?;
-    let lock_file = validate_remote_path(
+    let mut home_cache = None;
+    let raw_lock = validate_remote_path(
         cfg.lock_file.as_deref().unwrap_or(DEFAULT_LOCK_FILE),
         "lock_file",
     )?;
-    let jobs_dir = validate_remote_path(
+    let lock_file = expand_remote_tilde(transport, &conn, &raw_lock, &mut home_cache)?;
+    let raw_jobs = validate_remote_path(
         cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
         "jobs_dir",
     )?;
+    let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
     let holder_file = format!("{lock_file}.holder");
     let tail_n = input
         .tail_lines
@@ -2327,15 +2781,21 @@ pub fn pull_fit<T: SshTransport>(
         clean_extra_files.push(validate_pull_glob(pat)?);
     }
 
+    let mut home_cache = None;
     let (remote_dir, resolved_proj_subdir): (String, Option<String>) =
         if let Some(ref rd) = input.remote_dir {
-            (validate_remote_path(rd, "remote_dir")?, None)
+            let valid = validate_remote_path(rd, "remote_dir")?;
+            (
+                expand_remote_tilde(transport, &conn, &valid, &mut home_cache)?,
+                None,
+            )
         } else if let Some(ref raw_id) = input.job_id {
             let job_id = validate_job_id(raw_id)?;
-            let jobs_dir = validate_remote_path(
+            let raw_jobs = validate_remote_path(
                 cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
                 "jobs_dir",
             )?;
+            let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
             let meta_path = format!("{}/{job_id}/meta.env", jobs_dir.trim_end_matches('/'));
             let out = transport.run_ssh(
                 &conn,
@@ -2377,7 +2837,11 @@ pub fn pull_fit<T: SshTransport>(
                 .map(|s| s.trim_matches('/'))
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            (validate_remote_path(rd, "remote_dir")?, proj_sub)
+            let valid_rd = validate_remote_path(rd, "remote_dir")?;
+            (
+                expand_remote_tilde(transport, &conn, &valid_rd, &mut home_cache)?,
+                proj_sub,
+            )
         } else {
             return Err(TauError::e(
                 ErrorCode::InvalidPathReference,
@@ -2385,30 +2849,100 @@ pub fn pull_fit<T: SshTransport>(
             ));
         };
 
+    let base_remote_dir = remote_dir.clone();
+    let project_root = match resolved_proj_subdir {
+        Some(ref ps) => format!("{}/{ps}", remote_dir.trim_end_matches('/')),
+        None => remote_dir.clone(),
+    };
     let default_subdir = match resolved_proj_subdir {
         Some(ref ps) => format!("{ps}/{DEFAULT_OUTPUT_SUBDIR}"),
         None => DEFAULT_OUTPUT_SUBDIR.to_string(),
     };
-    let subdir = input
+    let explicit_subdir = input
         .remote_output_subdir
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&default_subdir)
-        .trim_matches('/');
-    let remote_output_dir = if subdir.is_empty() {
+        .filter(|s| !s.is_empty());
+    let subdir = explicit_subdir.unwrap_or(&default_subdir).trim_matches('/');
+    let mut remote_output_dir = if subdir.is_empty() {
         remote_dir
     } else {
         format!("{}/{subdir}", remote_dir.trim_end_matches('/'))
     };
 
-    let pulled_files = transport.pull_outputs(
+    let mut tried_dirs = vec![remote_output_dir.clone()];
+    let mut pulled_files = transport.pull_outputs(
         &conn,
         &remote_output_dir,
         local_out,
         input.include_rbf,
         &clean_extra_files,
     )?;
+    if explicit_subdir.is_none() && pulled_files.is_empty() && remote_output_dir != project_root {
+        tried_dirs.push(project_root.clone());
+        let fallback_files = transport.pull_outputs(
+            &conn,
+            &project_root,
+            local_out,
+            input.include_rbf,
+            &clean_extra_files,
+        )?;
+        if !fallback_files.is_empty() {
+            remote_output_dir = project_root.clone();
+            pulled_files = fallback_files;
+        }
+    }
+    if explicit_subdir.is_none() && pulled_files.is_empty() {
+        let base_clean = base_remote_dir.trim_end_matches('/');
+        let qbase = shell_quote(base_clean);
+        let discover_script = format!(
+            "echo '---APDT_DISCOVER_START---'\n\
+             find {qbase} -maxdepth 6 \\( -path '*/db' -o -path '*/incremental_db' \\) -prune -o -type f \\( -name '*.fit.rpt' -o -name '*.map.rpt' -o -name '*.sta.rpt' \\) -exec ls -1t {{}} + 2>/dev/null | head -n 1\n\
+             echo '---APDT_DISCOVER_END---'\n"
+        );
+        if let Ok(disc) = transport.run_ssh(&conn, &discover_script)
+            && disc.status == 0
+            && let Some(found_rpt) = extract_section(&disc.stdout, "DISCOVER")
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .find(|s| !s.is_empty())
+            && let Some((parent, _)) = found_rpt.rsplit_once('/')
+        {
+            let parent_clean = parent.trim_end_matches('/');
+            let base_prefix = format!("{base_clean}/");
+            if (parent_clean == base_clean || parent_clean.starts_with(&base_prefix))
+                && validate_remote_path(parent_clean, "remote_output_dir").is_ok()
+                && !tried_dirs.iter().any(|t| t == parent_clean)
+            {
+                tried_dirs.push(parent_clean.to_string());
+                let disc_files = transport.pull_outputs(
+                    &conn,
+                    parent_clean,
+                    local_out,
+                    input.include_rbf,
+                    &clean_extra_files,
+                )?;
+                if !disc_files.is_empty() {
+                    remote_output_dir = parent_clean.to_string();
+                    pulled_files = disc_files;
+                }
+            }
+        }
+    }
+    if pulled_files.is_empty() {
+        let tried = tried_dirs
+            .iter()
+            .map(|d| format!("'{d}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(TauError::e(
+            ErrorCode::NotFound,
+            format!(
+                "no Quartus reports or matching output files found on {} (checked {tried}). Check `apdt quartus-fit status <job-id>` for fit.log errors or pass `--output-subdir <dir>` (e.g. `src/fpga/output_files`).",
+                conn.host
+            ),
+        ));
+    }
 
     let has_rpt = pulled_files.iter().any(|p| p.ends_with(".rpt"));
     let report = if has_rpt {

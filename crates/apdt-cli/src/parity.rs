@@ -62,7 +62,7 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ),
     (
         "pocket_quartus_fit_start",
-        "quartus-fit start [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>) [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--verilog <f>] [--sdc <f>] [--sanitize-identifiers] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]",
+        "quartus-fit start [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> [--mif-target <glob>] | --cmd <command>) [--virtual-pins [--virtual-pins-except <port>]...] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <f>] [--sdc <f>] [--sanitize-identifiers] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]",
     ),
     (
         "pocket_quartus_fit_status",
@@ -325,7 +325,13 @@ pub fn run_check_card_parity(args: &[String], json_out: bool) -> Result<(), Stri
     }
     let res = invoke_with_cli_callbacks("pocket_check_card", &payload)?;
     emit(json_out, &res, || {
-        let cores = res["cores"].as_array().map_or(0, Vec::len);
+        let checked = res["checked_count"]
+            .as_u64()
+            .or_else(|| res["core_count"].as_u64())
+            .unwrap_or(0);
+        let issues = res["issue_count"]
+            .as_u64()
+            .unwrap_or_else(|| res["cores"].as_array().map_or(0, Vec::len) as u64);
         let errs: u64 = res["cores"]
             .as_array()
             .into_iter()
@@ -338,7 +344,9 @@ pub fn run_check_card_parity(args: &[String], json_out: bool) -> Result<(), Stri
             .flatten()
             .filter_map(|c| c.pointer("/lint/warnings").and_then(Value::as_u64))
             .sum();
-        format!("{cores} cores checked on {card}: {errs} errors, {warns} warnings")
+        format!(
+            "{checked} core(s) checked on {card}: {issues} with issues, {errs} errors, {warns} warnings"
+        )
     })
 }
 
@@ -1153,18 +1161,19 @@ Subcommands:\n\
            [--quartus-bin <dir>] [--lock-file <p>] [--jobs-dir <dir>] [--exclude <pat>]\n\
            [--clear] [--test]\n\
   start    [--local-src <dir>] [--remote-dir <dir>]\n\
-           (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>)\n\
-           [--virtual-pins] [--seed N] [--optimization-mode <mode>]\n\
-           [--set-global KEY=VALUE]... [--verilog <file>]... [--sdc <file>]...\n\
-           [--sanitize-identifiers] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]\n\
+           (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>)\n\
+           [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]...\n\
+           [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]...\n\
+           [--qsf-append <file>]... [--verilog <file>]... [--sdc <file>]... [--sanitize-identifiers]\n\
+           [--if-busy queue|refuse] [--label <tag>] [--skip-sync]\n\
   status   [<job-id>] [--tail N] [--cancel]\n\
   cancel   <job-id>\n\
   wait     <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>]\n\
-           [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
+           [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
   pull     (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>]\n\
            [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
   run      [all `start` options] [--poll-secs N] [--timeout-secs N]\n\
-           [--pull <out-dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
+           [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full]\n\
 \n\
 Queueing & disconnect safety:\n\
   `start` (and the launch phase of `run`) uploads a self-contained job script and\n\
@@ -1179,13 +1188,15 @@ Per-call SSH overrides accepted by all subcommands:\n\
 const QUARTUS_FIT_START_USAGE: &str = "\
 usage: apdt quartus-fit start [--host <user@vm>] [--port <n>] [--identity <key>]\n\
          [--local-src <dir>] [--remote-dir <dir>]\n\
-         (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>)\n\
-         [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]\n\
-         [--verilog <file>] [--sdc <file>] [--sanitize-identifiers]\n\
+         (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>)\n\
+         [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]...\n\
+         [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]\n\
+         [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers]\n\
          [--if-busy queue|refuse] [--label <tag>] [--skip-sync] [--json]\n\
 \n\
 Note: Jobs run detached on the VM (`setsid` + `nohup`, `trap '' HUP`); `--if-busy queue`\n\
-survives SSH or local shell close.";
+survives SSH or local shell close. `--remote-dir` supports `~` / `~/`. `--virtual-pins`\n\
+excludes `clk` by default unless `--virtual-pins-except <port|none>` overrides it.";
 
 fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
     match sub {
@@ -1200,13 +1211,13 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
             "usage: apdt quartus-fit cancel [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]"
         }
         "wait" => {
-            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         "pull" => {
             "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         "run" => {
-            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --cmd <command>) [--virtual-pins] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         _ => QUARTUS_FIT_HELP,
     }
@@ -1233,6 +1244,7 @@ fn parse_start_payload(args: &[String]) -> Result<Value, String> {
     if args.is_empty()
         || (value(args, "--project").is_none()
             && value(args, "--top").is_none()
+            && value(args, "--update-mif").is_none()
             && value(args, "--cmd").is_none())
     {
         return Err(QUARTUS_FIT_START_USAGE.to_string());
@@ -1263,6 +1275,16 @@ fn parse_start_payload(args: &[String]) -> Result<Value, String> {
     if flag(args, "--virtual-pins") {
         obj.insert("virtual_pins".into(), json!(true));
     }
+    let vpin_except = comma_or_repeat_values(args, "--virtual-pins-except");
+    if !vpin_except.is_empty() {
+        obj.insert("virtual_pins_except".into(), json!(vpin_except));
+    }
+    if let Some(mif) = value(args, "--update-mif") {
+        obj.insert("update_mif".into(), json!(mif));
+    }
+    if let Some(tgt) = value(args, "--mif-target") {
+        obj.insert("update_mif_target".into(), json!(tgt));
+    }
     if let Some(top) = value(args, "--top") {
         obj.insert("top_entity".into(), json!(top));
     }
@@ -1282,6 +1304,10 @@ fn parse_start_payload(args: &[String]) -> Result<Value, String> {
     let globals = values(args, "--set-global");
     if !globals.is_empty() {
         obj.insert("global_assignments".into(), json!(globals));
+    }
+    let qsf_append = comma_or_repeat_values(args, "--qsf-append");
+    if !qsf_append.is_empty() {
+        obj.insert("qsf_append_files".into(), json!(qsf_append));
     }
     let verilog = comma_or_repeat_values(args, "--verilog");
     if !verilog.is_empty() {
@@ -1478,12 +1504,25 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             let res = invoke_with_cli_callbacks("pocket_quartus_fit_start", &payload)?;
             emit(json_out, &res, || {
                 let job_id = res["job_id"].as_str().unwrap_or_default();
-                format!(
+                let mut msg = format!(
                     "queued {job_id} on {} (detached on VM — survives SSH/shell close; remote_dir={}, lock={})\npoll: apdt quartus-fit wait {job_id}",
                     res["host"].as_str().unwrap_or_default(),
                     res["remote_dir"].as_str().unwrap_or_default(),
                     res["lock_file"].as_str().unwrap_or_default()
-                )
+                );
+                if res["vm_busy"].as_bool().unwrap_or(false) {
+                    let behind: Vec<&str> = res["queued_behind"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    msg.push_str(&format!(
+                        "\nVM busy — queued behind: {}. Use --if-busy refuse to fail fast, or check apdt quartus-fit status.",
+                        behind.join("; ")
+                    ));
+                }
+                msg
             })
         }
         "status" | "cancel" => {
@@ -1628,7 +1667,7 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
         "wait" => {
             let pos = positionals(rest);
             let job_id = pos.first().copied().ok_or(
-                "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--include-rbf] [--baseline <dir>] [--full]",
+                "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--baseline <dir>] [--full]",
             )?;
             let poll_secs = parse_opt_usize(rest, "--poll-secs")?.unwrap_or(10) as u64;
             let timeout_secs = parse_opt_usize(rest, "--timeout-secs")?.unwrap_or(3600) as u64;
@@ -1680,6 +1719,18 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                     "started {job_id} on {}",
                     started["host"].as_str().unwrap_or_default()
                 );
+                if started["vm_busy"].as_bool().unwrap_or(false) {
+                    let behind: Vec<&str> = started["queued_behind"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    eprintln!(
+                        "VM busy — queued behind: {}. Use --if-busy refuse to fail fast, or check apdt quartus-fit status.",
+                        behind.join("; ")
+                    );
+                }
             }
             let poll_secs = parse_opt_usize(rest, "--poll-secs")?.unwrap_or(10) as u64;
             let timeout_secs = parse_opt_usize(rest, "--timeout-secs")?.unwrap_or(3600) as u64;

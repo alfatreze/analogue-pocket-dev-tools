@@ -259,6 +259,14 @@ pub struct RamCompare {
     pub renamed_count: usize,
     pub unchanged_count: usize,
     pub net_m10k_delta: i64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub added_m10k_delta: i64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub removed_m10k_delta: i64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub changed_m10k_delta: i64,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub renamed_m10k_delta: i64,
     pub net_memory_bits_delta: i64,
     pub entries: Vec<RamDiffEntry>,
     pub entries_total: usize,
@@ -2313,6 +2321,10 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
     let mut renamed_count = 0usize;
     let mut unchanged_count = 0usize;
     let mut net_m10k_delta = 0i64;
+    let mut added_m10k_delta = 0i64;
+    let mut removed_m10k_delta = 0i64;
+    let mut changed_m10k_delta = 0i64;
+    let mut renamed_m10k_delta = 0i64;
     let mut net_memory_bits_delta = 0i64;
     let mut ram_entries: Vec<RamDiffEntry> = Vec::new();
 
@@ -2320,19 +2332,15 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         let (status, delta_m10k, delta_memory_bits) = match (b, c) {
             (None, Some(ce)) => {
                 added_count += 1;
-                (
-                    "added",
-                    ce.m10k_blocks as i64,
-                    ce.memory_bits.map(|v| v as i64),
-                )
+                let dm = ce.m10k_blocks as i64;
+                added_m10k_delta += dm;
+                ("added", dm, ce.memory_bits.map(|v| v as i64))
             }
             (Some(be), None) => {
                 removed_count += 1;
-                (
-                    "removed",
-                    -(be.m10k_blocks as i64),
-                    be.memory_bits.map(|v| -(v as i64)),
-                )
+                let dm = -(be.m10k_blocks as i64);
+                removed_m10k_delta += dm;
+                ("removed", dm, be.memory_bits.map(|v| -(v as i64)))
             }
             (Some(be), Some(ce)) => {
                 let dm = ce.m10k_blocks as i64 - be.m10k_blocks as i64;
@@ -2344,9 +2352,11 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
                 };
                 if dm != 0 || db.unwrap_or(0) != 0 || be.ram_type != ce.ram_type {
                     changed_count += 1;
+                    changed_m10k_delta += dm;
                     ("changed", dm, db)
                 } else if is_renamed {
                     renamed_count += 1;
+                    renamed_m10k_delta += dm;
                     ("renamed", 0, Some(0))
                 } else {
                     unchanged_count += 1;
@@ -2415,6 +2425,10 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         renamed_count,
         unchanged_count,
         net_m10k_delta,
+        added_m10k_delta,
+        removed_m10k_delta,
+        changed_m10k_delta,
+        renamed_m10k_delta,
         net_memory_bits_delta,
         entries: ram_entries,
         entries_total,
@@ -2556,11 +2570,43 @@ pub fn compare(input: &QuartusCompareInput) -> Result<QuartusCompareSummary, Tau
         ));
     }
     if added_count > 0 || removed_count > 0 || changed_count > 0 || renamed_count > 0 {
-        let mut msg = format!(
-            "RAM changes: +{added_count} added, {removed_count} removed, {changed_count} changed"
-        );
+        let fmt_m10k_delta = |d: i64| {
+            if d == 0 {
+                "0 M10K".to_string()
+            } else {
+                format!("{} M10K", fmt_signed_i64(d))
+            }
+        };
+        let added_part = if added_count > 0 {
+            format!(
+                "+{added_count} added ({})",
+                fmt_m10k_delta(added_m10k_delta)
+            )
+        } else {
+            "+0 added".to_string()
+        };
+        let removed_part = if removed_count > 0 {
+            format!(
+                "{removed_count} removed ({})",
+                fmt_m10k_delta(removed_m10k_delta)
+            )
+        } else {
+            "0 removed".to_string()
+        };
+        let changed_part = if changed_count > 0 {
+            format!(
+                "{changed_count} changed ({})",
+                fmt_m10k_delta(changed_m10k_delta)
+            )
+        } else {
+            "0 changed".to_string()
+        };
+        let mut msg = format!("RAM changes: {added_part}, {removed_part}, {changed_part}");
         if renamed_count > 0 {
-            msg.push_str(&format!(", {renamed_count} renamed"));
+            msg.push_str(&format!(
+                ", {renamed_count} renamed ({})",
+                fmt_m10k_delta(renamed_m10k_delta)
+            ));
         }
         if let Some(top) = ram_diffs
             .entries

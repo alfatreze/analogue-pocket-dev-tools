@@ -478,9 +478,28 @@ fn apdt_cli_parity_commands_roundtrip() {
             "--json",
         ],
     );
+    assert_eq!(checked["checked_count"], 1);
     assert_eq!(checked["core_count"], 1);
     assert_eq!(checked["cores"][0]["id"], "dev.CliCore");
     assert_eq!(checked["cores"][0]["lint"]["errors"], 0);
+
+    // Filtered card check with --only-issues reports checked core count cleanly in text & JSON
+    fs::write(card_dir.join("Cores/dev.CliCore/icon.bin"), vec![0u8; 2592]).unwrap();
+    let checked_only_txt = Command::new(env!("CARGO_BIN_EXE_apdt"))
+        .args([
+            "card",
+            "check",
+            card_dir.to_str().unwrap(),
+            "--core-id",
+            "dev.CliCore",
+            "--only-issues",
+        ])
+        .output()
+        .unwrap();
+    assert!(checked_only_txt.status.success());
+    let only_txt = String::from_utf8_lossy(&checked_only_txt.stdout);
+    assert!(only_txt.contains("1 core(s) checked"), "{only_txt}");
+    assert!(only_txt.contains("0 with issues"), "{only_txt}");
 
     // 3. Refusal safety guards: eject non-removable / without confirm, submit without confirm
     let eject_tmp = Command::new(env!("CARGO_BIN_EXE_apdt"))
@@ -872,4 +891,14 @@ fn card_subcommand_help_prints_flags_and_examples() {
             );
         }
     }
+
+    let qfit_start_help = Command::new(env!("CARGO_BIN_EXE_apdt"))
+        .args(["quartus-fit", "start", "--help"])
+        .output()
+        .expect("run apdt quartus-fit start --help");
+    assert!(qfit_start_help.status.success());
+    let qfit_txt = String::from_utf8_lossy(&qfit_start_help.stdout);
+    assert!(qfit_txt.contains("--qsf-append"), "{qfit_txt}");
+    assert!(qfit_txt.contains("--virtual-pins-except"), "{qfit_txt}");
+    assert!(qfit_txt.contains("--update-mif"), "{qfit_txt}");
 }
