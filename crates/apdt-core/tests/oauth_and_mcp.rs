@@ -2898,6 +2898,9 @@ fn app_update_semver_assets_checksums_and_url_allowlist() {
     assert!(!history[2].is_newer);
 }
 
+// TCC is macOS-only and these fixtures use Unix-style absolute paths, which Windows does not
+// treat as absolute (no drive letter).
+#[cfg(unix)]
 #[test]
 fn tcc_guard_classifies_paths_and_fails_fast_on_stalled_or_denied_roots() {
     use apdt_core::tcc_guard::{
@@ -3227,6 +3230,9 @@ fn lint_installed_sd_card_core_checks_sibling_platforms_and_skips_false_l07() {
 #[test]
 fn pocket_card_eject_enforces_confirmation_and_removable_volume_safety() {
     use apdt_core::device::validate_eject_path_shape;
+
+    // Eject takes the process-wide card-write lock, so serialise with the install tests.
+    let _card_guard = CARD_TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
 
     // MCP refusal without confirm=true
     let dir = ScratchDir::new("apdt-eject-safe");

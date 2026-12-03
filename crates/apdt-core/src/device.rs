@@ -282,7 +282,46 @@ pub fn validate_eject_target(path: &Path) -> Result<PathBuf, TauError> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     validate_eject_path_shape(&canon, home.as_deref())?;
+    #[cfg(target_os = "windows")]
+    refuse_windows_working_drive(&canon)?;
     Ok(canon)
+}
+
+/// Windows: a drive letter alone says nothing about removability, so also refuse any drive that
+/// hosts the running app, the working directory, the temp directory or the system drive.
+#[cfg(target_os = "windows")]
+fn refuse_windows_working_drive(canon: &Path) -> Result<(), TauError> {
+    fn drive_of(p: &Path) -> Option<u8> {
+        let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let raw = canon.to_string_lossy().into_owned();
+        let trimmed = raw.strip_prefix(r"\\?\").unwrap_or(raw.as_str());
+        let b = trimmed.as_bytes();
+        (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+            .then(|| b[0].to_ascii_uppercase())
+    }
+    let Some(target) = drive_of(canon) else {
+        return Ok(());
+    };
+    let mut in_use = vec![std::env::temp_dir()];
+    if let Ok(p) = std::env::current_dir() {
+        in_use.push(p);
+    }
+    if let Ok(p) = std::env::current_exe() {
+        in_use.push(p);
+    }
+    if let Some(sys) = std::env::var_os("SystemDrive") {
+        in_use.push(PathBuf::from(format!("{}\\", sys.to_string_lossy())));
+    }
+    if in_use.iter().any(|p| drive_of(p) == Some(target)) {
+        return Err(TauError::e(
+            ErrorCode::InstallRefused,
+            format!(
+                "Refused: '{}' is a drive this app or the system is using, not a removable card.",
+                canon.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Safely ejects a mounted Pocket SD card volume after verifying path safety and TCC access.
