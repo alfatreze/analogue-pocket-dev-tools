@@ -438,6 +438,19 @@ pub fn eta_for(
     holder_job: Option<&FitJobSummary>,
     now: i64,
 ) -> Option<FitEta> {
+    eta_for_with(cfg_dir, job, holder_job, false, now)
+}
+
+/// [`eta_for`] that also knows whether the VM has a free slot. A queued job with a free slot starts
+/// on the next admission pass, so its estimate is its own duration; without one it waits for the
+/// soonest-finishing running fit (`holder_job`).
+pub fn eta_for_with(
+    cfg_dir: &Path,
+    job: &FitJobSummary,
+    holder_job: Option<&FitJobSummary>,
+    free_slot: bool,
+    now: i64,
+) -> Option<FitEta> {
     if is_terminal(&job.state) {
         return None;
     }
@@ -449,6 +462,7 @@ pub fn eta_for(
             now,
             basis(n),
         )),
+        "queued" if free_slot => Some(eta_at(own, now, format!("starts now + {}", basis(n)))),
         "queued" => {
             let holder_rem = holder_job.and_then(|h| {
                 let (h_est, _) =
@@ -463,6 +477,47 @@ pub fn eta_for(
         }
         _ => None,
     }
+}
+
+/// The running fit that should finish first, by registry estimate: the one a queued job waits for
+/// when every slot is taken. Falls back to the first running fit when none has an estimate.
+fn soonest_running(
+    cfg_dir: &Path,
+    res: &FitStatusResult,
+    exclude: Option<&str>,
+    now: i64,
+) -> Option<FitJobSummary> {
+    let jobs = merged_jobs(cfg_dir);
+    let running: Vec<FitJobSummary> = res
+        .recent_jobs
+        .iter()
+        .filter(|j| j.state == "running" && Some(j.job_id.as_str()) != exclude)
+        .cloned()
+        .chain(res.active_fits.iter().filter_map(|a| {
+            let id = a.job_id.clone()?;
+            (a.state == "running"
+                && Some(id.as_str()) != exclude
+                && !res.recent_jobs.iter().any(|j| j.job_id == id))
+            .then(|| FitJobSummary {
+                job_id: id,
+                state: a.state.clone(),
+                label: a.label.clone(),
+                project_name: a.project_name.clone(),
+                started_at: a.started_at.clone(),
+                ..FitJobSummary::default()
+            })
+        }))
+        .collect();
+    let remaining = |j: &FitJobSummary| {
+        estimate_duration(&jobs, j.label.as_deref(), j.project_name.as_deref())
+            .map(|(est, _)| running_remaining(j.started_at.as_deref(), est, now))
+    };
+    running
+        .iter()
+        .filter_map(|j| remaining(j).map(|r| (r, j)))
+        .min_by_key(|(r, _)| *r)
+        .map(|(_, j)| j.clone())
+        .or_else(|| running.into_iter().next())
 }
 
 /// Extracts the first `fit-...` job id token from a lock-holder line.
@@ -480,31 +535,10 @@ pub fn annotate_status_json(cfg_dir: &Path, res: &FitStatusResult, out: &mut Val
     let Some(obj) = out.as_object_mut() else {
         return;
     };
+    let free_slot = res.capacity.as_ref().is_some_and(|c| c.can_start);
     if let Some(job) = &res.job {
-        let holder = res
-            .lock_holder
-            .as_deref()
-            .and_then(holder_job_id)
-            .filter(|id| *id != job.job_id)
-            .and_then(|id| {
-                res.recent_jobs
-                    .iter()
-                    .find(|j| j.job_id == id)
-                    .cloned()
-                    .or_else(|| {
-                        res.active_fits.iter().find_map(|a| {
-                            (a.job_id.as_deref() == Some(&id)).then(|| FitJobSummary {
-                                job_id: id.clone(),
-                                state: a.state.clone(),
-                                label: a.label.clone(),
-                                project_name: a.project_name.clone(),
-                                started_at: a.started_at.clone(),
-                                ..FitJobSummary::default()
-                            })
-                        })
-                    })
-            });
-        if let Some(eta) = eta_for(cfg_dir, job, holder.as_ref(), now) {
+        let holder = soonest_running(cfg_dir, res, Some(&job.job_id), now);
+        if let Some(eta) = eta_for_with(cfg_dir, job, holder.as_ref(), free_slot, now) {
             obj.insert(
                 "eta".into(),
                 serde_json::to_value(eta).unwrap_or(Value::Null),
@@ -513,8 +547,9 @@ pub fn annotate_status_json(cfg_dir: &Path, res: &FitStatusResult, out: &mut Val
     } else {
         // List mode: ETA per running/queued job, keyed by job id.
         let mut etas = serde_json::Map::new();
+        let holder = soonest_running(cfg_dir, res, None, now);
         for j in res.recent_jobs.iter().filter(|j| !is_terminal(&j.state)) {
-            if let Some(eta) = eta_for(cfg_dir, j, None, now) {
+            if let Some(eta) = eta_for_with(cfg_dir, j, holder.as_ref(), free_slot, now) {
                 etas.insert(
                     j.job_id.clone(),
                     serde_json::to_value(eta).unwrap_or(Value::Null),

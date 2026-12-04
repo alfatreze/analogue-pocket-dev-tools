@@ -225,6 +225,11 @@ pub struct WaitingOn {
     pub holder_started: String,
     pub external: Vec<ExternalProc>,
     pub updated: String,
+    /// Why the job is still waiting (no free slot, not enough memory, or fits ahead of it).
+    pub reason: String,
+    /// Fits running now and the most the VM allows at once.
+    pub running: Option<u32>,
+    pub max_concurrent: Option<u32>,
 }
 
 impl WaitingOn {
@@ -236,6 +241,9 @@ impl WaitingOn {
             "holder_agent": nz(&self.holder_agent),
             "holder_project": nz(&self.holder_project),
             "external_procs": self.external.iter().map(ExternalProc::to_json).collect::<Vec<_>>(),
+            "reason": nz(&self.reason),
+            "running": self.running,
+            "max_concurrent": self.max_concurrent,
             "updated": nz(&self.updated),
         })
     }
@@ -279,6 +287,9 @@ pub fn waiting_summary(lines: &[String]) -> Option<String> {
             .collect();
         parts.push(format!("external: {}", names.join(", ")));
     }
+    if !w.reason.is_empty() {
+        parts.push(w.reason.clone());
+    }
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
@@ -299,6 +310,9 @@ fn parse_waiting_on(lines: &[String]) -> Option<WaitingOn> {
             "HOLDER_PROJECT" => w.holder_project = v.into(),
             "HOLDER_STARTED" => w.holder_started = v.into(),
             "UPDATED" => w.updated = v.into(),
+            "REASON" => w.reason = v.into(),
+            "RUNNING" => w.running = v.parse().ok(),
+            "MAX" => w.max_concurrent = v.parse().ok(),
             "EXT" => {
                 if let Some(p) = parse_ext_line(v) {
                     w.external.push(p);
@@ -832,6 +846,9 @@ pub fn derive_events(snap: &JobSnapshot) -> Vec<Event> {
                         "holder_label": nz(Some(g("holder_label"))),
                         "holder_agent": nz(Some(g("holder_agent"))),
                         "holder_project": nz(Some(g("holder_project"))),
+                        "reason": nz(Some(g("reason"))),
+                        "running": rec.get("running").and_then(Value::as_u64),
+                        "max_concurrent": rec.get("max_concurrent").and_then(Value::as_u64),
                         "external_procs": ext,
                     }),
                 ));

@@ -176,6 +176,18 @@ fn opt_bool(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(Value::as_bool)
 }
 
+fn opt_u32(args: &Value, key: &str) -> Result<Option<u32>, TauError> {
+    Ok(match opt_usize(args, key)? {
+        Some(n) => Some(u32::try_from(n).map_err(|_| {
+            TauError::e(
+                ErrorCode::InvalidPathReference,
+                format!("`{key}` is too large."),
+            )
+        })?),
+        None => None,
+    })
+}
+
 fn opt_usize(args: &Value, key: &str) -> Result<Option<usize>, TauError> {
     let Some(val) = args.get(key) else {
         return Ok(None);
@@ -690,7 +702,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_quartus_fit_config",
-            "Read, update, or probe the saved SSH Linux VM (e.g. UTM) configuration used for remote Quartus fits (host, port, identity_file, remote_base_dir, quartus_bin_dir, lock_file, jobs_dir).",
+            "Read, update, or probe the saved SSH Linux VM (e.g. UTM) configuration used for remote Quartus fits (host, port, identity_file, remote_base_dir, quartus_bin_dir, lock_file, jobs_dir) and its concurrency limits (max_concurrent, mem_per_fit_mb, mem_reserve_mb, cores_per_fit). Fits run in parallel up to the limit, which is sized from the VM's cores and memory unless fixed.",
             json!({
                 "type": "object",
                 "properties": {
@@ -702,6 +714,10 @@ pub fn list_tools() -> Vec<Value> {
                     "lock_file": { "type": "string", "description": "Shared VM flock lock path (default /tmp/apdt-quartus-fit.lock)." },
                     "jobs_dir": { "type": "string", "description": "Remote detached job state directory (default /tmp/apdt-quartus-jobs)." },
                     "sync_excludes": { "type": "array", "items": { "type": "string" } },
+                    "max_concurrent": { "type": "integer", "minimum": 0, "maximum": 16, "description": "Fixed cap on fits running at once on the VM. 0 clears it so the limit is sized from the VM's cores and memory (default)." },
+                    "mem_per_fit_mb": { "type": "integer", "minimum": 0, "description": "Estimated peak memory of one fit in MB (default 6144); a new fit starts only if this much plus the reserve is still free after the running fits reach their share. 0 restores the default." },
+                    "mem_reserve_mb": { "type": "integer", "minimum": 0, "description": "Memory kept free for the system in MB (default: the larger of 1 GB and 10% of RAM). 0 restores the default." },
+                    "cores_per_fit": { "type": "integer", "minimum": 0, "description": "Cores one fit is assumed to use when sizing the automatic limit (default 2). 0 restores the default." },
                     "clear": { "type": "boolean", "description": "Delete saved VM configuration." },
                     "test": { "type": "boolean", "description": "Run a fast non-blocking SSH probe to verify flock, rsync, and quartus_sh availability." }
                 }
@@ -1786,6 +1802,10 @@ fn call_tool_inner(
                 sync_excludes: args
                     .get("sync_excludes")
                     .map(|_| str_vec(args, "sync_excludes")),
+                max_concurrent: opt_u32(args, "max_concurrent")?,
+                mem_per_fit_mb: opt_u32(args, "mem_per_fit_mb")?,
+                mem_reserve_mb: opt_u32(args, "mem_reserve_mb")?,
+                cores_per_fit: opt_u32(args, "cores_per_fit")?,
                 clear: opt_bool(args, "clear").unwrap_or(false),
                 test: opt_bool(args, "test").unwrap_or(false),
             };

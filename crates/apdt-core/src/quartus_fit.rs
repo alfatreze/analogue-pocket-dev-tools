@@ -3,6 +3,9 @@
 
 use crate::{
     ErrorCode, TauError, github_oauth,
+    quartus_capacity::{
+        CapacityPolicy, CapacityStatus, HARD_MAX_CONCURRENT, capacity_probe, parse_capacity,
+    },
     quartus_report::{
         self, QuartusCompareInput, QuartusCompareSummary, QuartusReportInput, QuartusReportSummary,
     },
@@ -52,6 +55,26 @@ pub struct QuartusVmConfig {
     pub lock_file: Option<String>,
     pub jobs_dir: Option<String>,
     pub sync_excludes: Vec<String>,
+    /// Fixed cap on concurrent fits; unset sizes it from the VM's cores and memory.
+    pub max_concurrent: Option<u32>,
+    /// Estimated peak memory of one fit, in MB (default 6144).
+    pub mem_per_fit_mb: Option<u32>,
+    /// Memory kept free for the system, in MB (default: the larger of 1 GB and 10% of RAM).
+    pub mem_reserve_mb: Option<u32>,
+    /// Cores one fit is assumed to use when sizing the automatic cap (default 2).
+    pub cores_per_fit: Option<u32>,
+}
+
+impl QuartusVmConfig {
+    /// The concurrency limits to hand to the VM with each submitted job.
+    pub fn capacity_policy(&self) -> CapacityPolicy {
+        CapacityPolicy {
+            max_concurrent: self.max_concurrent,
+            mem_per_fit_mb: self.mem_per_fit_mb,
+            mem_reserve_mb: self.mem_reserve_mb,
+            cores_per_fit: self.cores_per_fit,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -774,6 +797,23 @@ pub fn vm_config_path(cfg_dir: &Path) -> PathBuf {
     cfg_dir.join(VM_CONFIG_FILE)
 }
 
+const MAX_MEM_SETTING_MB: u32 = 4_194_304;
+
+/// Validates one concurrency setting. `0` means "unset" (automatic or default); anything else
+/// must lie in `min..=max`.
+fn limit_setting(n: u32, min: u32, max: u32, name: &str) -> Result<Option<u32>, TauError> {
+    if n == 0 {
+        return Ok(None);
+    }
+    if n < min || n > max {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("{name} must be between {min} and {max} (or 0 to reset), got {n}."),
+        ));
+    }
+    Ok(Some(n))
+}
+
 pub fn read_vm_config(cfg_dir: &Path) -> Result<QuartusVmConfig, TauError> {
     let path = vm_config_path(cfg_dir);
     match fs::read_to_string(&path) {
@@ -857,6 +897,14 @@ pub struct VmConfigInput {
     pub lock_file: Option<String>,
     pub jobs_dir: Option<String>,
     pub sync_excludes: Option<Vec<String>>,
+    /// `0` clears the cap (automatic sizing).
+    pub max_concurrent: Option<u32>,
+    /// `0` restores the default estimate.
+    pub mem_per_fit_mb: Option<u32>,
+    /// `0` restores the default reserve.
+    pub mem_reserve_mb: Option<u32>,
+    /// `0` restores the default.
+    pub cores_per_fit: Option<u32>,
     pub clear: bool,
     pub test: bool,
 }
@@ -1015,6 +1063,22 @@ pub fn configure_vm<T: SshTransport>(
     }
     if let Some(ref ex) = input.sync_excludes {
         cfg.sync_excludes = ex.clone();
+        dirty = true;
+    }
+    if let Some(n) = input.max_concurrent {
+        cfg.max_concurrent = limit_setting(n, 1, HARD_MAX_CONCURRENT, "max_concurrent")?;
+        dirty = true;
+    }
+    if let Some(n) = input.mem_per_fit_mb {
+        cfg.mem_per_fit_mb = limit_setting(n, 256, MAX_MEM_SETTING_MB, "mem_per_fit_mb")?;
+        dirty = true;
+    }
+    if let Some(n) = input.mem_reserve_mb {
+        cfg.mem_reserve_mb = limit_setting(n, 256, MAX_MEM_SETTING_MB, "mem_reserve_mb")?;
+        dirty = true;
+    }
+    if let Some(n) = input.cores_per_fit {
+        cfg.cores_per_fit = limit_setting(n, 1, 64, "cores_per_fit")?;
         dirty = true;
     }
 
@@ -1784,6 +1848,7 @@ pub fn render_run_script_with_meta(
         sanitize_snippet,
         qsf_prep,
         compile_cmd,
+        &CapacityPolicy::default(),
     )
 }
 
@@ -1807,6 +1872,7 @@ pub fn render_run_script_full(
     sanitize_snippet: &str,
     qsf_prep: &str,
     compile_cmd: &str,
+    policy: &CapacityPolicy,
 ) -> String {
     let qpath = build_quartus_path_snippet(quartus_bin_dir);
     let prep_block = if sanitize_snippet.trim().is_empty() && qsf_prep.trim().is_empty() {
@@ -1817,7 +1883,7 @@ pub fn render_run_script_full(
              :\n\
              {sanitize_snippet}\n\
              {qsf_prep}\n\
-             ) >> \"$JOB_DIR/fit.log\" 2>&1 || {{ EC=$?; OWNED_LOCK=0; rm -f \"$HOLDER_FILE\"; printf '%s\\n' \"$EC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"; FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ); write_meta failed; exit \"$EC\"; }}\n"
+             ) >> \"$JOB_DIR/fit.log\" 2>&1 || {{ EC=$?; rm -f \"$MY_SLOT\"; printf '%s\\n' \"$EC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"; FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ); write_meta failed; exit \"$EC\"; }}\n"
         )
     };
 
@@ -1830,17 +1896,20 @@ pub fn render_run_script_full(
          PROJECT_SUBDIR={qsubdir}\n\
          LOCK_FILE={qlock}\n\
          HOLDER_FILE={qholder}\n\
+         {policy_assign}\
+         MY_SLOT=''\n\
+         MY_TICKET=''\n\
          LABEL={qlabel}\n\
          AGENT={qagent}\n\
          PROJECT_NAME={qpname}\n\
          GIT_BRANCH={qbranch}\n\
          REQ_JSON={qreq}\n\
-         OWNED_LOCK=0\n\
          FINAL_WRITTEN=0\n\
          FAIL_REASON=''\n\
          on_exit() {{\n\
            RC=$?\n\
-           if [ \"$OWNED_LOCK\" = \"1\" ]; then rm -f \"$HOLDER_FILE\"; fi\n\
+           if [ -n \"$MY_SLOT\" ]; then rm -f \"$MY_SLOT\"; fi\n\
+           if [ -n \"$MY_TICKET\" ]; then rm -f \"$MY_TICKET\"; fi\n\
            stop_waiter\n\
            if [ \"$FINAL_WRITTEN\" != \"1\" ] && [ -d \"$JOB_DIR\" ]; then\n\
              FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
@@ -1879,17 +1948,17 @@ pub fn render_run_script_full(
          EOF\n\
            mv \"$JOB_DIR/meta.env.tmp\" \"$JOB_DIR/meta.env\"\n\
          }}\n\
+         {capacity_helpers}\
          {events_helpers}\n\
          mkdir -p \"$JOB_DIR\" \"$REMOTE_DIR\"\n\
+         BUILD_DIR=\"$REMOTE_DIR\"\n\
+         if [ -n \"$PROJECT_SUBDIR\" ]; then BUILD_DIR=\"$REMOTE_DIR/$PROJECT_SUBDIR\"; fi\n\
+         TICKET_NAME=$(printf '%012d-%s' \"$QUEUED_EPOCH\" \"$JOB_ID\")\n\
+         cap_write_policy\n\
          write_meta queued\n\
          log_queued\n\
          start_waiter\n\
-         exec 9>>\"$LOCK_FILE\"\n\
-         flock -x 9\n\
-         while ps -eo args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} >/dev/null 2>&1; do\n\
-           if [ -f \"$JOB_DIR/canceled\" ]; then break; fi\n\
-           sleep 5\n\
-         done\n\
+         admit_wait\n\
          stop_waiter\n\
          if [ -f \"$JOB_DIR/canceled\" ]; then\n\
            FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
@@ -1898,8 +1967,6 @@ pub fn render_run_script_full(
          fi\n\
          STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
          log_started\n\
-         OWNED_LOCK=1\n\
-         echo \"$JOB_ID $LABEL $STARTED_AT $$\" > \"$HOLDER_FILE\"\n\
          write_meta running\n\
          {qpath}\n\
          cd \"$REMOTE_DIR\" || exit 1\n\
@@ -1911,8 +1978,7 @@ pub fn render_run_script_full(
          echo \"$CPID\" > \"$JOB_DIR/child.pid\"\n\
          wait \"$CPID\"\n\
          EC=$?\n\
-         OWNED_LOCK=0\n\
-         rm -f \"$JOB_DIR/child.pid\" \"$HOLDER_FILE\"\n\
+         rm -f \"$JOB_DIR/child.pid\" \"$MY_SLOT\"\n\
          printf '%s\\n' \"$EC\" > \"$JOB_DIR/exit_code.tmp\" && mv \"$JOB_DIR/exit_code.tmp\" \"$JOB_DIR/exit_code\"\n\
          FINISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)\n\
          if [ -f \"$JOB_DIR/canceled\" ]; then\n\
@@ -1934,6 +2000,8 @@ pub fn render_run_script_full(
         qbranch = shell_quote(&sanitize_meta_val(git_branch.unwrap_or(""))),
         qreq = shell_quote(&requested_json.unwrap_or("").replace(['\n', '\r'], " ")),
         events_helpers = RUN_SH_EVENT_HELPERS.replace("__QRE__", QUARTUS_PROC_REGEX),
+        capacity_helpers = crate::quartus_capacity::run_sh_capacity(),
+        policy_assign = policy.shell_assignments(),
     )
 }
 
@@ -1947,8 +2015,7 @@ LAST_WAIT_SIG=''
 json_safe() { printf '%s' "$1" | tr -cd 'A-Za-z0-9._:/ -'; }
 log_event() { printf '%s\n' "$1" >> "$JOB_DIR/events.ndjson" 2>/dev/null || true; }
 log_queued() {
-  QB=''
-  if [ -s "$HOLDER_FILE" ]; then QB=$(awk 'NR==1{print $1}' "$HOLDER_FILE" 2>/dev/null); fi
+  QB=$(cap_holder_line | awk '{print $1}')
   log_event "{\"kind\":\"queued\",\"ts\":\"$QUEUED_AT\",\"queued_behind\":\"$(json_safe "$QB")\"}"
 }
 log_started() {
@@ -1965,7 +2032,15 @@ log_finished() {
 }
 write_waiting() {
   WH_JOB=''; WH_LABEL=''; WH_STARTED=''; WH_AGENT=''; WH_PROJECT=''
-  if [ -s "$HOLDER_FILE" ]; then read -r WH_JOB WH_LABEL WH_STARTED _ < "$HOLDER_FILE" || true; fi
+  WH_LINE=$(cap_holder_line)
+  if [ -n "$WH_LINE" ]; then read -r WH_JOB WH_LABEL WH_STARTED _ <<WHEOF
+$WH_LINE
+WHEOF
+  fi
+  cap_measure
+  WH_AHEAD=$(LC_ALL=C ls -1 "$CAP_QUEUE" 2>/dev/null | awk -v me="$TICKET_NAME" '$0<me' | wc -l | tr -d ' ')
+  if [ "${WH_AHEAD:-0}" -gt 0 ]; then WH_REASON="$WH_AHEAD more in line ahead of this fit"; else WH_REASON=$CAP_REASON; fi
+  WH_REASON=$(json_safe "$WH_REASON")
   if [ "$WH_JOB" = "$JOB_ID" ]; then WH_JOB=''; WH_LABEL=''; WH_STARTED=''; fi
   if [ -n "$WH_JOB" ] && [ -f "$JOBS_ROOT/$WH_JOB/meta.env" ]; then
     WH_AGENT=$(awk -F= '/^AGENT=/{print $2; exit}' "$JOBS_ROOT/$WH_JOB/meta.env" 2>/dev/null)
@@ -1981,13 +2056,14 @@ write_waiting() {
   {
     printf 'HOLDER_JOB=%s\nHOLDER_LABEL=%s\nHOLDER_STARTED=%s\nHOLDER_AGENT=%s\nHOLDER_PROJECT=%s\n' "$WH_JOB" "$WH_LABEL" "$WH_STARTED" "$WH_AGENT" "$WH_PROJECT"
     printf '%s\n' "$WH_EXT" | awk 'NF{print "EXT=" $0}'
+    printf 'REASON=%s\nRUNNING=%s\nMAX=%s\n' "$WH_REASON" "$CAP_RUNNING" "$CAP_MAX"
     printf 'UPDATED=%s\n' "$WH_NOW"
   } > "$JOB_DIR/waiting_on.tmp" 2>/dev/null && mv "$JOB_DIR/waiting_on.tmp" "$JOB_DIR/waiting_on"
   SIG="$WH_JOB|$(printf '%s\n' "$WH_EXT" | awk -F'|' 'NF>=3{printf "%s:%s,", $1, $2}')"
   if [ "$SIG" != "$LAST_WAIT_SIG" ] && [ "$SIG" != "|" ]; then
     LAST_WAIT_SIG=$SIG
     EXTJ=$(printf '%s\n' "$WH_EXT" | awk -F'|' 'NF>=3{printf "%s{\"name\":\"%s\",\"pid\":%s,\"elapsed\":\"%s\",\"project\":\"%s\"}", (c++?",":""), $1, $2, $3, $4}')
-    log_event "{\"kind\":\"waiting_on\",\"ts\":\"$WH_NOW\",\"holder_job_id\":\"$WH_JOB\",\"holder_label\":\"$WH_LABEL\",\"holder_agent\":\"$WH_AGENT\",\"holder_project\":\"$WH_PROJECT\",\"external_procs\":[$EXTJ]}"
+    log_event "{\"kind\":\"waiting_on\",\"ts\":\"$WH_NOW\",\"holder_job_id\":\"$WH_JOB\",\"holder_label\":\"$WH_LABEL\",\"holder_agent\":\"$WH_AGENT\",\"holder_project\":\"$WH_PROJECT\",\"reason\":\"$WH_REASON\",\"running\":$CAP_RUNNING,\"max_concurrent\":$CAP_MAX,\"external_procs\":[$EXTJ]}"
   fi
 }
 start_waiter() {
@@ -2294,16 +2370,12 @@ pub fn start_fit<T: SshTransport>(
     {
         let busy_script = format!(
             "echo '---APDT_LOCK_START---'\n\
-             if command -v flock >/dev/null 2>&1; then\n\
-               if flock -n {qlock} -c true 2>/dev/null; then echo 'LOCK_BUSY=0'; else echo 'LOCK_BUSY=1'; fi\n\
-             else echo 'LOCK_BUSY=0'; fi\n\
-             if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
+             {capacity_probe}\
              echo '---APDT_LOCK_END---'\n\
              echo '---APDT_PROCS_START---'\n\
              ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} || true\n\
              echo '---APDT_PROCS_END---'\n",
-            qlock = shell_quote(&lock_file),
-            qholder = shell_quote(&holder_file),
+            capacity_probe = capacity_probe(&shell_quote(&lock_file)),
         );
         let probe = transport.run_ssh(&conn, &busy_script)?;
         if probe.status != 0 {
@@ -2321,16 +2393,22 @@ pub fn start_fit<T: SshTransport>(
             .into_iter()
             .filter(|s| !s.trim().is_empty() && !s.contains("<defunct>"))
             .collect();
-        if lock_busy || !procs.is_empty() {
+        // Busy means a new fit could not start right now (no free slot or not enough memory);
+        // other fits already running do not make the VM busy while there is capacity left.
+        if lock_busy {
             vm_busy = true;
-            let lock_desc = if lock_busy {
-                Some(match lock_holder {
-                    Some(h) => format!("flock held by '{h}'"),
-                    None => "flock held by another queued fit".into(),
-                })
-            } else {
-                None
-            };
+            let capacity = parse_capacity(&lock_kv);
+            let lock_desc = Some(
+                match (
+                    capacity.as_ref().and_then(|c| c.reason.clone()),
+                    lock_holder,
+                ) {
+                    (Some(reason), Some(h)) => format!("{reason}; oldest running fit '{h}'"),
+                    (Some(reason), None) => reason,
+                    (None, Some(h)) => format!("a fit is running ('{h}')"),
+                    (None, None) => "no free fit slot".into(),
+                },
+            );
             if let Some(ref desc) = lock_desc {
                 queued_behind.push(desc.clone());
             }
@@ -2501,6 +2579,7 @@ pub fn start_fit<T: SshTransport>(
         &sanitize_snippet,
         &prep_script,
         &compile_cmd,
+        &cfg.capacity_policy(),
     );
 
     let launcher = format!(
@@ -2882,6 +2961,13 @@ pub struct FitStatusResult {
     pub vm_busy: bool,
     pub lock_busy: bool,
     pub lock_holder: Option<String>,
+    /// What the VM could take on now (running vs. allowed fits, free memory). Absent when the VM
+    /// did not report it.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub capacity: Option<CapacityStatus>,
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Vec::is_empty")
@@ -4069,7 +4155,6 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
     cancel: bool,
     extras: &str,
 ) -> Result<(FitStatusResult, String), TauError> {
-    let holder_file = format!("{lock_file}.holder");
     let job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
     let cancel_snippet = if cancel {
         format!(
@@ -4087,10 +4172,7 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
     let script = format!(
         "{cancel_snippet}\
          echo '---APDT_LOCK_START---'\n\
-         if command -v flock >/dev/null 2>&1; then\n\
-           if flock -n {qlock} -c true 2>/dev/null; then echo 'LOCK_BUSY=0'; else echo 'LOCK_BUSY=1'; fi\n\
-         else echo 'LOCK_BUSY=0'; fi\n\
-         if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
+         {capacity_probe}\
          echo '---APDT_LOCK_END---'\n\
          echo '---APDT_PROCS_START---'\n\
          ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} || true\n\
@@ -4111,8 +4193,7 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
          if [ -f {qlog} ]; then grep -E '^APDT_ITEMS? ' {qlog} 2>/dev/null | tail -n 2000; fi\n\
          echo '---APDT_ITEMS_END---'\n\
          {extras}",
-        qlock = shell_quote(lock_file),
-        qholder = shell_quote(&holder_file),
+        capacity_probe = capacity_probe(&shell_quote(lock_file)),
         qmeta = shell_quote(&format!("{job_dir}/meta.env")),
         qec = shell_quote(&format!("{job_dir}/exit_code")),
         qcan = shell_quote(&format!("{job_dir}/canceled")),
@@ -4137,6 +4218,7 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
     let lock_kv = parse_env_kv(&lock_refs);
     let lock_busy = lock_kv.get("LOCK_BUSY").is_some_and(|v| v == "1");
     let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
+    let capacity = parse_capacity(&lock_kv);
     let external_quartus_procs: Vec<String> = extract_section(&out.stdout, "PROCS")
         .into_iter()
         .filter(|s| !s.trim().is_empty() && !s.contains("<defunct>"))
@@ -4185,6 +4267,7 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
         vm_busy,
         lock_busy,
         lock_holder,
+        capacity,
         external_quartus_procs,
         active_processes: Vec::new(),
         active_fits: Vec::new(),
@@ -4232,7 +4315,6 @@ pub fn check_status<T: SshTransport>(
         "jobs_dir",
     )?;
     let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
-    let holder_file = format!("{lock_file}.holder");
     let tail_n = input
         .tail_lines
         .unwrap_or(DEFAULT_TAIL_LINES)
@@ -4311,10 +4393,7 @@ pub fn check_status<T: SshTransport>(
     // List recent jobs, lock state, active process owners, phase telemetry & VM resources when no job_id is given.
     let list_script = format!(
         "echo '---APDT_LOCK_START---'\n\
-         if command -v flock >/dev/null 2>&1; then\n\
-           if flock -n {qlock} -c true 2>/dev/null; then echo 'LOCK_BUSY=0'; else echo 'LOCK_BUSY=1'; fi\n\
-         else echo 'LOCK_BUSY=0'; fi\n\
-         if [ -f {qholder} ]; then printf 'HOLDER=%s\\n' \"$(cat {qholder} 2>/dev/null)\"; fi\n\
+         {capacity_probe}\
          echo '---APDT_LOCK_END---'\n\
          echo '---APDT_PROCS_START---'\n\
          ps -eo pid=,args= 2>/dev/null | grep -E '{QUARTUS_PROC_REGEX}' | {DEFUNCT_FILTER} || true\n\
@@ -4434,8 +4513,7 @@ pub fn check_status<T: SshTransport>(
            du -sk \"$JOBS_DIR_P\" 2>/dev/null\n\
          fi\n\
          echo '---APDT_FOLDERS_END---'\n",
-        qlock = shell_quote(&lock_file),
-        qholder = shell_quote(&holder_file),
+        capacity_probe = capacity_probe(&shell_quote(&lock_file)),
         qjobs = shell_quote(&jobs_dir),
         qbase = shell_path_expr(&remote_base),
         qjobs_expr = shell_path_expr(&jobs_dir),
@@ -4458,6 +4536,7 @@ pub fn check_status<T: SshTransport>(
     let lock_kv = parse_env_kv(&lock_refs);
     let lock_busy = lock_kv.get("LOCK_BUSY").is_some_and(|v| v == "1");
     let lock_holder = lock_kv.get("HOLDER").filter(|s| !s.is_empty()).cloned();
+    let capacity = parse_capacity(&lock_kv);
     let external_quartus_procs: Vec<String> = extract_section(&out.stdout, "PROCS")
         .into_iter()
         .filter(|s| !s.trim().is_empty() && !s.contains("<defunct>"))
@@ -4537,6 +4616,7 @@ pub fn check_status<T: SshTransport>(
         vm_busy,
         lock_busy,
         lock_holder,
+        capacity,
         external_quartus_procs,
         active_processes,
         active_fits,

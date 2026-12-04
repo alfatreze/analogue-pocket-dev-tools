@@ -18,6 +18,11 @@
   let configPath = '';
   let syncExcludes: string[] = [];
   let jobsDir: string | null = null;
+  // Concurrency limits: blank means automatic (sized from the VM's cores and memory) or the default.
+  let maxConcurrent = '';
+  let memPerFit = '';
+  let memReserveMb: number | null = null;
+  let coresPerFit: number | null = null;
 
   let probe: VmProbeResult | null = null;
   let vmStatus: FitStatusResult | null = null;
@@ -35,6 +40,10 @@
     lockFile = res.config.lock_file ?? '';
     jobsDir = res.config.jobs_dir ?? null;
     syncExcludes = res.config.sync_excludes ?? [];
+    maxConcurrent = res.config.max_concurrent ? String(res.config.max_concurrent) : '';
+    memPerFit = res.config.mem_per_fit_mb ? String(res.config.mem_per_fit_mb) : '';
+    memReserveMb = res.config.mem_reserve_mb ?? null;
+    coresPerFit = res.config.cores_per_fit ?? null;
     if (res.probe !== undefined) probe = res.probe ?? null;
     onConfiguredChange(Boolean(host.trim()));
   }
@@ -73,6 +82,16 @@
       error = 'SSH Port must be between 1 and 65535.';
       return;
     }
+    const parsedMax = maxConcurrent.trim() ? Number(maxConcurrent.trim()) : null;
+    if (parsedMax !== null && (!Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 16)) {
+      error = 'Max concurrent fits must be a whole number from 1 to 16, or blank for automatic.';
+      return;
+    }
+    const parsedMem = memPerFit.trim() ? Number(memPerFit.trim()) : null;
+    if (parsedMem !== null && (!Number.isInteger(parsedMem) || parsedMem < 256)) {
+      error = 'Memory per fit must be a whole number of MB (256 or more), or blank for the default.';
+      return;
+    }
     busy = true;
     error = '';
     note = '';
@@ -87,6 +106,10 @@
           lock_file: lockFile.trim() || null,
           jobs_dir: jobsDir,
           sync_excludes: syncExcludes,
+          max_concurrent: parsedMax,
+          mem_per_fit_mb: parsedMem,
+          mem_reserve_mb: memReserveMb,
+          cores_per_fit: coresPerFit,
         },
         test: testAfterSave,
         clear: false,
@@ -141,6 +164,10 @@
           lock_file: null,
           jobs_dir: null,
           sync_excludes: [],
+          max_concurrent: null,
+          mem_per_fit_mb: null,
+          mem_reserve_mb: null,
+          cores_per_fit: null,
         },
         clear: true,
         test: false,
@@ -293,7 +320,38 @@
         placeholder="/tmp/apdt-quartus-fit.lock"
         aria-describedby="qvm-lock-hint"
       />
-      <span id="qvm-lock-hint" class="field-hint">Coordinates <code>flock</code> queueing alongside any external Quartus jobs running on the VM.</span>
+      <span id="qvm-lock-hint" class="field-hint">Coordinates fit slots and the queue alongside any external Quartus jobs running on the VM.</span>
+    </div>
+
+    <div class="qvm-cols-2">
+      <div class="qvm-field">
+        <label for="qvm-maxconc">Max Concurrent Fits <span class="qvm-opt">Optional</span></label>
+        <input
+          id="qvm-maxconc"
+          name="max_concurrent"
+          inputmode="numeric"
+          bind:value={maxConcurrent}
+          placeholder="Auto"
+          aria-describedby="qvm-maxconc-hint"
+        />
+        <span id="qvm-maxconc-hint" class="field-hint">
+          Blank sizes it from the VM's cores and memory{vmStatus?.capacity
+            ? ` (currently ${vmStatus.capacity.auto_max_concurrent})`
+            : ''}. Other users' fits count too.
+        </span>
+      </div>
+      <div class="qvm-field">
+        <label for="qvm-memfit">Memory Per Fit (MB) <span class="qvm-opt">Optional</span></label>
+        <input
+          id="qvm-memfit"
+          name="mem_per_fit_mb"
+          inputmode="numeric"
+          bind:value={memPerFit}
+          placeholder="6144"
+          aria-describedby="qvm-memfit-hint"
+        />
+        <span id="qvm-memfit-hint" class="field-hint">A new fit starts only if this much memory, plus a safety reserve, is still free.</span>
+      </div>
     </div>
   </fieldset>
 

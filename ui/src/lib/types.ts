@@ -941,6 +941,31 @@ export type QuartusVmConfig = {
   lock_file: string | null;
   jobs_dir: string | null;
   sync_excludes: string[];
+  /** Fixed cap on concurrent fits; null sizes it from the VM's cores and memory. */
+  max_concurrent?: number | null;
+  /** Estimated peak memory of one fit in MB (default 6144). */
+  mem_per_fit_mb?: number | null;
+  mem_reserve_mb?: number | null;
+  cores_per_fit?: number | null;
+};
+
+/** What the VM could take on now: fits running vs allowed, free memory and the next fit's outlook. */
+export type CapacityStatus = {
+  max_concurrent: number;
+  auto_max_concurrent: number;
+  max_is_configured: boolean;
+  running: number;
+  running_own: number;
+  running_external: number;
+  queued: number;
+  cpu_cores: number;
+  mem_total_mb: number | null;
+  mem_available_mb: number | null;
+  mem_per_fit_mb: number;
+  mem_reserve_mb: number;
+  mem_committed_mb: number;
+  can_start: boolean;
+  reason: string | null;
 };
 
 export type VmProbeResult = {
@@ -1062,6 +1087,7 @@ export type FitStatusResult = {
   vm_busy: boolean;
   lock_busy: boolean;
   lock_holder: string | null;
+  capacity?: CapacityStatus | null;
   external_quartus_procs?: string[];
   active_processes?: VmProcessInfo[];
   active_fits?: ActiveFitSummary[];

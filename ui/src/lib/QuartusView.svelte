@@ -300,6 +300,18 @@
     return `${fit.source}:${fit.owner}:${fit.project ?? fit.label ?? idx}`;
   }
 
+  /** One unique key per fit. Several external fits of the same project and owner would otherwise
+   * share a key, and a keyed list with duplicate keys breaks the render (the page then freezes). */
+  function uniqueFitKeys(fits: ActiveFitSummary[]): string[] {
+    const seen = new Map<string, number>();
+    return fits.map((fit, i) => {
+      const base = fitKey(fit, i);
+      const n = seen.get(base) ?? 0;
+      seen.set(base, n + 1);
+      return n === 0 ? base : `${base}~${n}`;
+    });
+  }
+
   function openAddDetail(key: string) {
     addingDetailForFit = { ...addingDetailForFit, [key]: true };
   }
@@ -620,6 +632,8 @@
   $: activeFits = status?.active_fits?.length
     ? status.active_fits
     : deriveActiveFitsFallback(procs, status?.recent_jobs);
+  $: fitKeys = uniqueFitKeys(activeFits);
+  $: capacity = status?.capacity ?? null;
   $: externalProcs = procs.filter((p) => p.source !== 'apdt');
   $: apdtProcs = procs.filter((p) => p.source === 'apdt');
   $: recentJobs = status?.recent_jobs ?? [];
@@ -868,8 +882,8 @@
             <Badge tone={sshError ? 'danger' : status?.vm_busy ? 'info' : 'accent'}>
               {sshError ? 'SSH Unreachable' : status?.vm_busy ? 'VM Busy' : 'VM Idle'}
             </Badge>
-            <Badge tone={status?.lock_busy ? 'info' : 'neutral'}>
-              {status?.lock_busy ? 'flock Held' : 'Lock Free'}
+            <Badge tone={status?.lock_busy ? 'warn' : 'neutral'}>
+              {status?.lock_busy ? 'At capacity' : 'Slot free'}
             </Badge>
             {#if status?.lock_holder}
               <code class="qv-holder" title={status.lock_holder}>{status.lock_holder}</code>
@@ -994,6 +1008,13 @@
                 <Badge tone={activeFits.length ? 'info' : 'neutral'}>
                   {activeFits.length} {activeFits.length === 1 ? 'active fit' : 'active fits'}
                 </Badge>
+                {#if capacity}
+                  <span id="qv-capacity-badge">
+                    <Badge tone={capacity.can_start ? 'accent' : 'warn'}>
+                      {capacity.running}/{capacity.max_concurrent} fit slots
+                    </Badge>
+                  </span>
+                {/if}
                 {#if procs.length > 0}
                   <Badge tone="neutral">
                     {procs.length} {procs.length === 1 ? 'process' : 'processes'}
@@ -1002,14 +1023,29 @@
               </div>
             </div>
 
+            {#if capacity}
+              <p class="qv-capacity" id="qv-capacity-note">
+                Up to {capacity.max_concurrent} fits run at once ({capacity.max_is_configured
+                  ? 'your limit'
+                  : `sized from the VM's ${capacity.cpu_cores} cores and memory`}).
+                {#if capacity.mem_available_mb != null}{(capacity.mem_available_mb / 1024).toFixed(1)} GB RAM free.{/if}
+                {#if capacity.can_start}
+                  Another fit would start right away.
+                {:else if capacity.reason}
+                  The next fit waits: {capacity.reason}.
+                {/if}
+                {#if capacity.queued > 0}{capacity.queued} queued.{/if}
+              </p>
+            {/if}
+
             {#if activeFits.length === 0}
               <div class="qv-card">
                 <p class="qv-empty-note">No Quartus processes are currently compiling on the VM.</p>
               </div>
             {:else}
               <div class="qv-fits-list">
-                {#each activeFits as fit, fitIdx (fitKey(fit, fitIdx))}
-                  {@const fKey = fitKey(fit, fitIdx)}
+                {#each activeFits as fit, fitIdx (fitKeys[fitIdx])}
+                  {@const fKey = fitKeys[fitIdx]}
                   {@const fitProcs = procsForFit(fit, procs)}
                   {@const segs = phaseTimelineSegments(fit.phases)}
                   {@const peakMem = peakFitMemoryLabel(fit.phases)}
@@ -1694,6 +1730,7 @@
 
   .qv-card h2 { margin: 0; font-size: 14px; font-weight: 700; color: var(--text-strong); }
   .qv-sub { margin: 2px 0 0; font-size: 12.5px; color: var(--text-muted); }
+  .qv-capacity { margin: 0; font-size: 13px; color: var(--text-muted); }
   .qv-empty-note { margin: 0; font-size: 13px; color: var(--text-muted); padding: 6px 0 2px; }
 
   /* Active Fits Section (no outer wrapper box) */

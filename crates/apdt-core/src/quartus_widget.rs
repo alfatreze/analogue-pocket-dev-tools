@@ -178,7 +178,12 @@ pub fn build_snapshot(cfg_dir: &Path, res: &FitStatusResult, now: i64) -> Widget
                     .unwrap_or_else(|| j.job_id.clone()),
                 state: "queued".into(),
                 eta_secs: eta.map(|e| e.remaining_secs),
-                waiting_on: res.lock_holder.clone().filter(|s| !s.is_empty()),
+                waiting_on: res
+                    .capacity
+                    .as_ref()
+                    .and_then(|c| c.reason.clone())
+                    .or_else(|| res.lock_holder.clone())
+                    .filter(|s| !s.is_empty()),
                 ..WidgetJob::default()
             }
         })

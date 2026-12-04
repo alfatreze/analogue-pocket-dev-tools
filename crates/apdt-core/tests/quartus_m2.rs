@@ -1192,10 +1192,13 @@ mod run_sh {
             let sh = self.root.path().join("run.sh");
             fs::write(&sh, script).unwrap();
             let mut c = Command::new("sh");
-            c.arg(&sh).env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", self.root.path().join("bin").display()),
-            );
+            // One core means one slot, so an external Quartus process fills it on any host.
+            c.arg(&sh)
+                .env(
+                    "PATH",
+                    format!("{}:/usr/bin:/bin", self.root.path().join("bin").display()),
+                )
+                .env("APDT_CAP_NPROC", "1");
             c
         }
         fn read(&self, f: &str) -> String {
@@ -1221,9 +1224,12 @@ mod run_sh {
     fn rendered_script_starts_the_waiter_before_taking_the_lock_fd() {
         let env = Env::new();
         let s = env.script(None, "true");
-        let waiter = s.find("start_waiter\n").expect("start_waiter call");
-        let lock_fd = s.find("exec 9>>").expect("lock fd");
-        assert!(waiter < lock_fd, "the updater must not inherit the lock fd");
+        let waiter = s.find("\nstart_waiter\n").expect("start_waiter call");
+        let admit = s.find("\nadmit_wait\n").expect("admit_wait call");
+        assert!(
+            waiter < admit,
+            "the updater must start before admit_wait opens the lock fd, or it would inherit it"
+        );
         assert!(s.contains("log_queued\n") && s.contains("log_started\n"));
         assert!(s.contains("log_finished \"$1\""));
         assert!(s.contains("stop_waiter\n"));

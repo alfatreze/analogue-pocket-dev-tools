@@ -412,6 +412,12 @@ const ok = (msg) => {
   await p.locator('.qv-metrics .qv-metric-card').first().waitFor({ state: 'visible' });
   assert.equal(await p.locator('.qv-metrics .qv-metric-card').count(), 3);
   await p.locator('.qv-fit-card').first().waitFor({ state: 'visible' });
+  // Two external fits of the same owner and project must both render (duplicate list keys froze the page).
+  assert.equal(await p.locator('.qv-fit-card').count(), 3, 'Expected three active fit cards');
+  // Concurrent fits: the page shows how many slots are used and whether another fit would start.
+  assert.match(await p.locator('#qv-capacity-badge').innerText(), /3\/4 fit slots/);
+  const capNote = await p.locator('#qv-capacity-note').innerText();
+  assert.ok(capNote.includes('Up to 4 fits run at once') && capNote.includes('14.0 GB RAM free') && capNote.includes('would start right away'), capNote);
   assert.ok((await p.locator('.qv-fit-card .qv-phase-box').count()) >= 4, 'Expected visual compile phase steps');
   assert.ok(
     (await p.locator('.qv-fit-card').first().innerText()).includes('Claude') &&

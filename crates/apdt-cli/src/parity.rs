@@ -1174,6 +1174,7 @@ apdt quartus-fit — Disconnect-proof SSH Quartus fit runner (shared VM queue)\n
 Subcommands:\n\
   config   [--host <user@vm>] [--port <n>] [--identity <key>] [--remote-base <dir>]\n\
            [--quartus-bin <dir>] [--lock-file <p>] [--jobs-dir <dir>] [--exclude <pat>]\n\
+           [--max-concurrent <n|auto>] [--mem-per-fit <MB>] [--mem-reserve <MB>] [--cores-per-fit <n>]\n\
            [--clear] [--test]\n\
   start    [--local-src <dir>] [--remote-dir <dir>]\n\
            (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>)\n\
@@ -1256,7 +1257,7 @@ excludes `clk` by default unless `--virtual-pins-except <port|none>` overrides i
 fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
     match sub {
         "config" => {
-            "usage: apdt quartus-fit config [--host <user@vm>] [--port <n>] [--identity <key>] [--remote-base <dir>] [--quartus-bin <dir>] [--lock-file <p>] [--jobs-dir <dir>] [--exclude <pat>] [--clear] [--test] [--json]"
+            "usage: apdt quartus-fit config [--host <user@vm>] [--port <n>] [--identity <key>] [--remote-base <dir>] [--quartus-bin <dir>] [--lock-file <p>] [--jobs-dir <dir>] [--exclude <pat>] [--max-concurrent <n|auto>] [--mem-per-fit <MB>] [--mem-reserve <MB>] [--cores-per-fit <n>] [--clear] [--test] [--json]"
         }
         "start" => QUARTUS_FIT_START_USAGE,
         "status" => {
@@ -1678,6 +1679,34 @@ fn format_pull_summary(res: &Value) -> String {
     msg
 }
 
+/// One line for the `capacity` object of a status result: fits running vs allowed, free memory and
+/// whether another fit would start now.
+fn capacity_line(c: &Value) -> Option<String> {
+    let max = c["max_concurrent"].as_u64()?;
+    let mut parts = vec![format!(
+        "{}/{max} fits running{}",
+        c["running"].as_u64().unwrap_or(0),
+        if c["max_is_configured"].as_bool().unwrap_or(false) {
+            " (configured limit)"
+        } else {
+            " (sized from the VM)"
+        }
+    )];
+    if let Some(avail) = c["mem_available_mb"].as_u64() {
+        parts.push(format!("{:.1} GB RAM free", avail as f64 / 1024.0));
+    }
+    let queued = c["queued"].as_u64().unwrap_or(0);
+    if queued > 0 {
+        parts.push(format!("{queued} queued"));
+    }
+    if c["can_start"].as_bool().unwrap_or(false) {
+        parts.push("room for another fit".into());
+    } else if let Some(r) = c["reason"].as_str() {
+        parts.push(format!("next fit waits: {r}"));
+    }
+    Some(parts.join(" · "))
+}
+
 pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
     let sub = args.first().map(String::as_str).unwrap_or("");
     let rest = if args.is_empty() { args } else { &args[1..] };
@@ -1709,6 +1738,26 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             if !excludes.is_empty() {
                 obj.insert("sync_excludes".into(), json!(excludes));
             }
+            // `auto` (or 0) clears the fixed cap so the VM's cores and memory size it again.
+            if let Some(raw) = value(rest, "--max-concurrent") {
+                let n = if raw.eq_ignore_ascii_case("auto") {
+                    0
+                } else {
+                    raw.parse::<u64>().map_err(|_| {
+                        format!("--max-concurrent expects a number or `auto`, got `{raw}`")
+                    })?
+                };
+                obj.insert("max_concurrent".into(), json!(n));
+            }
+            for (flag_name, key) in [
+                ("--mem-per-fit", "mem_per_fit_mb"),
+                ("--mem-reserve", "mem_reserve_mb"),
+                ("--cores-per-fit", "cores_per_fit"),
+            ] {
+                if let Some(n) = parse_opt_usize(rest, flag_name)? {
+                    obj.insert(key.into(), json!(n));
+                }
+            }
             if flag(rest, "--clear") {
                 obj.insert("clear".into(), json!(true));
             }
@@ -1734,6 +1783,10 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                         " · reachable={ok} · flock={flock} · rsync={rsync} · quartus_sh={qsh}"
                     ));
                 }
+                match res.pointer("/config/max_concurrent").and_then(Value::as_u64) {
+                    Some(n) => line.push_str(&format!(" · max_concurrent={n}")),
+                    None => line.push_str(" · max_concurrent=auto"),
+                }
                 line
             })
         }
@@ -1756,7 +1809,7 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                         .filter_map(Value::as_str)
                         .collect();
                     msg.push_str(&format!(
-                        "\nVM busy — queued behind: {}. Use --if-busy refuse to fail fast, or check apdt quartus-fit status.",
+                        "\nVM has no free fit slot — queued behind: {}. Use --if-busy refuse to fail fast, or check apdt quartus-fit status.",
                         behind.join("; ")
                     ));
                 }
@@ -1840,6 +1893,9 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                     );
                     if let Some(h) = res["lock_holder"].as_str() {
                         out.push_str(&format!(" · holder={h}"));
+                    }
+                    if let Some(line) = capacity_line(&res["capacity"]) {
+                        out.push_str(&format!("\n  capacity: {line}"));
                     }
                     if let Some(r) = res.get("resources").filter(|v| v.is_object()) {
                         let mut parts = Vec::new();
@@ -2006,7 +2062,7 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                         .filter_map(Value::as_str)
                         .collect();
                     eprintln!(
-                        "VM busy — queued behind: {}. Use --if-busy refuse to fail fast, or check apdt quartus-fit status.",
+                        "VM has no free fit slot — queued behind: {}. Use --if-busy refuse to fail fast, or check apdt quartus-fit status.",
                         behind.join("; ")
                     );
                 }

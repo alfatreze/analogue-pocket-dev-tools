@@ -449,6 +449,17 @@ pub fn quartus_vm_config_save(input: QuartusVmSaveArgs) -> Result<VmConfigResult
             _ => Ok(None),
         }
     };
+    // A blank field arrives as `null` (automatic or default); a value must be in range.
+    let clean_limit = |v: Option<u32>, min: u32, max: u32, what: &str| -> Result<Option<u32>, TauError> {
+        match v {
+            None | Some(0) => Ok(None),
+            Some(n) if (min..=max).contains(&n) => Ok(Some(n)),
+            Some(n) => Err(err(
+                ErrorCode::InvalidPathReference,
+                format!("{what} must be between {min} and {max}, got {n}."),
+            )),
+        }
+    };
     let host = match input.config.host {
         Some(ref h) if !h.trim().is_empty() => Some(quartus_fit::validate_ssh_host(h)?),
         _ => None,
@@ -467,6 +478,10 @@ pub fn quartus_vm_config_save(input: QuartusVmSaveArgs) -> Result<VmConfigResult
         } else {
             input.config.sync_excludes
         },
+        max_concurrent: clean_limit(input.config.max_concurrent, 1, 16, "max_concurrent")?,
+        mem_per_fit_mb: clean_limit(input.config.mem_per_fit_mb, 256, 4_194_304, "mem_per_fit_mb")?,
+        mem_reserve_mb: clean_limit(input.config.mem_reserve_mb, 256, 4_194_304, "mem_reserve_mb")?,
+        cores_per_fit: clean_limit(input.config.cores_per_fit, 1, 64, "cores_per_fit")?,
     };
     quartus_fit::write_vm_config(&cfg_dir, &cfg)?;
 

@@ -4114,7 +4114,8 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
     assert_eq!(started.state, "queued");
     assert_eq!(transport.uploads.borrow().len(), 1);
     let last_script = transport.scripts.borrow().last().unwrap().clone();
-    assert!(last_script.contains("flock -x 9"));
+    assert!(last_script.contains("flock -x -n 9"));
+    assert!(last_script.contains("admit_wait"));
     assert!(last_script.contains("nohup sh"));
     assert!(last_script.contains("quartus_sh --flow compile 'core.qpf' -c 'pocket'"));
 
@@ -4184,9 +4185,10 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
         Some("Slow 1100mV 85C Model")
     );
 
-    // 6. if_busy="refuse" rejects active external Quartus processes; queue mode waits; virtual_pins + top_entity inject QSF assignments
+    // 6. if_busy="refuse" rejects when the VM has no capacity left (here: the only fit slot is taken
+    // by an external Quartus process); queue mode waits; virtual_pins + top_entity inject QSF assignments
     *transport.next_ssh_stdout.borrow_mut() =
-        "---APDT_LOCK_START---\nLOCK_BUSY=0\n---APDT_LOCK_END---\n\
+        "---APDT_LOCK_START---\nLOCK_BUSY=1\nCAP_MAX=1\nCAP_RUNNING=1\nCAP_EXT=1\nCAP_CAN_START=0\nCAP_REASON=all 1 fit slots in use\n---APDT_LOCK_END---\n\
          ---APDT_PROCS_START---\n1234 quartus_fit gpu_int5\n---APDT_PROCS_END---\n"
             .into();
     let refused = start_fit(
@@ -4244,7 +4246,7 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
     assert!(vpin_script.contains("VERILOG_FILE \"rtl/top.v\""));
     assert!(vpin_script.contains("SDC_FILE \"rtl/timing.sdc\""));
     assert!(vpin_script.contains("__APDT_SAN_PY__"));
-    assert!(vpin_script.contains("while ps -eo args="));
+    assert!(vpin_script.contains("admit_wait") && vpin_script.contains("cap_measure"));
 
     // Validate seed / global / relative path guards reject bad inputs before SSH
     assert!(
@@ -4643,7 +4645,7 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
         !bare_script.contains("(\n\n)"),
         "empty subshell causes POSIX sh syntax error:\n{bare_script}"
     );
-    assert!(bare_script.contains("OWNED_LOCK=0"));
+    assert!(bare_script.contains("MY_SLOT=''"));
 
     let full_san = build_sanitize_identifiers_snippet(&["rtl/top.v".into()]);
     let full_prep = build_qsf_prep_snippet(
@@ -4680,16 +4682,22 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
         for (name, script) in [("bare.sh", &bare_script), ("full.sh", &full_script)] {
             let path = dir.path().join(name);
             fs::write(&path, script).unwrap();
-            let out = Command::new("/bin/sh")
-                .arg("-n")
-                .arg(&path)
-                .output()
-                .expect("run /bin/sh -n");
-            assert!(
-                out.status.success(),
-                "{name} failed POSIX /bin/sh syntax check:\nstderr: {}\nscript:\n{script}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            // `sh` is dash on Debian/Ubuntu VMs, so check with it too where it is installed.
+            for shell in ["/bin/sh", "/bin/dash"] {
+                if !std::path::Path::new(shell).exists() {
+                    continue;
+                }
+                let out = Command::new(shell)
+                    .arg("-n")
+                    .arg(&path)
+                    .output()
+                    .unwrap_or_else(|e| panic!("run {shell} -n: {e}"));
+                assert!(
+                    out.status.success(),
+                    "{name} failed POSIX {shell} syntax check:\nstderr: {}\nscript:\n{script}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
         }
     }
 }
