@@ -1340,10 +1340,16 @@ mod run_sh {
         let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let env = Env::new();
         let bin = env.root.path().join("bin");
-        // A real executable named quartus_fit (argv[0] is what `ps` reports).
-        std::os::unix::fs::symlink("/bin/sleep", bin.join("quartus_fit")).unwrap();
+        // A real executable named quartus_fit (argv[0] is what `ps` reports). perl, not
+        // `sleep`: coreutils builds that dispatch on argv[0] (uutils) exit at once when run
+        // under an unknown name, leaving a defunct process that is rightly ignored.
+        let perl = ["/usr/bin/perl", "/bin/perl"]
+            .into_iter()
+            .find(|p| Path::new(p).exists())
+            .expect("perl is needed to stand in for a running quartus_fit");
+        std::os::unix::fs::symlink(perl, bin.join("quartus_fit")).unwrap();
         let mut blocker = Command::new(bin.join("quartus_fit"))
-            .arg("60")
+            .args(["-e", "sleep 60"])
             .spawn()
             .unwrap();
         let s = env.script(None, "quartus_sh --flow compile x");
