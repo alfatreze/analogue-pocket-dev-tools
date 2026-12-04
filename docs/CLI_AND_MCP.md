@@ -1,6 +1,6 @@
 # `apdt` CLI & MCP Server Reference
 
-Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.5.1`).
+Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.5.2`).
 
 > [!TIP]
 > Most `apdt` CLI subcommands accept `--json` for machine-readable output, the desktop app automatically keeps a user-writable `apdt` CLI synced into `PATH` from its bundled sidecar, and the MCP server exposes the exact same underlying `apdt-core` engine over **Streamable HTTP** (`127.0.0.1:41737/mcp`) and **stdio** (`apdt mcp`).
