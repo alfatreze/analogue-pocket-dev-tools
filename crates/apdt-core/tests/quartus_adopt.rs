@@ -1,6 +1,8 @@
 //! `quartus-fit adopt`: registers a run started outside apdt. The adopt script runs for real in a
 //! local `sh` against temp directories; there is no VM.
 
+#![cfg(unix)]
+
 use apdt_core::{
     TauError,
     quartus_fit::{

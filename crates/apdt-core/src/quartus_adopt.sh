@@ -59,12 +59,12 @@ EOF
 # Exit status of a finished run, from the newest flow report (full compile) or, when there is
 # none, the newest Analysis & Synthesis summary (map-only run).
 decide_ec() {
-  FLOW=$(find "$RD" -maxdepth 3 -name '*.flow.rpt' 2>/dev/null | xargs ls -t 2>/dev/null | head -n 1)
+  FLOW=$(find "$RD" -maxdepth 3 -name '*.flow.rpt' -exec ls -t {} + 2>/dev/null | head -n 1)
   if [ -n "$FLOW" ]; then
     if grep -qE 'Flow Status.*Successful' "$FLOW" 2>/dev/null; then return 0; fi
     return 1
   fi
-  MAP=$(find "$RD" -maxdepth 3 -name '*.map.summary' 2>/dev/null | xargs ls -t 2>/dev/null | head -n 1)
+  MAP=$(find "$RD" -maxdepth 3 -name '*.map.summary' -exec ls -t {} + 2>/dev/null | head -n 1)
   if [ -n "$MAP" ] && grep -q 'Analysis & Synthesis Status : Successful' "$MAP" 2>/dev/null; then return 0; fi
   return 1
 }
