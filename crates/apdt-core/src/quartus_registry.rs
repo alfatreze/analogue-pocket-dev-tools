@@ -55,6 +55,9 @@ pub struct RegistryEntry {
     pub top: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// Analysis & Synthesis only; such jobs get their own duration estimate.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub map_only: bool,
     /// File names only (no directories) of `--qsf-append` fragments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qsf_append: Vec<String>,
@@ -84,6 +87,10 @@ pub struct FitEta {
     pub remaining_secs: u64,
     pub basis: String,
     pub label: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 pub fn registry_path(cfg_dir: &Path) -> PathBuf {
@@ -190,6 +197,7 @@ pub fn entry_from_start(input: &StartFitInput, res: &StartFitResult) -> Registry
         set_global: input.global_assignments.clone(),
         top: input.top_entity.clone(),
         revision: input.revision.clone(),
+        map_only: input.map_only,
         qsf_append: input
             .qsf_append_files
             .iter()
@@ -275,6 +283,30 @@ pub fn record_start(cfg_dir: &Path, input: &StartFitInput, res: &StartFitResult)
     append_entry(cfg_dir, &entry_from_start(input, res))
 }
 
+/// Records an adopted external run (see `quartus_fit::adopt_fit`).
+pub fn record_adopt(cfg_dir: &Path, res: &crate::quartus_fit::AdoptFitResult) -> bool {
+    let (v, c) = commit_fields();
+    append_entry(
+        cfg_dir,
+        &RegistryEntry {
+            job_id: res.job_id.clone(),
+            state: res.state.clone(),
+            label: Some(res.label.clone()),
+            agent: res.agent.clone(),
+            project: res.project_name.clone(),
+            branch: res.git_branch.clone(),
+            host: Some(res.host.clone()).filter(|s| !s.is_empty()),
+            remote_dir: Some(res.remote_dir.clone()).filter(|s| !s.is_empty()),
+            queued_at: res.started_at.clone(),
+            started_at: res.started_at.clone(),
+            apdt_version: v,
+            commit: c,
+            recorded_at: Some(format_utc(now_secs())),
+            ..RegistryEntry::default()
+        },
+    )
+}
+
 /// Records every terminal job visible in a status result. Returns the number
 /// of lines written.
 pub fn record_status(cfg_dir: &Path, res: &FitStatusResult) -> usize {
@@ -324,6 +356,9 @@ fn merge_into(cur: &mut RegistryEntry, new: RegistryEntry) {
     take!(optimization_mode);
     take!(top);
     take!(revision);
+    if new.map_only {
+        cur.map_only = true;
+    }
     take!(queued_at);
     take!(started_at);
     take!(finished_at);
@@ -387,10 +422,21 @@ pub fn estimate_duration(
     label: Option<&str>,
     project: Option<&str>,
 ) -> Option<(u64, usize)> {
+    estimate_duration_for(jobs_newest_first, label, project, false)
+}
+
+/// [`estimate_duration`] over jobs of one kind: full compiles (`map_only` false) or
+/// Analysis & Synthesis only runs (`map_only` true), which are much shorter.
+pub fn estimate_duration_for(
+    jobs_newest_first: &[RegistryEntry],
+    label: Option<&str>,
+    project: Option<&str>,
+    map_only: bool,
+) -> Option<(u64, usize)> {
     let fam = label_family(label?);
     let mut samples: Vec<u64> = jobs_newest_first
         .iter()
-        .filter(|e| e.state == "succeeded")
+        .filter(|e| e.state == "succeeded" && e.map_only == map_only)
         .filter(|e| e.label.as_deref().map(label_family) == Some(fam))
         .filter(|e| e.project.as_deref() == project)
         .filter_map(|e| e.duration_secs)
@@ -408,6 +454,17 @@ pub fn estimate_duration(
         (samples[n / 2 - 1] + samples[n / 2]) / 2
     };
     Some((median, n))
+}
+
+/// Duration estimate for a listed job, using the registry's record of whether it is a map-only run.
+fn estimate_for_job(jobs: &[RegistryEntry], job: &FitJobSummary) -> Option<(u64, usize)> {
+    let map_only = jobs.iter().any(|e| e.job_id == job.job_id && e.map_only);
+    estimate_duration_for(
+        jobs,
+        job.label.as_deref(),
+        job.project_name.as_deref(),
+        map_only,
+    )
 }
 
 fn basis(n: usize) -> String {
@@ -455,7 +512,7 @@ pub fn eta_for_with(
         return None;
     }
     let jobs = merged_jobs(cfg_dir);
-    let (own, n) = estimate_duration(&jobs, job.label.as_deref(), job.project_name.as_deref())?;
+    let (own, n) = estimate_for_job(&jobs, job)?;
     match job.state.as_str() {
         "running" => Some(eta_at(
             running_remaining(job.started_at.as_deref(), own, now),
@@ -465,8 +522,7 @@ pub fn eta_for_with(
         "queued" if free_slot => Some(eta_at(own, now, format!("starts now + {}", basis(n)))),
         "queued" => {
             let holder_rem = holder_job.and_then(|h| {
-                let (h_est, _) =
-                    estimate_duration(&jobs, h.label.as_deref(), h.project_name.as_deref())?;
+                let (h_est, _) = estimate_for_job(&jobs, h)?;
                 Some(running_remaining(h.started_at.as_deref(), h_est, now))
             })?;
             Some(eta_at(
@@ -509,7 +565,7 @@ fn soonest_running(
         }))
         .collect();
     let remaining = |j: &FitJobSummary| {
-        estimate_duration(&jobs, j.label.as_deref(), j.project_name.as_deref())
+        estimate_for_job(&jobs, j)
             .map(|(est, _)| running_remaining(j.started_at.as_deref(), est, now))
     };
     running
@@ -560,6 +616,67 @@ pub fn annotate_status_json(cfg_dir: &Path, res: &FitStatusResult, out: &mut Val
             obj.insert("eta_by_job".into(), Value::Object(etas));
         }
     }
+}
+
+/// Adds `eta` and, when the job queued, `est_start_at` to a serialized start result. Additive only.
+///
+/// Without a free slot the job starts when the oldest running fit finishes (from its registry
+/// estimate), plus a share of the other fits queued ahead of it.
+pub fn annotate_start_json(
+    cfg_dir: &Path,
+    input: &StartFitInput,
+    res: &StartFitResult,
+    out: &mut Value,
+) {
+    let now = now_secs();
+    let Some(obj) = out.as_object_mut() else {
+        return;
+    };
+    let jobs = merged_jobs(cfg_dir);
+    let Some((own, n)) = estimate_duration_for(
+        &jobs,
+        input.label.as_deref(),
+        res.project_name.as_deref(),
+        input.map_only,
+    ) else {
+        return;
+    };
+    if !res.vm_busy {
+        let eta = eta_at(own, now, format!("starts now + {}", basis(n)));
+        obj.insert(
+            "eta".into(),
+            serde_json::to_value(eta).unwrap_or(Value::Null),
+        );
+        return;
+    }
+    let holder_rem = res.holder_job_id.as_deref().and_then(|id| {
+        let h = jobs.iter().find(|e| e.job_id == id)?;
+        let (est, _) =
+            estimate_duration_for(&jobs, h.label.as_deref(), h.project.as_deref(), h.map_only)?;
+        Some(running_remaining(h.started_at.as_deref(), est, now))
+    });
+    let Some(holder_rem) = holder_rem else {
+        return;
+    };
+    let slots = res
+        .capacity
+        .as_ref()
+        .map_or(1, |c| u64::from(c.max_concurrent.max(1)));
+    let ahead = u64::from(res.queue_position.unwrap_or(1).saturating_sub(1));
+    let wait = holder_rem + ahead * own / slots;
+    obj.insert("est_start_at".into(), json!(format_utc(now + wait as i64)));
+    let eta = eta_at(
+        wait + own,
+        now,
+        format!(
+            "oldest running fit remaining + {ahead} ahead in line + {}",
+            basis(n)
+        ),
+    );
+    obj.insert(
+        "eta".into(),
+        serde_json::to_value(eta).unwrap_or(Value::Null),
+    );
 }
 
 // ---------------------------------------------------------------------------

@@ -122,7 +122,7 @@ fn apdt_mcp_stdio_roundtrip_serves_json_rpc_frames_and_exits_cleanly() {
     let tools = frames[1]["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 42);
+    assert_eq!(tools.len(), 43);
     assert!(
         tools
             .iter()

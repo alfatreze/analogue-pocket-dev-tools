@@ -484,3 +484,118 @@ mod notice {
         assert_eq!(short_duration(90), "1m");
     }
 }
+
+fn start_input(label: &str, map_only: bool) -> StartFitInput {
+    StartFitInput {
+        label: Some(label.into()),
+        map_only,
+        ..StartFitInput::default()
+    }
+}
+
+fn annotated(t: &Tmp, input: &StartFitInput, res: &StartFitResult) -> Value {
+    let mut out = serde_json::to_value(res).unwrap();
+    reg::annotate_start_json(&t.0, input, res, &mut out);
+    out
+}
+
+#[test]
+fn start_with_a_free_slot_reports_an_eta_from_similar_fits() {
+    let t = Tmp::new();
+    seed_history(&t);
+    let now = reg::now_secs();
+    let out = annotated(&t, &start_input("f_s9", false), &start_res("fit-new"));
+    let eta = &out["eta"];
+    assert_eq!(eta["label"], "est");
+    assert_eq!(eta["remaining_secs"], 70 * 60);
+    let finish = reg::parse_utc_secs(eta["finish_at"].as_str().unwrap()).unwrap();
+    assert!((finish - (now + 70 * 60)).abs() <= 5);
+    assert!(eta["basis"].as_str().unwrap().starts_with("starts now"));
+    assert!(out.get("est_start_at").is_none());
+}
+
+#[test]
+fn start_without_history_has_no_eta() {
+    let t = Tmp::new();
+    let out = annotated(&t, &start_input("never_seen", false), &start_res("fit-new"));
+    assert!(out.get("eta").is_none());
+}
+
+#[test]
+fn queued_start_estimates_when_it_starts_and_finishes() {
+    let t = Tmp::new();
+    seed_history(&t);
+    let now = reg::now_secs();
+    // The running holder started 10 minutes ago; its family's median is 70 minutes.
+    reg::append_entry(
+        &t.0,
+        &reg::RegistryEntry {
+            job_id: "fit-holder".into(),
+            state: "running".into(),
+            label: Some("f_s7".into()),
+            project: Some("proj".into()),
+            started_at: Some(reg::format_utc(now - 600)),
+            ..reg::RegistryEntry::default()
+        },
+    );
+    let mut res = start_res("fit-new");
+    res.vm_busy = true;
+    res.queue_position = Some(1);
+    res.holder_job_id = Some("fit-holder".into());
+    let out = annotated(&t, &start_input("f_s9", false), &res);
+    let start = reg::parse_utc_secs(out["est_start_at"].as_str().unwrap()).unwrap();
+    assert!(
+        (start - (now + 60 * 60)).abs() <= 5,
+        "holder has 60 min left"
+    );
+    assert_eq!(out["eta"]["remaining_secs"], 130 * 60);
+
+    // Two fits ahead in line push the start back by their share of the slots.
+    res.queue_position = Some(3);
+    let out = annotated(&t, &start_input("f_s9", false), &res);
+    let start = reg::parse_utc_secs(out["est_start_at"].as_str().unwrap()).unwrap();
+    assert!((start - (now + 60 * 60 + 2 * 70 * 60)).abs() <= 5);
+}
+
+#[test]
+fn queued_start_without_a_known_holder_gives_no_estimate() {
+    let t = Tmp::new();
+    seed_history(&t);
+    let mut res = start_res("fit-new");
+    res.vm_busy = true;
+    res.queue_position = Some(1);
+    res.holder_job_id = Some("fit-unknown".into());
+    let out = annotated(&t, &start_input("f_s9", false), &res);
+    assert!(out.get("eta").is_none() && out.get("est_start_at").is_none());
+}
+
+#[test]
+fn map_only_runs_have_their_own_estimate() {
+    let t = Tmp::new();
+    seed_history(&t);
+    // One finished map-only run of 15 minutes in the same family.
+    reg::append_entry(
+        &t.0,
+        &reg::RegistryEntry {
+            job_id: "fit-map".into(),
+            state: "succeeded".into(),
+            label: Some("f_s20".into()),
+            project: Some("proj".into()),
+            map_only: true,
+            duration_secs: Some(15 * 60),
+            ..reg::RegistryEntry::default()
+        },
+    );
+    let jobs = reg::merged_jobs(&t.0);
+    assert_eq!(
+        reg::estimate_duration_for(&jobs, Some("f_s9"), Some("proj"), true),
+        Some((15 * 60, 1))
+    );
+    assert_eq!(
+        reg::estimate_duration(&jobs, Some("f_s9"), Some("proj")),
+        Some((70 * 60, 3)),
+        "full compiles ignore the map-only run"
+    );
+    let out = annotated(&t, &start_input("f_s9", true), &start_res("fit-new"));
+    assert_eq!(out["eta"]["remaining_secs"], 15 * 60);
+}

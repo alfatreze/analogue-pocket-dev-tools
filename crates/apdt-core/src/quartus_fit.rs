@@ -1113,6 +1113,8 @@ pub struct StartFitInput {
     pub revision: Option<String>,
     pub command: Option<String>,
     pub label: Option<String>,
+    /// Run only Analysis & Synthesis (`quartus_map`) instead of the full compile flow.
+    pub map_only: bool,
     pub skip_sync: bool,
     pub extra_excludes: Vec<String>,
     /// Behavior when VM lock or external Quartus process is active: `"queue"` (default) or `"refuse"`.
@@ -1180,6 +1182,24 @@ pub struct StartFitResult {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub git_branch: Option<String>,
+    /// Place in line when the VM had no free slot (1 = next to start); absent when it started at once.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub queue_position: Option<u32>,
+    /// Capacity of the VM as seen right before the job was queued.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub capacity: Option<CapacityStatus>,
+    /// Job id of the oldest running fit this job waits for, when the VM was busy.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub holder_job_id: Option<String>,
 }
 
 static JOB_ID_STATE: Mutex<(u64, u64)> = Mutex::new((0, 0));
@@ -2267,6 +2287,17 @@ pub fn start_fit<T: SshTransport>(
         input.identity_file.as_deref(),
     )?;
 
+    if input.map_only && (input.command.is_some() || update_mif_local.is_some()) {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "map_only cannot be combined with `command` or `update_mif`; use `project` or `top_entity`.",
+        ));
+    }
+    let flow = if input.map_only {
+        "quartus_map"
+    } else {
+        "quartus_sh --flow compile"
+    };
     let compile_cmd = if let Some(ref custom) = input.command {
         let trimmed = custom.trim();
         if trimmed.is_empty() {
@@ -2294,18 +2325,24 @@ pub fn start_fit<T: SshTransport>(
             )
         }
     } else if let Some(ref p) = proj_file {
-        if let Some(ref r) = clean_rev {
-            format!(
-                "quartus_sh --flow compile {} -c {}",
-                shell_quote(p),
-                shell_quote(r)
-            )
+        // quartus_map takes the project name, quartus_sh --flow the .qpf file.
+        let target = if input.map_only {
+            p.trim_end_matches(".qpf")
         } else {
-            format!("quartus_sh --flow compile {}", shell_quote(p))
+            p.as_str()
+        };
+        if let Some(ref r) = clean_rev {
+            format!("{flow} {} -c {}", shell_quote(target), shell_quote(r))
+        } else {
+            format!("{flow} {}", shell_quote(target))
         }
     } else if let Some(ref top) = clean_top {
-        let qpf = format!("{top}.qpf");
-        format!("quartus_sh --flow compile {}", shell_quote(&qpf))
+        let qpf = if input.map_only {
+            top.clone()
+        } else {
+            format!("{top}.qpf")
+        };
+        format!("{flow} {}", shell_quote(&qpf))
     } else {
         return Err(TauError::e(
             ErrorCode::InvalidPathReference,
@@ -2367,6 +2404,9 @@ pub fn start_fit<T: SshTransport>(
 
     let mut vm_busy = false;
     let mut queued_behind = Vec::new();
+    let mut queue_position = None;
+    let mut start_capacity = None;
+    let mut holder_job_id = None;
     {
         let busy_script = format!(
             "echo '---APDT_LOCK_START---'\n\
@@ -2398,6 +2438,11 @@ pub fn start_fit<T: SshTransport>(
         if lock_busy {
             vm_busy = true;
             let capacity = parse_capacity(&lock_kv);
+            queue_position = Some(capacity.as_ref().map_or(1, |c| c.queued + 1));
+            holder_job_id = lock_holder
+                .as_deref()
+                .and_then(crate::quartus_registry::holder_job_id);
+            start_capacity = capacity.clone();
             let lock_desc = Some(
                 match (
                     capacity.as_ref().and_then(|c| c.reason.clone()),
@@ -2619,6 +2664,200 @@ pub fn start_fit<T: SshTransport>(
         agent: Some(resolved_agent),
         project_name: resolved_project_name,
         git_branch: resolved_git_branch,
+        queue_position,
+        capacity: start_capacity,
+        holder_job_id,
+    })
+}
+
+/// Input of [`adopt_fit`]: a Quartus run started outside apdt that should get a job record.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct AdoptFitInput {
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub identity_file: Option<String>,
+    /// Directory on the VM the run uses as its working directory.
+    pub remote_dir: Option<String>,
+    pub label: Option<String>,
+    /// Follow this process instead of every Quartus process under `remote_dir`.
+    pub pid: Option<u32>,
+    /// Existing log file on the VM to expose as the job's `fit.log`.
+    pub log_file: Option<String>,
+    pub agent: Option<String>,
+    pub project_name: Option<String>,
+    pub git_branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default))]
+pub struct AdoptFitResult {
+    pub job_id: String,
+    /// `running` while Quartus is still going, otherwise the state decided from its reports.
+    pub state: String,
+    pub host: String,
+    pub remote_dir: String,
+    pub remote_job_dir: String,
+    pub label: String,
+    pub pids: Vec<u32>,
+    pub started_at: Option<String>,
+    pub agent: Option<String>,
+    pub project_name: Option<String>,
+    pub git_branch: Option<String>,
+}
+
+const ADOPT_SH: &str = include_str!("quartus_adopt.sh");
+
+/// Registers a Quartus run started outside apdt as a job record on the VM, so `status`, `wait`,
+/// `events`, `pull` and `cancel` work on it by job id. A detached watcher on the VM records the
+/// final state (from the flow report, or the Analysis & Synthesis summary for a map-only run)
+/// when the run's processes are gone.
+pub fn adopt_fit<T: SshTransport>(
+    transport: &T,
+    cfg_dir: &Path,
+    input: &AdoptFitInput,
+) -> Result<AdoptFitResult, TauError> {
+    let raw_dir = input
+        .remote_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            TauError::e(
+                ErrorCode::InvalidPathReference,
+                "remote_dir is required: the VM directory the run was started in.",
+            )
+        })?;
+    let valid_dir = validate_remote_path(raw_dir, "remote_dir")?;
+    if input.pid.is_some_and(|p| p < 2) {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "pid must be a process id greater than 1.",
+        ));
+    }
+    let valid_log = input
+        .log_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|l| validate_remote_path(l, "log_file"))
+        .transpose()?;
+
+    let cfg = read_vm_config(cfg_dir)?;
+    let conn = conn_from_cfg_and_overrides(
+        &cfg,
+        input.host.as_deref(),
+        input.port,
+        input.identity_file.as_deref(),
+    )?;
+    let mut home_cache = None;
+    let remote_dir = expand_remote_tilde(transport, &conn, &valid_dir, &mut home_cache)?;
+    let log_file = valid_log
+        .map(|l| expand_remote_tilde(transport, &conn, &l, &mut home_cache))
+        .transpose()?;
+    let raw_jobs = validate_remote_path(
+        cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
+        "jobs_dir",
+    )?;
+    let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
+
+    let label = input
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(sanitize_slug)
+        .or_else(|| {
+            Path::new(remote_dir.trim_end_matches('/'))
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(sanitize_slug)
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "adopted".into());
+    let job_id = next_job_id(&label)?;
+    let remote_job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
+    let agent = detect_caller_agent(input.agent.as_deref());
+    let meta_val = |v: &Option<String>| {
+        v.as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    let project_name = meta_val(&input.project_name);
+    let git_branch = meta_val(&input.git_branch);
+
+    let script = ADOPT_SH
+        .replace("__JOB_ID__", &shell_quote(&job_id))
+        .replace("__JOB_DIR__", &shell_quote(&remote_job_dir))
+        .replace("__REMOTE_DIR__", &shell_quote(&remote_dir))
+        .replace("__LABEL__", &shell_quote(&label))
+        .replace("__AGENT__", &shell_quote(&sanitize_meta_val(&agent)))
+        .replace(
+            "__PROJECT_NAME__",
+            &shell_quote(&sanitize_meta_val(project_name.as_deref().unwrap_or(""))),
+        )
+        .replace(
+            "__GIT_BRANCH__",
+            &shell_quote(&sanitize_meta_val(git_branch.as_deref().unwrap_or(""))),
+        )
+        .replace(
+            "__PID__",
+            &shell_quote(&input.pid.map(|p| p.to_string()).unwrap_or_default()),
+        )
+        .replace("__LOG__", &shell_quote(log_file.as_deref().unwrap_or("")))
+        .replace("__QRE__", QUARTUS_PROC_REGEX);
+    let launcher = format!(
+        "mkdir -p -- {qjob_dir} && cat > {qsh} <<'__APDT_ADOPT_SH__'\n\
+         {script}\n\
+         __APDT_ADOPT_SH__\n\
+         chmod +x {qsh} && sh {qsh} setup\n",
+        qjob_dir = shell_quote(&remote_job_dir),
+        qsh = shell_quote(&format!("{remote_job_dir}/adopt.sh")),
+    );
+    let out = transport.run_ssh(&conn, &launcher)?;
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    let kv = parse_env_kv(&lines);
+    if let Some(err) = kv.get("ADOPT_ERR") {
+        return Err(TauError::e(
+            ErrorCode::NotFound,
+            format!("adopt failed: {err}"),
+        ));
+    }
+    if out.status != 0 {
+        return Err(TauError::e(
+            ErrorCode::Io,
+            format!(
+                "failed to adopt the run on {}: {}",
+                conn.host,
+                out.stderr.trim()
+            ),
+        ));
+    }
+    Ok(AdoptFitResult {
+        job_id,
+        state: kv
+            .get("ADOPT_STATE")
+            .cloned()
+            .unwrap_or_else(|| "running".into()),
+        host: conn.host,
+        remote_dir: kv.get("ADOPT_REMOTE_DIR").cloned().unwrap_or(remote_dir),
+        remote_job_dir,
+        label,
+        pids: kv
+            .get("ADOPT_PIDS")
+            .map(|v| {
+                v.split_whitespace()
+                    .filter_map(|p| p.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        started_at: kv.get("ADOPT_STARTED_AT").cloned(),
+        agent: Some(agent),
+        project_name,
+        git_branch,
     })
 }
 

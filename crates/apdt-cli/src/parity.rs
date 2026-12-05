@@ -68,13 +68,17 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ),
     (
         "pocket_quartus_fit_start",
-        "quartus-fit start [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> [--mif-target <glob>] | --cmd <command>) [--virtual-pins [--virtual-pins-except <port>]...] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <f>] [--sdc <f>] [--sanitize-identifiers] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]",
+        "quartus-fit start [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> [--mif-target <glob>] | --cmd <command>) [--virtual-pins [--virtual-pins-except <port>]...] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <f>] [--sdc <f>] [--sanitize-identifiers] [--map-only] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]",
     ),
     (
         "pocket_quartus_fit_status",
         "quartus-fit status [<job-id>] [--tail N] [--cancel] [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine]",
     ),
     ("pocket_quartus_fit_cancel", "quartus-fit cancel <job-id>"),
+    (
+        "pocket_quartus_fit_adopt",
+        "quartus-fit adopt <remote-dir> [--label <tag>] [--pid <n>] [--log <remote-file>] [--agent <name>] [--project-name <name>] [--branch <name>]",
+    ),
     (
         "pocket_quartus_fit_events",
         "quartus-fit events <job-id> [--after <seq>] [--wait-secs N]",
@@ -1168,6 +1172,8 @@ pub fn run_skill(args: &[String], json_out: bool) -> Result<(), String> {
     }
 }
 
+const QUARTUS_FIT_ADOPT_USAGE: &str = "usage: apdt quartus-fit adopt [--host <user@vm>] [--port <n>] [--identity <key>] <remote-dir> [--label <tag>] [--pid <n>] [--log <remote-file>] [--agent <name>] [--project-name <name>] [--branch <name>] [--json]";
+
 const QUARTUS_FIT_HELP: &str = "\
 apdt quartus-fit — Disconnect-proof SSH Quartus fit runner (shared VM queue)\n\
 \n\
@@ -1181,11 +1187,13 @@ Subcommands:\n\
            [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]...\n\
            [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]...\n\
            [--qsf-append <file>]... [--verilog <file>]... [--sdc <file>]... [--sanitize-identifiers]\n\
-           [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync]\n\
+           [--map-only] [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync]\n\
   status   [<job-id>] [--tail N] [--cancel]\n\
            [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine]   (list mode)\n\
   history  [--label-prefix <p>] [--project <name>] [--limit N]   (local registry; no VM contact)\n\
   cancel   <job-id>\n\
+  adopt    <remote-dir> [--label <tag>] [--pid <n>] [--log <remote-file>] [--agent <name>]\n\
+           [--project-name <name>] [--branch <name>]   (register a run started outside apdt)\n\
   events   <job-id> [--after <seq>] [--wait-secs N]\n\
   watch    <job-id>... [--until <kinds>] [--stream] [--any] [--poll-secs N] [--timeout-secs N]\n\
            [--max-unreachable-secs N] [--queue-alert-mins N] [--stall-mins N]\n\
@@ -1248,7 +1256,7 @@ usage: apdt quartus-fit start [--host <user@vm>] [--port <n>] [--identity <key>]
          [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]...\n\
          [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]\n\
          [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers]\n\
-         [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync] [--json]\n\
+         [--map-only] [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync] [--json]\n\
 \n\
 Note: Jobs run detached on the VM (`setsid` + `nohup`, `trap '' HUP`); `--if-busy queue`\n\
 survives SSH or local shell close. `--remote-dir` supports `~` / `~/`. `--virtual-pins`\n\
@@ -1269,6 +1277,7 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
         "cancel" => {
             "usage: apdt quartus-fit cancel [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]"
         }
+        "adopt" => QUARTUS_FIT_ADOPT_USAGE,
         "events" => quartus_watch::EVENTS_USAGE,
         "watch" => quartus_watch::WATCH_USAGE,
         "wait" => {
@@ -1278,10 +1287,74 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
             "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         "run" => {
-            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--map-only] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         _ => QUARTUS_FIT_HELP,
     }
+}
+
+/// `Thu 14:05 CEST` for a Unix time, via the system `date` (BSD `-r` or GNU `-d @`); `None` when
+/// neither works (e.g. on Windows), in which case callers show UTC only.
+fn local_clock(secs: i64) -> Option<String> {
+    let run = |args: &[String]| {
+        std::process::Command::new("date")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let fmt = "+%a %H:%M %Z".to_string();
+    run(&["-r".to_string(), secs.to_string(), fmt.clone()])
+        .or_else(|| run(&["-d".to_string(), format!("@{secs}"), fmt]))
+}
+
+fn rel_duration(secs: u64) -> String {
+    let (h, m) = (secs / 3600, (secs % 3600) / 60);
+    match (h, m) {
+        (0, 0) => "under a minute".into(),
+        (0, m) => format!("{m}m"),
+        (h, m) => format!("{h}h {m:02}m"),
+    }
+}
+
+/// `Thu 14:05 CEST (2026-12-05T13:05:00Z)`, or just the UTC stamp when local time is unavailable.
+fn clock_text(utc: &str) -> String {
+    match apdt_core::quartus_registry::parse_utc_secs(utc).and_then(local_clock) {
+        Some(local) => format!("{local} ({utc})"),
+        None => utc.to_string(),
+    }
+}
+
+/// Queue position, estimated start and estimated finish for a `start` result.
+fn start_estimate_lines(res: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(pos) = res["queue_position"].as_u64() {
+        let cap = &res["capacity"];
+        let slots = match (cap["running"].as_u64(), cap["max_concurrent"].as_u64()) {
+            (Some(r), Some(m)) => format!(" ({r}/{m} fit slots in use)"),
+            _ => String::new(),
+        };
+        out.push(format!("queue position: {pos}{slots}"));
+    }
+    if let Some(start) = res["est_start_at"].as_str() {
+        out.push(format!("est. start: {}", clock_text(start)));
+    }
+    if let Some(finish) = res["eta"]["finish_at"].as_str() {
+        out.push(format!(
+            "est. finish: {} — in {} ({})",
+            clock_text(finish),
+            rel_duration(res["eta"]["remaining_secs"].as_u64().unwrap_or(0)),
+            res["eta"]["basis"].as_str().unwrap_or("est")
+        ));
+    } else if res["queue_position"].as_u64().is_some() || res["job_id"].is_string() {
+        out.push(
+            "est. finish: unknown (no finished fit with this label family and project yet)".into(),
+        );
+    }
+    out
 }
 
 fn format_history_summary(res: &Value) -> String {
@@ -1377,6 +1450,9 @@ fn parse_start_payload(args: &[String]) -> Result<Value, String> {
     }
     if flag(args, "--skip-sync") {
         obj.insert("skip_sync".into(), json!(true));
+    }
+    if flag(args, "--map-only") {
+        obj.insert("map_only".into(), json!(true));
     }
     if flag(args, "--virtual-pins") {
         obj.insert("virtual_pins".into(), json!(true));
@@ -1813,6 +1889,67 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                         behind.join("; ")
                     ));
                 }
+                for line in start_estimate_lines(&res) {
+                    msg.push_str(&format!("\n{line}"));
+                }
+                msg
+            })
+        }
+        "adopt" => {
+            let pos = positionals(rest);
+            let dir = pos
+                .first()
+                .copied()
+                .ok_or_else(|| usage_err(QUARTUS_FIT_ADOPT_USAGE))?;
+            let mut obj = Map::new();
+            attach_ssh_overrides(&mut obj, rest)?;
+            obj.insert("remote_dir".into(), json!(dir));
+            for (flag_name, key) in [
+                ("--label", "label"),
+                ("--log", "log_file"),
+                ("--agent", "agent"),
+                ("--project-name", "project_name"),
+                ("--branch", "git_branch"),
+            ] {
+                if let Some(v) = value(rest, flag_name) {
+                    obj.insert(key.into(), json!(v));
+                }
+            }
+            if let Some(raw) = value(rest, "--pid") {
+                let pid = raw
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|p| *p >= 2)
+                    .ok_or_else(|| usage_err(format!("invalid --pid '{raw}' (expected a process id)")))?;
+                obj.insert("pid".into(), json!(pid));
+            }
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_adopt", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let job_id = res["job_id"].as_str().unwrap_or_default();
+                let state = res["state"].as_str().unwrap_or_default();
+                let pids: Vec<String> = res["pids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| p.as_u64().map(|n| n.to_string()))
+                    .collect();
+                let mut msg = format!(
+                    "adopted {job_id} ({state}) from {}",
+                    res["remote_dir"].as_str().unwrap_or_default()
+                );
+                if !pids.is_empty() {
+                    msg.push_str(&format!("\nfollowing pid(s): {}", pids.join(", ")));
+                }
+                if state == "running" {
+                    msg.push_str(&format!(
+                        "\nA detached watcher records the final state. poll: apdt quartus-fit wait {job_id} --pull <dir>"
+                    ));
+                } else {
+                    msg.push_str(&format!(
+                        "\nThe run had already finished. pull: apdt quartus-fit pull {job_id} <dir>"
+                    ));
+                }
                 msg
             })
         }
@@ -2066,13 +2203,16 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                         behind.join("; ")
                     );
                 }
+                for line in start_estimate_lines(&started) {
+                    eprintln!("{line}");
+                }
             }
             let outcome = wait_for_fit_job(rest, &job_id, &params, json_out)?;
             finish_fit_wait(rest, &job_id, Some(&started), outcome, &params, json_out)
         }
-        "" => Err("usage: apdt quartus-fit <config|start|status|history|cancel|events|watch|wait|pull|run> ...".into()),
+        "" => Err("usage: apdt quartus-fit <config|start|status|history|cancel|adopt|events|watch|wait|pull|run> ...".into()),
         other => Err(format!(
-            "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, events, watch, wait, pull, run)"
+            "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, adopt, events, watch, wait, pull, run)"
         )),
     }
 }

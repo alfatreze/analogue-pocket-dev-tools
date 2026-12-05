@@ -2,7 +2,7 @@
 
 Cross-platform desktop app, `apdt` CLI, and built-in MCP server for authoring, testing, debugging, building, and publishing **Analogue Pocket** openFPGA cores.
 
-> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **42 MCP tools** in strict 1:1 CLI parity.
+> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **43 MCP tools** in strict 1:1 CLI parity.
 
 ## Download & Install
 
@@ -34,7 +34,7 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 - **Quartus VM:** Dedicated monitor and configuration view for shared SSH Linux/UTM Quartus build VMs — live CPU load, memory pressure, and disk space meters with alerts, per-folder disk footprint breakdown, active Quartus process attribution (`apdt` jobs vs external users), detached `flock`-queued job cancellation, per-batch item progress and `waiting on` blockers, history-based ETA (labelled `est`), job notifications (finished, error seen, queued too long, VM unreachable), and 10s auto-refresh.
 - **Menu-bar popover:** A glass popover from the tray icon shows simplified Quartus VM usage and fit progress, the MCP server status with an on/off toggle, and an update notice. The tray icon and the Dock icon carry a colored count of busy VM cores (green, blue, yellow, red by load). Optional background polling keeps both current while the popover is closed.
 - **Quartus fits widget (macOS):** a small, medium and large desktop widget shows the fits in progress: a segmented progress bar per fit, phases, ETA (`est`), batch items and an error marker, rotating through several fits. Turn it on in **Settings → macOS widget**; it is off by default. See [`src-tauri/widget/README.md`](src-tauri/widget/README.md).
-- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **42 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
+- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **43 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
 - **Skill & KB:** Bundled, GitHub-auto-updating `analogue-pocket-dev` openFPGA skill and evidence-graded Knowledge Base (`http://127.0.0.1:41737/skill/SKILL.md`), with full-text search and trust-level filtering shown straight on **Browse**, a **Learn & Pull Requests** tab for `/learn` submissions, and a separate **Sync** tab for updates, the direct HTTP URL, and local skill folders.
 - **Built-in Auto-Updates:** Automatically checks GitHub Releases for new desktop versions, includes an in-app **Release History & Changelog** viewer, verifies `SHA256SUMS.txt` and bundle signatures, and updates & relaunches in-place.
 
@@ -44,7 +44,7 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 
 - **`apdt quartus-report` / `pocket_quartus_report`:** Parses Cyclone V (`5CEBA4F23C8`) ALMs, registers, M10K blocks, MLAB bits, DSPs, PLLs, `Fitter RAM Summary` instances, 4-corner timing slacks (setup, hold, recovery, removal, Fmax), unconstrained paths, and SDC/RAM warnings grouped by message ID (suppressing benign `"Inferred ... megafunction"` and `"synthesized away"` noise by default).
 - **`apdt quartus-compare` / `pocket_quartus_compare`:** Diffs two report directories side by side (resources, registers, MLAB bits, 4-corner slacks, RAM inference messages, and per-RAM deltas with hash/prefix/Clash-renumbering normalization and `--entries` plain-text breakdown).
-- **`apdt quartus-fit` / `pocket_quartus_fit_*`:** Syncs sources via `rsync`, runs several fits concurrently up to a cap sized from the VM's CPU and memory (`apdt quartus-fit config --max-concurrent <n|auto>`), queues FIFO when full or low on memory and counts external Quartus processes against the limit (`--if-busy queue|refuse`), injects `--top`, `--virtual-pins`, `--seed`, `--optimization-mode`, `--set-global KEY=VALUE`, explicit `--verilog`/`--sdc`, and Clash `--sanitize-identifiers` on the VM copy, detaches cleanly (`setsid` + `nohup` + `trap '' HUP`), and pulls/compares finished reports in one command.
+- **`apdt quartus-fit` / `pocket_quartus_fit_*`:** Syncs sources via `rsync`, runs several fits concurrently up to a cap sized from the VM's CPU and memory (`apdt quartus-fit config --max-concurrent <n|auto>`), queues FIFO when full or low on memory and counts external Quartus processes against the limit (`--if-busy queue|refuse`), injects `--top`, `--virtual-pins`, `--seed`, `--optimization-mode`, `--set-global KEY=VALUE`, explicit `--verilog`/`--sdc`, and Clash `--sanitize-identifiers` on the VM copy, detaches cleanly (`setsid` + `nohup` + `trap '' HUP`), `--map-only` runs for quick synthesis checks, prints queue position and estimated start/finish, `adopt` registers a run started outside apdt, and pulls/compares finished reports in one command.
 - **Waiting, events and results:** `apdt quartus-fit wait|run|watch` survive SSH blips (retry with back-off, `--max-unreachable-secs`) and exit with documented codes (`0` ok, `10` failed, `11` canceled, `12` lost, `20` timeout, `30` VM unreachable, `40` not found). `events` / `watch` give a derived, append-only event stream (queued, started, phases, batch items, errors, terminal state, pulled, results with ALM/registers/M10K/DSP/slack/Fmax and baseline deltas). `pull` always writes a `_apdt_job/` record with a SHA-256 manifest, even for failed jobs. `history` reads the local job registry, and `cancel` stops exactly one named job.
 
 ## Connect AI Agents (MCP & Skill)
@@ -73,7 +73,7 @@ One-click setup buttons for local MCP clients live in **MCP Server**, and one-cl
 
 Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan] [--token SECRET]`.
 
-The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **42 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
+The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **43 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
 
 ## CLI Quick Reference
 
@@ -95,7 +95,7 @@ apdt decode-bin <src.bin> <dest.png> [--json]
 apdt lint <package.zip|core-dir> [--json]
 apdt quartus-report [<dir>] [--summary] [--ram-warnings] [--all-ram-warnings] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
 apdt quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]
-apdt quartus-fit <config|start|status|history|cancel|events|watch|wait|pull|run> ... [--json]
+apdt quartus-fit <config|start|status|history|cancel|adopt|events|watch|wait|pull|run> ... [--json]
 apdt card <list|check|install-plan|install|eject|role> ... [--json]
 apdt check-card <card-root> [--core-id id] [--only-issues] [--json]
 apdt report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]

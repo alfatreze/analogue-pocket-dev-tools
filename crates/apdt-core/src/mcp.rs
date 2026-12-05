@@ -726,7 +726,7 @@ pub fn list_tools() -> Vec<Value> {
         ),
         tool_def(
             "pocket_quartus_fit_start",
-            "Sync project sources over rsync (if local_src is given) and start a disconnect-proof (setsid/nohup + SIGHUP-immune), flock-queued Quartus compile job on the configured SSH Linux VM. Expands leading ~/ in remote paths, uploads optional qsf_append_files, returns vm_busy/queued_behind if queuing behind another job, and returns immediately with job_id.",
+            "Sync project sources over rsync (if local_src is given) and start a disconnect-proof (setsid/nohup + SIGHUP-immune), flock-queued Quartus compile job on the configured SSH Linux VM. Expands leading ~/ in remote paths, uploads optional qsf_append_files, returns vm_busy/queued_behind/queue_position/est_start_at if queuing behind another job, adds an `eta` (est) from similar past fits, and returns immediately with job_id.",
             json!({
                 "type": "object",
                 "properties": {
@@ -739,6 +739,7 @@ pub fn list_tools() -> Vec<Value> {
                     "revision": { "type": "string", "description": "Optional Quartus revision (-c <revision>)." },
                     "command": { "type": "string", "description": "Custom shell command to execute inside remote_dir under the flock lock (instead of quartus_sh --flow compile)." },
                     "label": { "type": "string", "description": "Optional tag embedded in job_id and lock holder metadata." },
+                    "map_only": { "type": "boolean", "description": "Run only Analysis & Synthesis (quartus_map) for project/top_entity instead of the full compile flow. Pulls and summarizes the .map.rpt; cannot combine with command or update_mif. Gets its own duration estimate." },
                     "skip_sync": { "type": "boolean", "description": "Skip rsync upload even if local_src is provided." },
                     "extra_excludes": { "type": "array", "items": { "type": "string" } },
                     "if_busy": { "type": "string", "enum": ["queue", "refuse"], "description": "Behavior when VM flock lock or an external quartus_* process is running: 'queue' (default, waits in flock + external process loop) or 'refuse' (fails fast before syncing)." },
@@ -802,6 +803,33 @@ pub fn list_tools() -> Vec<Value> {
                 }
             }),
             ToolHints::destructive("Cancel VM Quartus Fit Job", true, false),
+        ),
+        tool_def(
+            "pocket_quartus_fit_adopt",
+            "Register a Quartus run that was started OUTSIDE apdt (by hand on the VM, by another tool) as a job record, so pocket_quartus_fit_status/events/pull and cancel work on it by job_id. A detached watcher on the VM follows the run's Quartus processes (those whose working directory is remote_dir, or the given pid) and records the final state from the flow report (or the Analysis & Synthesis summary of a map-only run). A run that already finished is recorded from its reports. Returns the job_id and state; the entry also lands in the local registry so history and ETA include it.",
+            json!({
+                "type": "object",
+                "required": ["remote_dir"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "remote_dir": { "type": "string", "description": "Directory on the VM the run uses as its working directory (supports ~/ expansion)." },
+                    "label": { "type": "string", "description": "Label for the job (defaults to the remote_dir name). The label family drives duration estimates." },
+                    "pid": { "type": "integer", "minimum": 2, "description": "Follow this process only, instead of every Quartus process under remote_dir." },
+                    "log_file": { "type": "string", "description": "Existing log file on the VM to expose as the job's fit.log (phases and progress come from it)." },
+                    "agent": { "type": "string" },
+                    "project_name": { "type": "string", "description": "Project name to record (match the name of past fits so ETAs use them)." },
+                    "git_branch": { "type": "string" }
+                }
+            }),
+            ToolHints {
+                title: "Adopt External VM Quartus Fit",
+                read_only: false,
+                destructive: false,
+                idempotent: false,
+                open_world: true,
+            },
         ),
         tool_def(
             "pocket_quartus_fit_events",
@@ -1827,6 +1855,7 @@ fn call_tool_inner(
                 revision: opt_str(args, "revision").map(str::to_string),
                 command: opt_str(args, "command").map(str::to_string),
                 label: opt_str(args, "label").map(str::to_string),
+                map_only: opt_bool(args, "map_only").unwrap_or(false),
                 skip_sync: opt_bool(args, "skip_sync").unwrap_or(false),
                 extra_excludes: str_vec(args, "extra_excludes"),
                 if_busy: opt_str(args, "if_busy").map(str::to_string),
@@ -1852,7 +1881,10 @@ fn call_tool_inner(
             let cfg_dir = quartus_fit::resolve_default_config_dir();
             let res = quartus_fit::start_fit(&SystemSshTransport, &cfg_dir, &input)?;
             quartus_registry::record_start(&cfg_dir, &input, &res);
-            json_tool_ok(&res)
+            let mut out = serde_json::to_value(&res)
+                .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+            quartus_registry::annotate_start_json(&cfg_dir, &input, &res, &mut out);
+            json_tool_ok(&out)
         }
         "pocket_quartus_fit_status" => {
             let input = FitStatusInput {
@@ -1903,6 +1935,30 @@ fn call_tool_inner(
                 .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
             quartus_registry::annotate_status_json(&cfg_dir, &res, &mut out);
             json_tool_ok(&out)
+        }
+        "pocket_quartus_fit_adopt" => {
+            let input = quartus_fit::AdoptFitInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                remote_dir: Some(req_str(args, "remote_dir")?.to_string()),
+                label: opt_str(args, "label").map(str::to_string),
+                pid: args
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok()),
+                log_file: opt_str(args, "log_file").map(str::to_string),
+                agent: opt_str(args, "agent").map(str::to_string),
+                project_name: opt_str(args, "project_name").map(str::to_string),
+                git_branch: opt_str(args, "git_branch").map(str::to_string),
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::adopt_fit(&SystemSshTransport, &cfg_dir, &input)?;
+            quartus_registry::record_adopt(&cfg_dir, &res);
+            json_tool_ok(&res)
         }
         "pocket_quartus_fit_events" => {
             let cfg_dir = quartus_fit::resolve_default_config_dir();

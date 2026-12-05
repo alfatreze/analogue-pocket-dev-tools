@@ -340,7 +340,7 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 42);
+    assert_eq!(tools.len(), 43);
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "pocket_list_mounted_cards",
@@ -2101,7 +2101,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     assert_eq!(health["protocolVersion"], PROTOCOL_VERSION);
     assert_eq!(health["originPolicy"], "localhost-only");
     assert_eq!(health["authRequired"], false);
-    assert_eq!(health["tools"], 42);
+    assert_eq!(health["tools"], 43);
     assert_eq!(health["resources"], 5);
     assert_eq!(health["resourceTemplates"], 2);
     assert_eq!(health["prompts"], 5);
@@ -2186,7 +2186,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
         Some(sid1.as_str())
     );
     let list_resp: Value = serde_json::from_slice(&body).expect("tools/list json");
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 42);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 43);
 
     // 8. POST /mcp tools/call pocket_skill_search
     let call_req = serde_json::to_string(&json!({
@@ -2277,7 +2277,7 @@ fn assert_no_disallowed_schema_constructs(val: &Value, path: &str) {
 #[test]
 fn mcp_tool_schemas_are_flat_and_typed_for_all_sdk_clients() {
     let tools = mcp::list_tools();
-    assert_eq!(tools.len(), 42);
+    assert_eq!(tools.len(), 43);
     for tool in &tools {
         let name = tool["name"].as_str().unwrap_or("<unnamed>");
         assert_no_disallowed_schema_constructs(&tool["inputSchema"], name);
@@ -4118,6 +4118,35 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
     assert!(last_script.contains("admit_wait"));
     assert!(last_script.contains("nohup sh"));
     assert!(last_script.contains("quartus_sh --flow compile 'core.qpf' -c 'pocket'"));
+
+    // map_only runs Analysis & Synthesis alone, by project name, and rejects `command`.
+    start_fit(
+        &transport,
+        cfg_dir.path(),
+        &StartFitInput {
+            local_src: Some(local_proj.path().to_string_lossy().into_owned()),
+            project: Some("core.qpf".into()),
+            revision: Some("pocket".into()),
+            label: Some("int5m_map".into()),
+            map_only: true,
+            ..Default::default()
+        },
+    )
+    .expect("start map-only fit");
+    let map_script = transport.scripts.borrow().last().unwrap().clone();
+    assert!(map_script.contains("quartus_map 'core' -c 'pocket'"));
+    assert!(!map_script.contains("--flow compile"));
+    let err = start_fit(
+        &transport,
+        cfg_dir.path(),
+        &StartFitInput {
+            command: Some("true".into()),
+            map_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.message.contains("map_only"));
 
     // 3. Dead PID without exit_code must classify as "lost" instead of hanging forever
     *transport.next_ssh_stdout.borrow_mut() = format!(

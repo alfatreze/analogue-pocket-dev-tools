@@ -138,6 +138,8 @@ pub(crate) fn positionals(args: &[String]) -> Vec<&str> {
                 | "--revision"
                 | "--cmd"
                 | "--label"
+                | "--pid"
+                | "--log"
                 | "--tail"
                 | "--output-subdir"
                 | "--baseline"
@@ -1279,7 +1281,7 @@ fn help() {
         "apdt — Analogue Pocket Dev Tools CLI & MCP Server (1:1 MCP parity)\n\
          \n\
          Commands:\n\
-           tools [--json]                         List all 42 MCP tools and their mapped CLI commands\n\
+           tools [--json]                         List all 43 MCP tools and their mapped CLI commands\n\
            call <tool> [<json>|--args-file <p>]   Invoke any MCP tool directly by name with JSON arguments\n\
            mcp [--http] [--port N] [--lan]        Start Model Context Protocol server (stdio or HTTP)\n\
            auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]\n\
@@ -1293,7 +1295,7 @@ fn help() {
            lint <package.zip|core-dir> [--json]\n\
            quartus-report [<dir>] [--map-rpt p] [--fit-rpt p] [--sta-rpt p] [--summary] [--ram-warnings] [--all-ram-warnings] [--json]\n\
            quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]\n\
-           quartus-fit <config|start|status|history|cancel|events|watch|wait|pull|run> ... [--json]\n\
+           quartus-fit <config|start|status|history|cancel|adopt|events|watch|wait|pull|run> ... [--json]\n\
            card <list|check|install-plan|install|eject|role> ... [--json]\n\
            check-card <card-root> [--core-id id] [--only-issues] [--json]\n\
            report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]\n\
