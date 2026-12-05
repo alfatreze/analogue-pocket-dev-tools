@@ -1115,6 +1115,10 @@ pub struct StartFitInput {
     pub label: Option<String>,
     /// Run only Analysis & Synthesis (`quartus_map`) instead of the full compile flow.
     pub map_only: bool,
+    /// Module parameter overrides, `[SCOPE:]NAME=VALUE` (see `quartus_param`).
+    pub set_params: Vec<String>,
+    /// How `set_params` are applied: `qsf` (default) or `source`.
+    pub set_param_via: Option<String>,
     pub skip_sync: bool,
     pub extra_excludes: Vec<String>,
     /// Behavior when VM lock or external Quartus process is active: `"queue"` (default) or `"refuse"`.
@@ -2167,6 +2171,8 @@ pub fn start_fit<T: SshTransport>(
     for pair in &input.global_assignments {
         clean_globals.push(validate_global_assignment(pair)?);
     }
+    let param_via = crate::quartus_param::parse_via(input.set_param_via.as_deref())?;
+    let clean_params = crate::quartus_param::validate_all(&input.set_params, param_via)?;
     let mut clean_verilog = Vec::with_capacity(input.verilog_files.len());
     for vf in &input.verilog_files {
         clean_verilog.push(validate_relative_input_path(vf, "verilog_file")?);
@@ -2562,10 +2568,19 @@ pub fn start_fit<T: SshTransport>(
         });
     let qsf_append_snippet =
         build_qsf_append_snippet(qsf_name_for_append.as_deref(), &staged_qsf_append);
+    let param_snippet = match param_via {
+        crate::quartus_param::ParamVia::Qsf => {
+            crate::quartus_param::qsf_snippet(qsf_name_for_append.as_deref(), &clean_params)
+        }
+        crate::quartus_param::ParamVia::Source => {
+            crate::quartus_param::source_snippet(&clean_params, &clean_verilog)
+        }
+    };
     let prep_parts: Vec<&str> = [
         mif_snippet.as_str(),
         qsf_prep.as_str(),
         qsf_append_snippet.as_str(),
+        param_snippet.as_str(),
     ]
     .into_iter()
     .filter(|s| !s.trim().is_empty())
@@ -2605,9 +2620,20 @@ pub fn start_fit<T: SshTransport>(
             .filter_map(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
             .collect::<Vec<_>>(),
         "virtual_pins": input.virtual_pins,
+        "set_param": clean_params.iter().map(|p| p.text()).collect::<Vec<_>>(),
+        "set_param_via": if clean_params.is_empty() { None } else { Some(if param_via == crate::quartus_param::ParamVia::Qsf { "qsf" } else { "source" }) },
     })
     .to_string();
 
+    // The qsf method checks the map report once the compile is done; the exit status stays the compile's.
+    let run_cmd = if clean_params.is_empty() || param_via != crate::quartus_param::ParamVia::Qsf {
+        compile_cmd.clone()
+    } else {
+        format!(
+            "{compile_cmd}; APDT_RC=$?; {}exit $APDT_RC",
+            crate::quartus_param::verify_snippet(&clean_params)
+        )
+    };
     let run_sh = render_run_script_full(
         &job_id,
         &remote_job_dir,
@@ -2623,7 +2649,7 @@ pub fn start_fit<T: SshTransport>(
         cfg.quartus_bin_dir.as_deref(),
         &sanitize_snippet,
         &prep_script,
-        &compile_cmd,
+        &run_cmd,
         &cfg.capacity_policy(),
     );
 

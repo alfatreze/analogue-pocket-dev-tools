@@ -68,11 +68,11 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ),
     (
         "pocket_quartus_fit_start",
-        "quartus-fit start [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> [--mif-target <glob>] | --cmd <command>) [--virtual-pins [--virtual-pins-except <port>]...] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <f>] [--sdc <f>] [--sanitize-identifiers] [--map-only] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]",
+        "quartus-fit start [--local-src <dir>] [--remote-dir <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> [--mif-target <glob>] | --cmd <command>) [--virtual-pins [--virtual-pins-except <port>]...] [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <f>] [--sdc <f>] [--sanitize-identifiers] [--set-param [SCOPE:]NAME=VALUE]... [--set-param-via qsf|source] [--map-only] [--if-busy queue|refuse] [--label <tag>] [--skip-sync]",
     ),
     (
         "pocket_quartus_fit_status",
-        "quartus-fit status [<job-id>] [--tail N] [--cancel] [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine]",
+        "quartus-fit status [<job-id>] [--tail N] [--brief] [--cancel] [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine]",
     ),
     ("pocket_quartus_fit_cancel", "quartus-fit cancel <job-id>"),
     (
@@ -1187,8 +1187,8 @@ Subcommands:\n\
            [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]...\n\
            [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]...\n\
            [--qsf-append <file>]... [--verilog <file>]... [--sdc <file>]... [--sanitize-identifiers]\n\
-           [--map-only] [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync]\n\
-  status   [<job-id>] [--tail N] [--cancel]\n\
+           [--set-param [SCOPE:]NAME=VALUE]... [--set-param-via qsf|source] [--map-only] [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync]\n\
+  status   [<job-id>] [--tail N] [--brief] [--cancel]\n\
            [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine]   (list mode)\n\
   history  [--label-prefix <p>] [--project <name>] [--limit N]   (local registry; no VM contact)\n\
   cancel   <job-id>\n\
@@ -1256,7 +1256,7 @@ usage: apdt quartus-fit start [--host <user@vm>] [--port <n>] [--identity <key>]
          [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]...\n\
          [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE]\n\
          [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers]\n\
-         [--map-only] [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync] [--json]\n\
+         [--set-param [SCOPE:]NAME=VALUE]... [--set-param-via qsf|source] [--map-only] [--if-busy queue|refuse] [--label <tag>] [--agent <name>] [--project-name <name>] [--branch <name>] [--skip-sync] [--json]\n\
 \n\
 Note: Jobs run detached on the VM (`setsid` + `nohup`, `trap '' HUP`); `--if-busy queue`\n\
 survives SSH or local shell close. `--remote-dir` supports `~` / `~/`. `--virtual-pins`\n\
@@ -1269,7 +1269,7 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
         }
         "start" => QUARTUS_FIT_START_USAGE,
         "status" => {
-            "usage: apdt quartus-fit status [--host <user@vm>] [--port <n>] [--identity <key>] [<job-id>] [--tail N] [--cancel] [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine] [--json]"
+            "usage: apdt quartus-fit status [--host <user@vm>] [--port <n>] [--identity <key>] [<job-id>] [--tail N] [--brief] [--cancel] [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine] [--json]"
         }
         "history" => {
             "usage: apdt quartus-fit history [--label-prefix <p>] [--project <name>] [--limit N] [--json]   (reads the local registry quartus-fit-jobs.jsonl; no VM contact)"
@@ -1287,7 +1287,7 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
             "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         "run" => {
-            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--map-only] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
+            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--set-param [SCOPE:]NAME=VALUE]... [--set-param-via qsf|source] [--map-only] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir>] [--full] [--json]"
         }
         _ => QUARTUS_FIT_HELP,
     }
@@ -1326,6 +1326,67 @@ fn clock_text(utc: &str) -> String {
         Some(local) => format!("{local} ({utc})"),
         None => utc.to_string(),
     }
+}
+
+/// One line for a job: state, current phase with its elapsed time, total elapsed and the ETA.
+fn brief_job_line(res: &Value, job: &Value, eta: &Value) -> String {
+    let id = job["job_id"].as_str().unwrap_or_default();
+    let state = job["state"].as_str().unwrap_or_default();
+    let mut out = format!("{id} · {state}");
+    let fit = res["active_fits"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|f| f["job_id"].as_str() == Some(id));
+    if let Some(f) = fit {
+        let phase = f["current_phase_label"].as_str().unwrap_or("running");
+        let in_phase = f["phases"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["label"].as_str() == Some(phase))
+            .and_then(|p| p["elapsed"].as_str());
+        match in_phase {
+            Some(el) => out.push_str(&format!(" · phase {phase} {el}")),
+            None => out.push_str(&format!(" · phase {phase}")),
+        }
+        if let Some(t) = f["total_elapsed"].as_str() {
+            out.push_str(&format!(" · total {t}"));
+        }
+    }
+    if let Some(ec) = job["exit_code"].as_i64() {
+        out.push_str(&format!(" · exit {ec}"));
+    }
+    if let Some(finish) = eta["finish_at"].as_str() {
+        out.push_str(&format!(
+            " · ETA {} (in {}, est)",
+            clock_text(finish),
+            rel_duration(eta["remaining_secs"].as_u64().unwrap_or(0))
+        ));
+    }
+    out
+}
+
+/// `status --brief`: the phase and ETA lines only, no log tail, resources or process lists.
+fn brief_status_text(res: &Value) -> String {
+    if let Some(job) = res.get("job").filter(|v| !v.is_null()) {
+        return brief_job_line(res, job, &res["eta"]);
+    }
+    let mut lines = Vec::new();
+    if let Some(line) = capacity_line(&res["capacity"]) {
+        lines.push(format!("capacity: {line}"));
+    }
+    for job in res["recent_jobs"].as_array().into_iter().flatten() {
+        let state = job["state"].as_str().unwrap_or_default();
+        if state == "running" || state == "queued" {
+            let id = job["job_id"].as_str().unwrap_or_default();
+            lines.push(brief_job_line(res, job, &res["eta_by_job"][id]));
+        }
+    }
+    if lines.is_empty() {
+        lines.push("no queued or running fits".into());
+    }
+    lines.join("\n")
 }
 
 /// Queue position, estimated start and estimated finish for a `start` result.
@@ -1453,6 +1514,13 @@ fn parse_start_payload(args: &[String]) -> Result<Value, String> {
     }
     if flag(args, "--map-only") {
         obj.insert("map_only".into(), json!(true));
+    }
+    let set_params = values(args, "--set-param");
+    if !set_params.is_empty() {
+        obj.insert("set_params".into(), json!(set_params));
+    }
+    if let Some(via) = value(args, "--set-param-via") {
+        obj.insert("set_param_via".into(), json!(via));
     }
     if flag(args, "--virtual-pins") {
         obj.insert("virtual_pins".into(), json!(true));
@@ -1965,8 +2033,12 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             if let Some(id) = job_id {
                 obj.insert("job_id".into(), json!(id));
             }
+            let brief = flag(rest, "--brief") && sub == "status";
             if let Some(tail) = parse_opt_usize(rest, "--tail")? {
                 obj.insert("tail_lines".into(), json!(tail));
+            } else if brief {
+                // Brief output never shows the log, so do not fetch it.
+                obj.insert("tail_lines".into(), json!(0));
             }
             if cancel {
                 obj.insert("cancel".into(), json!(true));
@@ -1994,6 +2066,9 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             };
             let res = invoke_with_cli_callbacks(tool, &Value::Object(obj))?;
             emit(json_out, &res, || {
+                if brief {
+                    return brief_status_text(&res);
+                }
                 let busy = res["vm_busy"].as_bool().unwrap_or(false);
                 if let Some(job) = res.get("job").filter(|v| !v.is_null()) {
                     let mut out = format!(
@@ -2214,5 +2289,60 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
         other => Err(format!(
             "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, adopt, events, watch, wait, pull, run)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod brief_tests {
+    use super::*;
+
+    #[test]
+    fn brief_job_line_shows_phase_total_and_eta() {
+        let res = json!({
+            "job": {"job_id": "fit-1-x", "state": "running"},
+            "active_fits": [{
+                "job_id": "fit-1-x",
+                "current_phase_label": "fit",
+                "total_elapsed": "00:41:10",
+                "phases": [
+                    {"label": "map", "state": "done", "elapsed": "00:16:41"},
+                    {"label": "fit", "state": "running", "elapsed": "00:24:29"}
+                ]
+            }],
+            "eta": {"finish_at": "2026-12-05T18:00:00Z", "remaining_secs": 4500, "label": "est"}
+        });
+        let line = brief_status_text(&res);
+        assert!(!line.contains('\n'), "{line}");
+        assert!(line.starts_with("fit-1-x · running · phase fit 00:24:29 · total 00:41:10"));
+        assert!(
+            line.contains("ETA ") && line.contains("in 1h 15m, est)"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn brief_status_without_eta_or_phase_stays_one_line() {
+        let res = json!({"job": {"job_id": "fit-2-y", "state": "succeeded", "exit_code": 0}});
+        assert_eq!(brief_status_text(&res), "fit-2-y · succeeded · exit 0");
+    }
+
+    #[test]
+    fn brief_list_mode_lists_only_queued_and_running_fits() {
+        let res = json!({
+            "recent_jobs": [
+                {"job_id": "a", "state": "running"},
+                {"job_id": "b", "state": "queued"},
+                {"job_id": "c", "state": "succeeded"}
+            ],
+            "eta_by_job": {"a": {"finish_at": "2026-12-05T18:00:00Z", "remaining_secs": 60}}
+        });
+        let text = brief_status_text(&res);
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("a · running") && text.contains("b · queued"));
+        assert!(!text.contains("c · succeeded"));
+        assert_eq!(
+            brief_status_text(&json!({"recent_jobs": []})),
+            "no queued or running fits"
+        );
     }
 }

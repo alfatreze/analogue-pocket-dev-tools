@@ -160,6 +160,8 @@ pub(crate) fn positionals(args: &[String]) -> Vec<&str> {
                 | "--seed"
                 | "--optimization-mode"
                 | "--set-global"
+                | "--set-param"
+                | "--set-param-via"
                 | "--verilog"
                 | "--sdc"
         ) {

@@ -51,6 +51,9 @@ pub struct RegistryEntry {
     pub optimization_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub set_global: Vec<String>,
+    /// `[SCOPE:]NAME=VALUE` module parameter overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub set_param: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +198,7 @@ pub fn entry_from_start(input: &StartFitInput, res: &StartFitResult) -> Registry
         seed: input.seed,
         optimization_mode: input.optimization_mode.clone(),
         set_global: input.global_assignments.clone(),
+        set_param: input.set_params.clone(),
         top: input.top_entity.clone(),
         revision: input.revision.clone(),
         map_only: input.map_only,
@@ -369,6 +373,9 @@ fn merge_into(cur: &mut RegistryEntry, new: RegistryEntry) {
     take!(recorded_at);
     if !new.set_global.is_empty() {
         cur.set_global = new.set_global;
+    }
+    if !new.set_param.is_empty() {
+        cur.set_param = new.set_param;
     }
     if !new.qsf_append.is_empty() {
         cur.qsf_append = new.qsf_append;

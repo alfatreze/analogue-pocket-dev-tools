@@ -4136,6 +4136,54 @@ fn quartus_fit_config_validation_escaping_and_mock_ssh_pipeline() {
     let map_script = transport.scripts.borrow().last().unwrap().clone();
     assert!(map_script.contains("quartus_map 'core' -c 'pocket'"));
     assert!(!map_script.contains("--flow compile"));
+    // set_params: validated before anything runs, then wired into the job script.
+    for bad in [
+        StartFitInput {
+            project: Some("core.qpf".into()),
+            set_params: vec!["NOEQUALS".into()],
+            ..Default::default()
+        },
+        StartFitInput {
+            project: Some("core.qpf".into()),
+            set_params: vec!["A=1".into()],
+            set_param_via: Some("magic".into()),
+            ..Default::default()
+        },
+    ] {
+        assert!(start_fit(&transport, cfg_dir.path(), &bad).is_err());
+    }
+    start_fit(
+        &transport,
+        cfg_dir.path(),
+        &StartFitInput {
+            local_src: Some(local_proj.path().to_string_lossy().into_owned()),
+            project: Some("core.qpf".into()),
+            label: Some("int5m_param".into()),
+            set_params: vec!["POLY_SEQ=3".into()],
+            ..Default::default()
+        },
+    )
+    .expect("start fit with a parameter override");
+    let param_script = transport.scripts.borrow().last().unwrap().clone();
+    assert!(param_script.contains("set_parameter -name POLY_SEQ 3"));
+    assert!(param_script.contains("apdt_param_check"));
+    assert!(param_script.contains("\"set_param\":[\"POLY_SEQ=3\"]"));
+    start_fit(
+        &transport,
+        cfg_dir.path(),
+        &StartFitInput {
+            local_src: Some(local_proj.path().to_string_lossy().into_owned()),
+            project: Some("core.qpf".into()),
+            label: Some("int5m_src".into()),
+            set_params: vec!["leaf:POLY_SEQ=3".into()],
+            set_param_via: Some("source".into()),
+            ..Default::default()
+        },
+    )
+    .expect("start fit with a source parameter override");
+    let src_script = transport.scripts.borrow().last().unwrap().clone();
+    assert!(src_script.contains("python3 -") && src_script.contains("leaf\tPOLY_SEQ\t3"));
+    assert!(!src_script.contains("apdt_param_check"));
     let err = start_fit(
         &transport,
         cfg_dir.path(),

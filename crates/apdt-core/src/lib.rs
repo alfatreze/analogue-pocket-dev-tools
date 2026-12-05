@@ -42,6 +42,7 @@ pub mod quartus_capacity;
 pub mod quartus_events;
 pub mod quartus_fit;
 pub mod quartus_notice;
+pub mod quartus_param;
 pub mod quartus_registry;
 pub mod quartus_report;
 pub mod quartus_wait;
