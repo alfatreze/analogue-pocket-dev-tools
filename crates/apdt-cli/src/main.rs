@@ -138,6 +138,7 @@ pub(crate) fn positionals(args: &[String]) -> Vec<&str> {
                 | "--revision"
                 | "--cmd"
                 | "--cable"
+                | "--grep"
                 | "--idcode"
                 | "--label"
                 | "--pid"
@@ -287,10 +288,31 @@ fn parse_native_dims(raw: &str) -> Result<(usize, usize), String> {
 }
 
 fn run_report_code(args: &[String], json: bool) -> Result<(), String> {
+    let grep = value(args, "--grep");
+    let rows = flag(args, "--rows") || flag(args, "--table") || grep.is_some();
+    // Rows are listed (text) or filtered (JSON); a report is trimmed to the matches when grepping.
+    let finish = |report: &mut taud::TaudReport| -> String {
+        let counts = grep.map(|g| report.filter_rows(g));
+        let mut out = report.rows_table();
+        if let Some((kept, total)) = counts {
+            out.push_str(&format!("\n{kept} of {total} rows match"));
+        }
+        out
+    };
     if let Some(text) = value(args, "--text") {
-        let r = taud::parse_text(text).map_err(|e| e.to_string())?;
-        return emit(json, &r, || {
-            format!("{} · {} · {} tests", r.profile, r.verdict, r.tests.len())
+        let mut r = taud::parse_text(text).map_err(|e| e.to_string())?;
+        let summary = format!("{} · {} · {} tests", r.profile, r.verdict, r.tests.len());
+        let hint = row_hint(&r);
+        if json {
+            if let Some(g) = grep {
+                r.filter_rows(g);
+            }
+            return emit(json, &r, String::new);
+        }
+        let table = rows.then(|| finish(&mut r));
+        return emit(json, &r, || match table {
+            Some(t) => t,
+            None => format!("{summary}{hint}"),
         });
     }
     if let Some(code) = value(args, "--code") {
@@ -304,15 +326,32 @@ fn run_report_code(args: &[String], json: bool) -> Result<(), String> {
     }
     let pos = positionals(args);
     let img = pos.first().copied().ok_or(
-        "usage: apdt report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...'",
+        "usage: apdt report-code <image.png|jpg> [--native WxH] [--rows|--table] [--grep <text>] | --text 'TAUD1:...' | --code 'XXXXXX-...'",
     )?;
     let native = value(args, "--native").map(parse_native_dims).transpose()?;
     let opts = tpg::DecodeOptions {
         native,
         ..tpg::DecodeOptions::default()
     };
-    let decoded = tpg::decode_report_code_file(Path::new(img), &opts).map_err(|e| e.to_string())?;
+    let mut decoded =
+        tpg::decode_report_code_file(Path::new(img), &opts).map_err(|e| e.to_string())?;
+    let hint = decoded
+        .taud_report
+        .as_ref()
+        .map(row_hint)
+        .unwrap_or_default();
+    if json && let (Some(g), Some(r)) = (grep, decoded.taud_report.as_mut()) {
+        r.filter_rows(g);
+    }
+    let table = if rows && !json {
+        decoded.taud_report.as_mut().map(&finish)
+    } else {
+        None
+    };
     emit(json, &decoded, || {
+        if let Some(t) = table {
+            return t;
+        }
         let mut line = format!(
             "tier {} · {}x{} · {} bytes",
             decoded.tier.as_str(),
@@ -322,7 +361,7 @@ fn run_report_code(args: &[String], json: bool) -> Result<(), String> {
         );
         if let Some(ref tau) = decoded.taud_report {
             line.push_str(&format!(
-                " · {} · {} ({} tests)",
+                " · {} · {} ({} tests){hint}",
                 tau.profile,
                 tau.verdict,
                 tau.tests.len()
@@ -336,6 +375,16 @@ fn run_report_code(args: &[String], json: bool) -> Result<(), String> {
         }
         line
     })
+}
+
+/// Tells a plain `report-code` run that rows exist (they sit in `entries`, not in the summary).
+fn row_hint(r: &taud::TaudReport) -> String {
+    let n = r.entries.info_rows.len() + r.entries.track_info.len();
+    if n == 0 {
+        String::new()
+    } else {
+        format!(" · {n} info rows (--rows lists them, --grep <text> filters)")
+    }
 }
 
 fn run_settings(args: &[String], json: bool) -> Result<(), String> {
@@ -1303,7 +1352,7 @@ fn help() {
            quartus-fit <config|start|status|history|cancel|adopt|events|watch|wait|pull|run> ... [--json]\n\
            card <list|check|install-plan|install|eject|role> ... [--json]\n\
            check-card <card-root> [--core-id id] [--only-issues] [--json]\n\
-           report-code <image.png|jpg> [--native WxH] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]\n\
+           report-code <image.png|jpg> [--native WxH] [--rows|--table] [--grep <text>] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]\n\
            settings <interact_persist.json> [--mode settings|check_summary] [--json]\n\
            screenshots <card-root> [--json]\n\
            role <card-root> [real|test] [--json]\n\

@@ -1066,7 +1066,8 @@ pub fn list_tools() -> Vec<Value> {
                     "native_width": { "type": "integer", "description": "Original framebuffer width when decoding a resized Tier R grid (requires native_height)." },
                     "native_height": { "type": "integer", "description": "Original framebuffer height when decoding a resized Tier R grid (requires native_width)." },
                     "text": { "type": "string", "description": "Direct TAUD1:... payload text to parse." },
-                    "short_code": { "type": "string", "description": "Direct 36-character Tau Alpha short code (XXXXXX-...)." }
+                    "short_code": { "type": "string", "description": "Direct 36-character Tau Alpha short code (XXXXXX-...)." },
+                    "grep": { "type": "string", "description": "Keep only the report rows (tests, info_rows, track_info) whose text contains this string, case-insensitively; adds rows_matched and rows_total." }
                 }
             }),
             ToolHints::read_only("Decode Pocket Report Code"),
@@ -2394,8 +2395,14 @@ fn call_tool_inner(
                     native,
                     ..tpg::DecodeOptions::default()
                 };
-                let decoded = tpg::decode_report_code_file(Path::new(img_path), &opts)?;
+                let mut decoded = tpg::decode_report_code_file(Path::new(img_path), &opts)?;
+                let counts = match (opt_str(args, "grep"), decoded.taud_report.as_mut()) {
+                    (Some(g), Some(r)) => Some(r.filter_rows(g)),
+                    _ => None,
+                };
                 json_tool_ok(&json!({
+                    "rows_matched": counts.map(|c| c.0),
+                    "rows_total": counts.map(|c| c.1),
                     "kind": "image_report_code",
                     "tier": decoded.tier.as_str(),
                     "width": decoded.width,
@@ -2408,8 +2415,11 @@ fn call_tool_inner(
                     "pocket_meta": decoded.pocket_meta,
                 }))
             } else if let Some(text) = opt_str(args, "text") {
-                let report = taud::parse_text(text)?;
+                let mut report = taud::parse_text(text)?;
+                let counts = opt_str(args, "grep").map(|g| report.filter_rows(g));
                 json_tool_ok(&json!({
+                    "rows_matched": counts.map(|c| c.0),
+                    "rows_total": counts.map(|c| c.1),
                     "kind": "taud_text",
                     "taud_report": report,
                 }))

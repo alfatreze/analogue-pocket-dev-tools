@@ -1,6 +1,6 @@
 # `apdt` CLI & MCP Server Reference
 
-Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.5.8`).
+Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.5.9`).
 
 > [!TIP]
 > Most `apdt` CLI subcommands accept `--json` for machine-readable output, the desktop app automatically keeps a user-writable `apdt` CLI synced into `PATH` from its bundled sidecar, and the MCP server exposes the exact same underlying `apdt-core` engine over **Streamable HTTP** (`127.0.0.1:41737/mcp`) and **stdio** (`apdt mcp`).
@@ -297,10 +297,12 @@ Each subcommand supports detailed per-subcommand usage and examples via `apdt ca
 Decode any `pocket-testkit` or Tau Alpha report code from a PNG/JPEG screenshot or photo (Tier L lossless grid, Tier R robust grid including resized copies via `--native WxH`, Tier Q QR with 1×–4× upscaling, plus Analogue Pocket screenshot trailer metadata), or decode pasted `TAUD1:...` text or a 36-char Tau Alpha short code.
 
 ```bash
-apdt report-code <image.png|jpg> [--native WxH] [--json]
-apdt report-code --text 'TAUD1:...' [--json]
+apdt report-code <image.png|jpg> [--native WxH] [--rows|--table] [--grep <text>] [--json]
+apdt report-code --text 'TAUD1:...' [--rows|--table] [--grep <text>] [--json]
 apdt report-code --code 'XXXXXX-...' [--json]
 ```
+
+A plain run prints one summary line, with the number of info rows when the report has any. `--rows` (alias `--table`) prints the tests, info rows and track-info rows as a table. `--grep <text>` keeps only rows whose text contains the string, case-insensitively (it implies `--rows` in text mode), and prints `N of M rows match`. With `--json`, `--grep` trims `taud_report.tests`, `taud_report.entries.info_rows` and `taud_report.entries.track_info` to the matches (the other entries stay); MCP `grep` on `pocket_decode_report_code` does the same and adds `rows_matched` / `rows_total`.
 
 #### `apdt settings` *(Tau-specific)*
 
@@ -585,7 +587,7 @@ All fields optional; omitted fields stay untouched:
 | --- | --- | --- | --- |
 | `pocket_card_role` | **W/Idem** | `card_root` | `[Tau-specific]` `set_role` (`"real"` \| `"test"`). Reads or sets `.omega-role` safeguard on `card_root`. |
 | `pocket_decode_screenshot_report` | **RO** | `png_path` | `[Tau-specific]` Decodes a Tau Alpha `TAUD1` QR (1×–4× upscaled, PNG or JPEG) or `TPG2`/`TPG1` pixel-grid report into structured `TaudReport` data. |
-| `pocket_decode_report_code` | **RO** | *(one of)* | `image_path` (with optional `native_width` + `native_height`), `text` (`TAUD1:...`), or `short_code` (36-char Tau Alpha code). Decodes general `pocket-testkit` (Tier L/R/Q, PNG/JPEG, any screen size) + Pocket PNG trailer metadata alongside Tau Alpha reports. |
+| `pocket_decode_report_code` | **RO** | *(one of)* | `image_path` (with optional `native_width` + `native_height`), `text` (`TAUD1:...`), or `short_code` (36-char Tau Alpha code). Decodes general `pocket-testkit` (Tier L/R/Q, PNG/JPEG, any screen size) + Pocket PNG trailer metadata alongside Tau Alpha reports. Optional `grep` keeps only matching tests, `info_rows` and `track_info` rows (case-insensitive) and returns `rows_matched` / `rows_total`. |
 | `pocket_read_persisted_settings` | **RO** | `path` | `[Tau-specific]` `mode` (`"settings"` \| `"check_summary"`, default `"settings"`). Decodes `interact_persist.json`. |
 | `pocket_collect_diagnostics` | **W** | `card_root` | `dest_zip_dir` (writes diagnostic `.zip` when given), `limit` (`0..50` screenshots). |
 | `pocket_builds_list` | **RO** | `builds_dir` | `suggest_next_from` (seed version/name), `field` (`core_id` \| `shortname` \| `version` \| `file`). Scans build directories and computes next incremented build identifier. |

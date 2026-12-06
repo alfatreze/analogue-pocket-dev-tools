@@ -123,7 +123,7 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ("pocket_decode_screenshot_report", "report-code <image.png>"),
     (
         "pocket_decode_report_code",
-        "report-code <image.png|jpg> [--native WxH] | --text <TAUD1:...> | --code <short-code>",
+        "report-code <image.png|jpg> [--native WxH] [--rows|--table] [--grep <text>] | --text <TAUD1:...> | --code <short-code>",
     ),
     (
         "pocket_read_persisted_settings",

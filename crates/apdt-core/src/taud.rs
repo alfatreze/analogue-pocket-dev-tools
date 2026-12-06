@@ -444,6 +444,68 @@ pub struct TaudReport {
     pub verdict: String,
 }
 
+impl TaudReport {
+    /// Keeps only the rows (tests, info rows, track-info rows) whose text contains `pattern`
+    /// (case-insensitive). Returns `(kept, total)` over those three row lists. The other
+    /// entries (build, memory, ...) are left as they are.
+    pub fn filter_rows(&mut self, pattern: &str) -> (usize, usize) {
+        let p = pattern.to_lowercase();
+        let hit = |parts: &[&str]| parts.iter().any(|s| s.to_lowercase().contains(&p));
+        let total = self.tests.len() + self.entries.info_rows.len() + self.entries.track_info.len();
+        self.tests.retain(|t| hit(&[&t.name, &t.result]));
+        self.entries
+            .info_rows
+            .retain(|r| hit(&[&r.label, &r.value]));
+        self.entries
+            .track_info
+            .retain(|r| hit(&[&r.which, &r.label, &r.value]));
+        let kept = self.tests.len() + self.entries.info_rows.len() + self.entries.track_info.len();
+        (kept, total)
+    }
+
+    /// Plain-text table of the tests, info rows and track-info rows (after any `filter_rows`).
+    pub fn rows_table(&self) -> String {
+        let mut out = String::new();
+        if !self.tests.is_empty() {
+            out.push_str("Tests\n");
+            let w = self.tests.iter().map(|t| t.name.len()).max().unwrap_or(0);
+            for t in &self.tests {
+                out.push_str(&format!("  {:<w$}  {}  {}\n", t.name, t.result, t.value));
+            }
+        }
+        if !self.entries.info_rows.is_empty() {
+            out.push_str("Info rows\n");
+            let w = self
+                .entries
+                .info_rows
+                .iter()
+                .map(|r| r.label.len())
+                .max()
+                .unwrap_or(0);
+            for r in &self.entries.info_rows {
+                out.push_str(&format!("  {:>3}  {:<w$}  {}\n", r.row, r.label, r.value));
+            }
+        }
+        if !self.entries.track_info.is_empty() {
+            out.push_str("Track info\n");
+            let w = self
+                .entries
+                .track_info
+                .iter()
+                .map(|r| r.label.len())
+                .max()
+                .unwrap_or(0);
+            for r in &self.entries.track_info {
+                out.push_str(&format!("  {:<6}  {:<w$}  {}\n", r.which, r.label, r.value));
+            }
+        }
+        if out.is_empty() {
+            out.push_str("no rows\n");
+        }
+        out.trim_end().to_string()
+    }
+}
+
 /// Strips the `TAUD1:` prefix and decodes the base64url payload (no padding,
 /// matching how the firmware encoder emits it). Whitespace anywhere in
 /// `text` is removed first, the same defensive normalisation the Python
