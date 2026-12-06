@@ -149,6 +149,7 @@ pub const JOB_RECORD_FILES: &[&str] = &[
     "exit_code",
     "waiting_on",
     "events.ndjson",
+    "macros.txt",
 ];
 
 /// Local sub-directory (inside the pull output dir) holding the job record + manifest.
@@ -1807,6 +1808,116 @@ pub fn detect_git_project_and_branch(local_src: Option<&str>) -> (Option<String>
     (fallback_proj, None)
 }
 
+/// Short (8 char) git hash of the repository containing `local_src` (or the current directory) and
+/// whether it has uncommitted or untracked changes under `src/fpga`. `(None, None)` outside git.
+pub fn detect_git_commit_and_rtl_dirty(local_src: Option<&str>) -> (Option<String>, Option<bool>) {
+    let start = local_src
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .or_else(|| std::env::current_dir().ok());
+    let Some(mut dir) = start else {
+        return (None, None);
+    };
+    if dir.is_file()
+        && let Some(p) = dir.parent()
+    {
+        dir = p.to_path_buf();
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    };
+    let Some(top) = git(&["rev-parse", "--show-toplevel"]) else {
+        return (None, None);
+    };
+    let Some(commit) = git(&["rev-parse", "--short=8", "HEAD"]).filter(|c| !c.is_empty()) else {
+        return (None, None);
+    };
+    let dirty = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&top)
+        .args(["status", "--porcelain", "--", "src/fpga"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| !o.stdout.iter().all(u8::is_ascii_whitespace));
+    (Some(commit), dirty)
+}
+
+/// Shell snippet (run inside the job prep, after every QSF edit) saving the `VERILOG_MACRO` lines of
+/// the effective QSF to `$JOB_DIR/macros.txt`, which `pull --manifest` turns into the macro list.
+pub fn macros_capture_snippet(qsf_name: Option<&str>) -> String {
+    let pick = match qsf_name {
+        Some(q) => format!("APDT_MQ={}\n", shell_quote(q)),
+        None => "APDT_MQ=$(ls -1 *.qsf 2>/dev/null | head -n 1)\n".to_string(),
+    };
+    format!(
+        "{pick}if [ -n \"$APDT_MQ\" ] && [ -f \"$APDT_MQ\" ]; then grep -h 'VERILOG_MACRO' \"$APDT_MQ\" > \"$JOB_DIR/macros.txt\" 2>/dev/null; else : > \"$JOB_DIR/macros.txt\"; fi\n:\n"
+    )
+}
+
+/// Bare, sorted, de-duplicated macro names from QSF `VERILOG_MACRO` lines. Quotes are optional,
+/// `NAME=VALUE` keeps only `NAME`, and a macro whose value is exactly `0` is dropped.
+pub fn parse_macro_names(text: &str) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('#') {
+            continue;
+        }
+        let Some(idx) = t.find("VERILOG_MACRO") else {
+            continue;
+        };
+        let rest = t[idx + "VERILOG_MACRO".len()..].trim_start();
+        let tok = if let Some(q) = rest.strip_prefix('"') {
+            q.split('"').next().unwrap_or("")
+        } else {
+            rest.split_whitespace().next().unwrap_or("")
+        };
+        let (name, val) = match tok.split_once('=') {
+            Some((n, v)) => (n.trim(), Some(v.trim())),
+            None => (tok.trim(), None),
+        };
+        if name.is_empty() || val == Some("0") {
+            continue;
+        }
+        names.insert(name.to_string());
+    }
+    names.into_iter().collect()
+}
+
+/// Render the `<rbf>.json` sidecar: exactly the seven keys the packager expects, in order, with a
+/// 1-space indent and a trailing newline.
+pub fn render_rbf_manifest(
+    name: &str,
+    seed: Option<i64>,
+    macros: &[String],
+    rbf_sha256: &str,
+    append: Option<&str>,
+    commit: &str,
+    rtl_dirty: bool,
+) -> String {
+    let j = |v: &str| serde_json::to_string(v).unwrap_or_else(|_| "\"\"".into());
+    let list = macros.iter().map(|m| j(m)).collect::<Vec<_>>().join(", ");
+    format!(
+        "{{\n \"name\": {},\n \"seed\": {},\n \"macros\": [{}],\n \"rbf_sha256\": {},\n \"append\": {},\n \"commit\": {},\n \"rtl_dirty\": {}\n}}\n",
+        j(name),
+        seed.map_or("null".to_string(), |n| n.to_string()),
+        list,
+        j(rbf_sha256),
+        append.map_or("null".to_string(), j),
+        j(commit),
+        rtl_dirty
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_run_script(
     job_id: &str,
@@ -2576,11 +2687,13 @@ pub fn start_fit<T: SshTransport>(
             crate::quartus_param::source_snippet(&clean_params, &clean_verilog)
         }
     };
+    let macros_snippet = macros_capture_snippet(qsf_name_for_append.as_deref());
     let prep_parts: Vec<&str> = [
         mif_snippet.as_str(),
         qsf_prep.as_str(),
         qsf_append_snippet.as_str(),
         param_snippet.as_str(),
+        macros_snippet.as_str(),
     ]
     .into_iter()
     .filter(|s| !s.trim().is_empty())
@@ -2604,6 +2717,8 @@ pub fn start_fit<T: SshTransport>(
         .map(str::to_string)
         .or(auto_branch);
 
+    let (staged_commit, staged_rtl_dirty) =
+        detect_git_commit_and_rtl_dirty(input.local_src.as_deref());
     let requested_json = serde_json::json!({
         "project": proj_file,
         "revision": clean_rev,
@@ -2619,6 +2734,9 @@ pub fn start_fit<T: SshTransport>(
             .iter()
             .filter_map(|f| Path::new(f).file_name().and_then(|n| n.to_str()))
             .collect::<Vec<_>>(),
+        "qsf_append_given": input.qsf_append_files,
+        "staged_commit": staged_commit,
+        "staged_rtl_dirty": staged_rtl_dirty,
         "virtual_pins": input.virtual_pins,
         "set_param": clean_params.iter().map(|p| p.text()).collect::<Vec<_>>(),
         "set_param_via": if clean_params.is_empty() { None } else { Some(if param_via == crate::quartus_param::ParamVia::Qsf { "qsf" } else { "source" }) },
@@ -4908,6 +5026,10 @@ pub struct PullFitInput {
     pub extra_files: Vec<String>,
     pub baseline_dir: Option<String>,
     pub summary: Option<bool>,
+    /// Write `<rbf>.json` beside the pulled RBF (needs `include_rbf` and a job id).
+    pub manifest: bool,
+    /// Replace an existing `<rbf>.json` whose `rbf_sha256` differs.
+    pub force_manifest: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -4936,6 +5058,12 @@ pub struct PullFitResult {
     pub report: Option<QuartusReportSummary>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub compare: Option<QuartusCompareSummary>,
+    /// Path of the `<rbf>.json` sidecar written by `manifest` (the packager's bitstream manifest).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub rbf_manifest: Option<String>,
     /// Directory the comparison used as baseline (the pulled copy when `--baseline` was a job id).
     #[cfg_attr(
         feature = "serde",
@@ -5009,6 +5137,18 @@ pub fn pull_fit<T: SshTransport>(
         ));
     }
     tcc_guard::check_path_accessible_default(local_out)?;
+    if input.manifest && !input.include_rbf {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "--manifest needs --include-rbf: the manifest describes the pulled .rbf, and without it there is nothing to describe.",
+        ));
+    }
+    if input.manifest && input.job_id.is_none() {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "--manifest needs a job id: the manifest is built from the job record, which a --remote-dir pull does not have.",
+        ));
+    }
 
     let mut clean_extra_files = Vec::with_capacity(input.extra_files.len());
     for pat in &input.extra_files {
@@ -5320,6 +5460,17 @@ pub fn pull_fit<T: SshTransport>(
         manifest_path = Some(mp.to_string_lossy().into_owned());
     }
 
+    let mut rbf_manifest = None;
+    if input.manifest {
+        rbf_manifest = Some(write_rbf_manifest(
+            local_out,
+            &pulled_files,
+            &record_dir,
+            &record_kv,
+            input.force_manifest,
+        )?);
+    }
+
     Ok(PullFitResult {
         host: conn.host,
         remote_output_dir,
@@ -5330,6 +5481,7 @@ pub fn pull_fit<T: SshTransport>(
         manifest: manifest_path,
         report,
         compare,
+        rbf_manifest,
         baseline_dir: baseline_resolved,
         baseline_age_secs,
         baseline_warning,
@@ -5383,6 +5535,95 @@ pub(crate) fn parse_utc_secs(ts: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+fn write_rbf_manifest(
+    local_out: &Path,
+    pulled_files: &[String],
+    record_dir: &Path,
+    kv: &BTreeMap<String, String>,
+    force: bool,
+) -> Result<String, TauError> {
+    let rbf = pulled_files
+        .iter()
+        .map(Path::new)
+        .find(|p| p.extension().is_some_and(|e| e == "rbf"))
+        .ok_or_else(|| {
+            TauError::e(
+                ErrorCode::NotFound,
+                format!(
+                    "--manifest: no .rbf in the job's output (pulled into {}); no manifest written.",
+                    local_out.display()
+                ),
+            )
+        })?;
+    let sha = sha256_hex(rbf).ok_or_else(|| {
+        TauError::e(
+            ErrorCode::Io,
+            format!("--manifest: cannot read {}.", rbf.display()),
+        )
+    })?;
+    let req: serde_json::Value = kv
+        .get("REQ_JSON")
+        .and_then(|r| serde_json::from_str(r).ok())
+        .unwrap_or(serde_json::Value::Null);
+    let old_job = |what: &str| {
+        TauError::e(
+            ErrorCode::NotFound,
+            format!(
+                "--manifest: the job record has no {what} (job started by an apdt older than v0.5.7, or outside a git checkout); no manifest written."
+            ),
+        )
+    };
+    let commit = req
+        .get("staged_commit")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| old_job("staged commit"))?;
+    let dirty = req
+        .get("staged_rtl_dirty")
+        .and_then(serde_json::Value::as_bool)
+        .ok_or_else(|| old_job("staged src/fpga state"))?;
+    let macros_txt = fs::read_to_string(record_dir.join("macros.txt"))
+        .map_err(|_| old_job("macros.txt (effective QSF macros)"))?;
+    let name = kv.get("LABEL").map(String::as_str).unwrap_or_default();
+    let append = req
+        .get("qsf_append_given")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(serde_json::Value::as_str);
+    let body = render_rbf_manifest(
+        name,
+        req.get("seed").and_then(serde_json::Value::as_i64),
+        &parse_macro_names(&macros_txt),
+        &sha,
+        append,
+        commit,
+        dirty,
+    );
+    let mut fname = rbf.file_name().unwrap_or_default().to_os_string();
+    fname.push(".json");
+    let target = rbf.with_file_name(fname);
+    if target.exists() && !force {
+        let existing = fs::read_to_string(&target)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+        let old_sha = existing
+            .as_ref()
+            .and_then(|v| v.get("rbf_sha256"))
+            .and_then(serde_json::Value::as_str);
+        if old_sha != Some(sha.as_str()) {
+            return Err(TauError::e(
+                ErrorCode::InvalidPathReference,
+                format!(
+                    "--manifest: warning: {} exists with a different rbf_sha256 (existing {}, pulled {sha}); not replaced. Pass --force to replace it.",
+                    target.display(),
+                    old_sha.unwrap_or("unreadable")
+                ),
+            ));
+        }
+    }
+    fs::write(&target, body)?;
+    Ok(target.to_string_lossy().into_owned())
 }
 
 fn sha256_hex(path: &Path) -> Option<String> {

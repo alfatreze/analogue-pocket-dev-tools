@@ -1211,3 +1211,260 @@ fn pull_baseline_directory_older_than_a_week_warns() {
     let w = res.baseline_warning.expect("stale warning");
     assert!(w.contains("9 days"), "{w}");
 }
+
+// ---- pull --manifest (<rbf>.json sidecar for the Tau Alpha packager) ----
+
+const RBF_BYTES: &str = "RBF-bytes-of-the-bitstream";
+const RBF_R_BYTES: &str = "reversed-bits";
+
+fn manifest_meta(req: &str) -> String {
+    format!(
+        "JOB_ID=fit-1-x\nSTATE=succeeded\nLABEL=poly-seq2-b1202-s2\nAGENT=codex\nPROJECT_NAME=proj\nGIT_BRANCH=main\nREMOTE_DIR=/var/build\nPROJECT_SUBDIR=\nQUEUED_AT=2026-12-03T10:00:00Z\nSTARTED_AT=2026-12-03T10:10:00Z\nFINISHED_AT=2026-12-03T11:17:00Z\nFAIL_REASON=\nREQ_JSON={req}\n"
+    )
+}
+
+const MANIFEST_REQ: &str = "{\"seed\":2,\"qsf_append_given\":[\"tools/a_append.txt\",\"tools/b_append.txt\"],\"staged_commit\":\"0f842d5c\",\"staged_rtl_dirty\":true}";
+
+// Effective QSF lines as grabbed on the VM: two --qsf-append files, "FOO=0" off, bare/quoted
+// forms, one duplicate.
+const MACRO_LINES: &str = "set_global_assignment -name VERILOG_MACRO \"TAU_SAVE\"\n\
+set_global_assignment -name VERILOG_MACRO \"FOO=0\"\n\
+set_global_assignment -name VERILOG_MACRO BAR\n\
+set_global_assignment -name VERILOG_MACRO \"TAU_SAVE=1\"\n\
+# set_global_assignment -name VERILOG_MACRO COMMENTED\n\
+set_global_assignment -name VERILOG_MACRO USE_SDRAM -section_id Top\n";
+
+fn manifest_mock(req: &str, with_rbf: bool) -> PullMock {
+    let mut reports = vec![("x.fit.rpt", "Fitter report\n")];
+    if with_rbf {
+        reports.push(("ap_core.rbf", RBF_BYTES));
+        reports.push(("ap_core.rbf_r", RBF_R_BYTES));
+    }
+    PullMock {
+        record: vec![
+            ("meta.env", manifest_meta(req)),
+            ("exit_code", "0\n".into()),
+            ("macros.txt", MACRO_LINES.into()),
+        ],
+        reports,
+        meta: manifest_meta(req),
+    }
+}
+
+fn manifest_input(out: &Path, rbf: bool, manifest: bool) -> PullFitInput {
+    PullFitInput {
+        job_id: Some("fit-1-x".into()),
+        local_out_dir: out.to_string_lossy().into_owned(),
+        include_rbf: rbf,
+        manifest,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn manifest_lists_sorted_deduplicated_macros_without_the_off_ones() {
+    assert_eq!(
+        quartus_fit::parse_macro_names(MACRO_LINES),
+        vec!["BAR", "TAU_SAVE", "USE_SDRAM"]
+    );
+}
+
+#[test]
+fn manifest_has_the_rbf_sha_the_exact_name_and_seven_ordered_keys() {
+    let cfg = pull_cfg();
+    let out = Scratch::new("mfok");
+    let res = quartus_fit::pull_fit(
+        &manifest_mock(MANIFEST_REQ, true),
+        cfg.path(),
+        &manifest_input(out.path(), true, true),
+    )
+    .unwrap();
+    let path = res.rbf_manifest.clone().expect("manifest path");
+    assert_eq!(Path::new(&path), out.path().join("ap_core.rbf.json"));
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.ends_with("}\n"));
+    // Exactly the seven keys, in order, with a 1-space indent.
+    let keys: Vec<&str> = text
+        .lines()
+        .filter(|l| l.starts_with(" \""))
+        .map(|l| l.trim_start().split('"').nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "name",
+            "seed",
+            "macros",
+            "rbf_sha256",
+            "append",
+            "commit",
+            "rtl_dirty"
+        ]
+    );
+    let v: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v.as_object().unwrap().len(), 7);
+    assert_eq!(v["name"], "poly-seq2-b1202-s2");
+    assert_eq!(v["seed"], 2);
+    assert_eq!(v["macros"], json!(["BAR", "TAU_SAVE", "USE_SDRAM"]));
+    assert_eq!(v["append"], "tools/a_append.txt");
+    // SHA of the .rbf bytes, not of the .rbf_r.
+    assert_eq!(v["rbf_sha256"], sha256(&out.path().join("ap_core.rbf")));
+    assert_ne!(v["rbf_sha256"], sha256(&out.path().join("ap_core.rbf_r")));
+}
+
+#[test]
+fn manifest_commit_and_dirty_come_from_the_job_record() {
+    let cfg = pull_cfg();
+    let out = Scratch::new("mfrec");
+    // The test process runs inside this repository, whose HEAD is not 0f842d5c.
+    let res = quartus_fit::pull_fit(
+        &manifest_mock(MANIFEST_REQ, true),
+        cfg.path(),
+        &manifest_input(out.path(), true, true),
+    )
+    .unwrap();
+    let v: Value =
+        serde_json::from_str(&fs::read_to_string(res.rbf_manifest.unwrap()).unwrap()).unwrap();
+    assert_eq!(v["commit"], "0f842d5c");
+    assert_eq!(v["rtl_dirty"], true);
+}
+
+#[test]
+fn manifest_without_include_rbf_fails_and_a_missing_rbf_writes_nothing() {
+    let cfg = pull_cfg();
+    let out = Scratch::new("mferr");
+    let err = quartus_fit::pull_fit(
+        &manifest_mock(MANIFEST_REQ, true),
+        cfg.path(),
+        &manifest_input(out.path(), false, true),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("--include-rbf"), "{err}");
+    assert!(!out.path().join("ap_core.rbf.json").exists());
+
+    let out2 = Scratch::new("mfmiss");
+    let err = quartus_fit::pull_fit(
+        &manifest_mock(MANIFEST_REQ, false),
+        cfg.path(),
+        &manifest_input(out2.path(), true, true),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("no .rbf"), "{err}");
+    let any_json = fs::read_dir(out2.path())
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().ends_with(".rbf.json"));
+    assert!(!any_json);
+}
+
+#[test]
+fn manifest_refuses_to_overwrite_a_different_one_without_force() {
+    let cfg = pull_cfg();
+    let out = Scratch::new("mfforce");
+    fs::create_dir_all(out.path()).unwrap();
+    let target = out.path().join("ap_core.rbf.json");
+    fs::write(&target, "{\"rbf_sha256\": \"deadbeef\"}\n").unwrap();
+    let mock = manifest_mock(MANIFEST_REQ, true);
+    let err = quartus_fit::pull_fit(&mock, cfg.path(), &manifest_input(out.path(), true, true))
+        .unwrap_err();
+    assert!(err.to_string().contains("--force"), "{err}");
+    assert!(fs::read_to_string(&target).unwrap().contains("deadbeef"));
+    let mut forced = manifest_input(out.path(), true, true);
+    forced.force_manifest = true;
+    quartus_fit::pull_fit(&mock, cfg.path(), &forced).unwrap();
+    assert!(!fs::read_to_string(&target).unwrap().contains("deadbeef"));
+    // Same sha again: replaced silently.
+    quartus_fit::pull_fit(&mock, cfg.path(), &manifest_input(out.path(), true, true)).unwrap();
+}
+
+#[test]
+fn manifest_for_a_job_without_recorded_commit_is_an_error() {
+    let cfg = pull_cfg();
+    let out = Scratch::new("mfold");
+    let err = quartus_fit::pull_fit(
+        &manifest_mock("{\"seed\":2}", true),
+        cfg.path(),
+        &manifest_input(out.path(), true, true),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("staged commit"), "{err}");
+}
+
+#[test]
+fn pull_json_includes_the_manifest_path() {
+    let cfg = pull_cfg();
+    let out = Scratch::new("mfjson");
+    let res = quartus_fit::pull_fit(
+        &manifest_mock(MANIFEST_REQ, true),
+        cfg.path(),
+        &manifest_input(out.path(), true, true),
+    )
+    .unwrap();
+    let v = serde_json::to_value(&res).unwrap();
+    assert!(
+        v["rbf_manifest"]
+            .as_str()
+            .unwrap()
+            .ends_with("ap_core.rbf.json")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn macro_capture_snippet_reads_the_effective_qsf_on_the_vm() {
+    let dir = Scratch::new("mfsh");
+    fs::create_dir_all(dir.path()).unwrap();
+    fs::write(
+        dir.path().join("ap_core.qsf"),
+        "set_global_assignment -name VERILOG_MACRO \"A=1\"\nset_global_assignment -name SEED 3\n# apdt:qsf_append:begin\nset_global_assignment -name VERILOG_MACRO B\n# apdt:qsf_append:end\n",
+    )
+    .unwrap();
+    let script = quartus_fit::macros_capture_snippet(Some("ap_core.qsf"));
+    let st = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(&script)
+        .current_dir(dir.path())
+        .env("JOB_DIR", dir.path())
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let got = fs::read_to_string(dir.path().join("macros.txt")).unwrap();
+    assert_eq!(quartus_fit::parse_macro_names(&got), vec!["A", "B"]);
+}
+
+#[test]
+fn staged_commit_and_rtl_dirty_are_detected_from_the_staged_tree() {
+    let repo = Scratch::new("mfgit");
+    let root = repo.path();
+    fs::create_dir_all(root.join("src/fpga")).unwrap();
+    fs::write(root.join("src/fpga/a.v"), "module a; endmodule\n").unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(ok, "git {args:?}");
+    };
+    git(&["init", "-q"]);
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+    let src = root.to_string_lossy().into_owned();
+    let (c, d) = quartus_fit::detect_git_commit_and_rtl_dirty(Some(&src));
+    assert_eq!(c.as_deref().map(str::len), Some(8));
+    assert_eq!(d, Some(false));
+    // Changes outside src/fpga do not make the RTL dirty; changes under it do.
+    fs::write(root.join("notes.txt"), "x").unwrap();
+    assert_eq!(
+        quartus_fit::detect_git_commit_and_rtl_dirty(Some(&src)).1,
+        Some(false)
+    );
+    fs::write(root.join("src/fpga/a.v"), "module a; wire w; endmodule\n").unwrap();
+    assert_eq!(
+        quartus_fit::detect_git_commit_and_rtl_dirty(Some(&src)).1,
+        Some(true)
+    );
+}

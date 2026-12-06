@@ -879,6 +879,8 @@ pub fn list_tools() -> Vec<Value> {
                     "local_out_dir": { "type": "string", "description": "Local destination directory where reports/.rbf are written." },
                     "include_rbf": { "type": "boolean", "description": "Also pull *.rbf bitstream files alongside .rpt reports (default false)." },
                     "extra_files": { "type": "array", "items": { "type": "string" }, "description": "Additional filename/glob patterns relative to remote_output_dir (e.g. 'post_map_sta.log', '*.log') to copy alongside default .map/.fit/.sta/.asm.rpt files." },
+                    "manifest": { "type": "boolean", "description": "Write <rbf filename>.json beside the pulled RBF (name, seed, macros, rbf_sha256, append, commit, rtl_dirty) from the job record, for the Tau Alpha packager. Needs include_rbf and job_id; errors when the job has no RBF or no recorded commit. The path is returned as rbf_manifest." },
+                    "force_manifest": { "type": "boolean", "description": "Replace an existing <rbf>.json whose rbf_sha256 differs (default: refuse with a warning)." },
                     "baseline_dir": { "type": "string", "description": "Optional baseline to diff automatically via quartus_report::compare: a Quartus report directory, or a job id (pulled next to local_out_dir as <out>.baseline-<id>). The result reports baseline_age_secs and a baseline_warning when the newest baseline report is over 7 days old." },
                     "summary": { "type": "boolean", "description": "Use compact summary mode for auto-parsed report (default true)." }
                 }
@@ -2008,6 +2010,8 @@ fn call_tool_inner(
                 extra_files: str_vec(args, "extra_files"),
                 baseline_dir: opt_str(args, "baseline_dir").map(str::to_string),
                 summary: opt_bool(args, "summary"),
+                manifest: opt_bool(args, "manifest").unwrap_or(false),
+                force_manifest: opt_bool(args, "force_manifest").unwrap_or(false),
             };
             let cfg_dir = quartus_fit::resolve_default_config_dir();
             let res = quartus_fit::pull_fit(&SystemSshTransport, &cfg_dir, &input)?;

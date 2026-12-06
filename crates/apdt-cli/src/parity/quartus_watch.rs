@@ -26,7 +26,7 @@ use std::io::Write as _;
 
 pub(super) const EVENTS_USAGE: &str = "usage: apdt quartus-fit events [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--after <seq>] [--wait-secs N] [--json]";
 
-pub(super) const WATCH_USAGE: &str = "usage: apdt quartus-fit watch [--host <user@vm>] [--port <n>] [--identity <key>] <job-id>... [--until <kinds>] [--stream] [--any] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--queue-alert-mins N] [--stall-mins N] [--pull <out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]] [--json]   (exit codes: see `apdt quartus-fit --help`)";
+pub(super) const WATCH_USAGE: &str = "usage: apdt quartus-fit watch [--host <user@vm>] [--port <n>] [--identity <key>] <job-id>... [--until <kinds>] [--stream] [--any] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--queue-alert-mins N] [--stall-mins N] [--pull <out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]] [--json]   (exit codes: see `apdt quartus-fit --help`)";
 
 fn events_payload(
     args: &[String],
@@ -244,6 +244,7 @@ pub(super) fn run_watch(rest: &[String], json_out: bool) -> Result<(), String> {
         for f in [
             "--output-subdir",
             "--include-rbf",
+            "--manifest",
             "--extra-file",
             "--baseline",
             "--full",

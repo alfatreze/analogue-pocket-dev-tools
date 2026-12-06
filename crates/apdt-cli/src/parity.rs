@@ -89,7 +89,7 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ),
     (
         "pocket_quartus_fit_pull",
-        "quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--baseline <dir|job-id>] [--full]",
+        "quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
     ),
     (
         "pocket_verify_bitstream",
@@ -1197,13 +1197,13 @@ Subcommands:\n\
   events   <job-id> [--after <seq>] [--wait-secs N]\n\
   watch    <job-id>... [--until <kinds>] [--stream] [--any] [--poll-secs N] [--timeout-secs N]\n\
            [--max-unreachable-secs N] [--queue-alert-mins N] [--stall-mins N]\n\
-           [--pull <out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]]\n\
+           [--pull <out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]]\n\
   wait     <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>]\n\
-           [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
+           [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
   pull     (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>]\n\
-           [--include-rbf] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
+           [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
   run      [all `start` options] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N]\n\
-           [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
+           [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
 \n\
 Queueing & disconnect safety:\n\
   `start` (and the launch phase of `run`) uploads a self-contained job script and\n\
@@ -1281,13 +1281,13 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
         "events" => quartus_watch::EVENTS_USAGE,
         "watch" => quartus_watch::WATCH_USAGE,
         "wait" => {
-            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]   (exit codes: see `apdt quartus-fit --help`)"
+            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]   (exit codes: see `apdt quartus-fit --help`)"
         }
         "pull" => {
-            "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]"
+            "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]"
         }
         "run" => {
-            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--set-param [SCOPE:]NAME=VALUE]... [--set-param-via qsf|source] [--map-only] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]"
+            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--set-param [SCOPE:]NAME=VALUE]... [--set-param-via qsf|source] [--map-only] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]"
         }
         _ => QUARTUS_FIT_HELP,
     }
@@ -1607,6 +1607,12 @@ fn build_pull_payload(
     }
     if let Some(base) = value(args, "--baseline") {
         obj.insert("baseline_dir".into(), json!(base));
+    }
+    if flag(args, "--manifest") {
+        obj.insert("manifest".into(), json!(true));
+    }
+    if flag(args, "--force") {
+        obj.insert("force_manifest".into(), json!(true));
     }
     if flag(args, "--full") {
         obj.insert("summary".into(), json!(false));
@@ -2227,7 +2233,7 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                 (None, pos[0])
             } else {
                 let first = pos.first().copied().ok_or(
-                    "usage: apdt quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--baseline <dir|job-id>] [--full]",
+                    "usage: apdt quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
                 )?;
                 let second = pos.get(1).copied().ok_or("missing <local-out-dir> path")?;
                 (Some(first), second)
@@ -2260,7 +2266,7 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             let pos = positionals(rest);
             let job_id = pos.first().copied().ok_or_else(|| {
                 usage_err(
-                    "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--baseline <dir|job-id>] [--full]",
+                    "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
                 )
             })?;
             let params = parse_wait_params(rest).map_err(usage_err)?;
