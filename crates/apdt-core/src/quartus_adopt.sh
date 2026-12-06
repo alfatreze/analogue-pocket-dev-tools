@@ -76,10 +76,13 @@ finish() {
   else
     decide_ec; EC=$?
     if [ "$EC" -eq 0 ]; then STATE_NOW=succeeded; else STATE_NOW=failed; fi
-    printf '%s\n' "$EC" > "$JOB_DIR/exit_code.tmp" && mv "$JOB_DIR/exit_code.tmp" "$JOB_DIR/exit_code"
   fi
   rm -f "$JOB_DIR/child.pid"
   write_meta "$STATE_NOW"
+  # exit_code is the completion signal, so it is written last (after STATE in meta.env).
+  if [ -n "$EC" ]; then
+    printf '%s\n' "$EC" > "$JOB_DIR/exit_code.tmp" && mv "$JOB_DIR/exit_code.tmp" "$JOB_DIR/exit_code"
+  fi
   log_event "{\"kind\":\"finished\",\"ts\":\"$FINISHED_AT\",\"state\":\"$STATE_NOW\",\"exit_code\":${EC:-null}}"
 }
 
