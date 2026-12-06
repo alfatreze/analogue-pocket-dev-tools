@@ -340,7 +340,7 @@ fn mcp_protocol_lifecycle_resources_prompts_and_errors() {
     let tools = tools_resp["result"]["tools"]
         .as_array()
         .expect("tools array");
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 45);
     let tool_names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
     for expected in [
         "pocket_list_mounted_cards",
@@ -2101,7 +2101,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
     assert_eq!(health["protocolVersion"], PROTOCOL_VERSION);
     assert_eq!(health["originPolicy"], "localhost-only");
     assert_eq!(health["authRequired"], false);
-    assert_eq!(health["tools"], 43);
+    assert_eq!(health["tools"], 45);
     assert_eq!(health["resources"], 5);
     assert_eq!(health["resourceTemplates"], 2);
     assert_eq!(health["prompts"], 5);
@@ -2186,7 +2186,7 @@ fn mcp_http_server_endpoints_json_rpc_and_lifecycle() {
         Some(sid1.as_str())
     );
     let list_resp: Value = serde_json::from_slice(&body).expect("tools/list json");
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 43);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 45);
 
     // 8. POST /mcp tools/call pocket_skill_search
     let call_req = serde_json::to_string(&json!({
@@ -2277,7 +2277,7 @@ fn assert_no_disallowed_schema_constructs(val: &Value, path: &str) {
 #[test]
 fn mcp_tool_schemas_are_flat_and_typed_for_all_sdk_clients() {
     let tools = mcp::list_tools();
-    assert_eq!(tools.len(), 43);
+    assert_eq!(tools.len(), 45);
     for tool in &tools {
         let name = tool["name"].as_str().unwrap_or("<unnamed>");
         assert_no_disallowed_schema_constructs(&tool["inputSchema"], name);
@@ -4707,7 +4707,7 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
 
     let bare_script = render_run_script(
         "fit-1796220000-core",
-        "/tmp/apdt-quartus-jobs/fit-1796220000-core",
+        "/var/tmp/apdt-quartus-jobs/fit-1796220000-core",
         "/home/taualpha/builds/core",
         None,
         "/tmp/apdt-quartus-fit.lock",
@@ -4738,7 +4738,7 @@ fn quartus_fit_run_script_is_valid_posix_sh_with_and_without_prep_flags() {
     );
     let full_script = render_run_script(
         "fit-1796220001-gpu",
-        "/tmp/apdt-quartus-jobs/fit-1796220001-gpu",
+        "/var/tmp/apdt-quartus-jobs/fit-1796220001-gpu",
         "/home/taualpha/builds/gpu",
         Some("src/fpga"),
         "/tmp/apdt-quartus-fit.lock",
@@ -4905,7 +4905,7 @@ DISK_MOUNT=/
 ---APDT_FOLDERS_START---
 1840000\t/home/taualpha/fpga-builds/gpu_int4
 4403200\t/home/taualpha/fpga-builds/gpu_int5n
-148000\t/tmp/apdt-quartus-jobs
+148000\t/var/tmp/apdt-quartus-jobs
 ---APDT_FOLDERS_END---
 ";
 

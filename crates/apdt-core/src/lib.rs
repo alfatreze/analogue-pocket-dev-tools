@@ -32,6 +32,7 @@ pub mod icon;
 pub mod image;
 pub mod image_convert;
 mod index_read;
+pub mod jtag;
 pub mod mcp;
 pub mod mcp_http;
 pub mod menu_symptoms;

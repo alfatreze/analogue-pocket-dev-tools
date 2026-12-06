@@ -1468,3 +1468,52 @@ fn staged_commit_and_rtl_dirty_are_detected_from_the_staged_tree() {
         Some(true)
     );
 }
+
+#[test]
+fn include_sof_adds_the_sof_glob_to_the_pull() {
+    struct Spy(std::cell::RefCell<Vec<Vec<String>>>);
+    impl SshTransport for Spy {
+        fn run_ssh(&self, _: &SshConn, _: &str) -> Result<CmdOut, TauError> {
+            Ok(CmdOut::default())
+        }
+        fn rsync_upload(
+            &self,
+            _: &SshConn,
+            _: &Path,
+            _: &str,
+            _: &[String],
+        ) -> Result<(), TauError> {
+            Ok(())
+        }
+        fn pull_outputs(
+            &self,
+            _: &SshConn,
+            _: &str,
+            out: &Path,
+            _: bool,
+            extra: &[String],
+        ) -> Result<Vec<String>, TauError> {
+            self.0.borrow_mut().push(extra.to_vec());
+            fs::create_dir_all(out).unwrap();
+            let p = out.join("x.fit.rpt");
+            fs::write(&p, "r").unwrap();
+            Ok(vec![p.to_string_lossy().into_owned()])
+        }
+    }
+    let cfg = pull_cfg();
+    let out = Scratch::new("sofpull");
+    let spy = Spy(Default::default());
+    quartus_fit::pull_fit(
+        &spy,
+        cfg.path(),
+        &PullFitInput {
+            remote_dir: Some("/var/build".into()),
+            local_out_dir: out.path().to_string_lossy().into_owned(),
+            include_sof: true,
+            extra_files: vec!["*.sof".into()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(spy.0.borrow()[0], vec!["*.sof".to_string()], "no duplicate");
+}

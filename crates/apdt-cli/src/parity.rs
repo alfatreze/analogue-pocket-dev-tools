@@ -54,6 +54,11 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
         "package edit <zip|dir|card-root> <dest.zip> --edits <patch.json|json> [--core-id <id>]",
     ),
     ("pocket_lint_package", "lint <package.zip|core-dir>"),
+    ("pocket_jtag_probe", "jtag probe [--idcode <hex8>]"),
+    (
+        "pocket_jtag_flash",
+        "jtag flash <file.sof> [--cable <name>] [--idcode <hex8>] [--no-idcode-check]",
+    ),
     (
         "pocket_quartus_report",
         "quartus-report [<dir>] [--map-rpt <p>] [--fit-rpt <p>] [--sta-rpt <p>] [--summary] [--ram-warnings] [--all-ram-warnings]",
@@ -89,7 +94,7 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ),
     (
         "pocket_quartus_fit_pull",
-        "quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
+        "quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
     ),
     (
         "pocket_verify_bitstream",
@@ -1197,13 +1202,13 @@ Subcommands:\n\
   events   <job-id> [--after <seq>] [--wait-secs N]\n\
   watch    <job-id>... [--until <kinds>] [--stream] [--any] [--poll-secs N] [--timeout-secs N]\n\
            [--max-unreachable-secs N] [--queue-alert-mins N] [--stall-mins N]\n\
-           [--pull <out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]]\n\
+           [--pull <out-dir> [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]]\n\
   wait     <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>]\n\
-           [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
+           [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
   pull     (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>]\n\
-           [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
+           [--include-rbf] [--include-sof] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
   run      [all `start` options] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N]\n\
-           [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
+           [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]\n\
 \n\
 Queueing & disconnect safety:\n\
   `start` (and the launch phase of `run`) uploads a self-contained job script and\n\
@@ -1281,13 +1286,13 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
         "events" => quartus_watch::EVENTS_USAGE,
         "watch" => quartus_watch::WATCH_USAGE,
         "wait" => {
-            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]   (exit codes: see `apdt quartus-fit --help`)"
+            "usage: apdt quartus-fit wait [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]   (exit codes: see `apdt quartus-fit --help`)"
         }
         "pull" => {
-            "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]"
+            "usage: apdt quartus-fit pull [--host <user@vm>] [--port <n>] [--identity <key>] (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]"
         }
         "run" => {
-            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--set-param [SCOPE:]NAME=VALUE]... [--set-param-via qsf|source] [--map-only] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]"
+            "usage: apdt quartus-fit run [--host <user@vm>] [--port <n>] [--identity <key>] [--local-src <dir>] (--project <qpf> [--revision <r>] | --top <entity> | --update-mif <local.mif> | --cmd <command>) [--mif-target <glob>] [--virtual-pins] [--virtual-pins-except <port>]... [--seed N] [--optimization-mode <mode>] [--set-global KEY=VALUE] [--qsf-append <file>]... [--verilog <file>] [--sdc <file>] [--sanitize-identifiers] [--set-param [SCOPE:]NAME=VALUE]... [--set-param-via qsf|source] [--map-only] [--if-busy queue|refuse] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full] [--json]"
         }
         _ => QUARTUS_FIT_HELP,
     }
@@ -1600,6 +1605,9 @@ fn build_pull_payload(
     if flag(args, "--include-rbf") {
         obj.insert("include_rbf".into(), json!(true));
     }
+    if flag(args, "--include-sof") {
+        obj.insert("include_sof".into(), json!(true));
+    }
     let mut extra_files = comma_or_repeat_values(args, "--extra-file");
     extra_files.extend(comma_or_repeat_values(args, "--glob"));
     if !extra_files.is_empty() {
@@ -1822,7 +1830,7 @@ fn format_pull_summary(res: &Value) -> String {
         msg.push_str(&format!("\nWarning: {w}"));
     } else if let Some(age) = res.get("baseline_age_secs").and_then(Value::as_u64) {
         msg.push_str(&format!(
-            "\nBaseline reports are {} old.",
+            "\nBaseline reports are {} old (newest *.rpt/*.summary file, by modification time).",
             if age >= 86400 {
                 format!("{} d", age / 86400)
             } else if age >= 3600 {
@@ -2233,7 +2241,7 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                 (None, pos[0])
             } else {
                 let first = pos.first().copied().ok_or(
-                    "usage: apdt quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
+                    "usage: apdt quartus-fit pull (<job-id> | --remote-dir <dir>) <local-out-dir> [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
                 )?;
                 let second = pos.get(1).copied().ok_or("missing <local-out-dir> path")?;
                 (Some(first), second)
@@ -2266,7 +2274,7 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             let pos = positionals(rest);
             let job_id = pos.first().copied().ok_or_else(|| {
                 usage_err(
-                    "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
+                    "usage: apdt quartus-fit wait <job-id> [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--pull <out-dir>] [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--baseline <dir|job-id>] [--full]",
                 )
             })?;
             let params = parse_wait_params(rest).map_err(usage_err)?;
@@ -2308,6 +2316,90 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
         "" => Err("usage: apdt quartus-fit <config|start|status|history|cancel|adopt|events|watch|wait|pull|run> ...".into()),
         other => Err(format!(
             "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, adopt, events, watch, wait, pull, run)"
+        )),
+    }
+}
+
+const JTAG_USAGE: &str = "usage: apdt jtag <probe|flash> ...\n  probe [--host <user@vm>] [--port <n>] [--identity <key>] [--idcode <hex8>] [--json]\n  flash [--host <user@vm>] [--port <n>] [--identity <key>] <file.sof> [--cable <name>] [--idcode <hex8>] [--no-idcode-check] [--json]\nUses the Quartus VM from `apdt quartus-fit config`; the USB Blaster must be attached to that VM. The default IDCODE is the Pocket's Cyclone V (02B050DD).";
+
+pub fn run_jtag(args: &[String], json_out: bool) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.is_empty() { args } else { &args[1..] };
+    if matches!(sub, "" | "--help" | "-h" | "help") || wants_help(rest) {
+        println!("{JTAG_USAGE}");
+        return Ok(());
+    }
+    let mut obj = Map::new();
+    attach_ssh_overrides(&mut obj, rest)?;
+    if let Some(id) = value(rest, "--idcode") {
+        obj.insert("idcode".into(), json!(id));
+    }
+    match sub {
+        "probe" => {
+            let res = invoke_with_cli_callbacks("pocket_jtag_probe", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let mut msg = format!(
+                    "{}: {}",
+                    res["host"].as_str().unwrap_or_default(),
+                    res["message"].as_str().unwrap_or_default()
+                );
+                for c in res["cables"].as_array().into_iter().flatten() {
+                    msg.push_str(&format!("\n  {}", c["name"].as_str().unwrap_or_default()));
+                    for d in c["devices"].as_array().into_iter().flatten() {
+                        msg.push_str(&format!(
+                            "\n    {}  {}",
+                            d["idcode"].as_str().unwrap_or_default(),
+                            d["name"].as_str().unwrap_or_default()
+                        ));
+                    }
+                }
+                msg
+            })?;
+            if res["device_found"].as_bool() == Some(true) {
+                Ok(())
+            } else {
+                Err(res["message"]
+                    .as_str()
+                    .unwrap_or("device not found")
+                    .to_string())
+            }
+        }
+        "flash" => {
+            let pos = positionals(rest);
+            let sof = pos.first().copied().ok_or_else(|| usage_err(JTAG_USAGE))?;
+            obj.insert("sof".into(), json!(sof));
+            if let Some(c) = value(rest, "--cable") {
+                obj.insert("cable".into(), json!(c));
+            }
+            if flag(rest, "--no-idcode-check") {
+                obj.insert("skip_idcode_check".into(), json!(true));
+            }
+            let res = invoke_with_cli_callbacks("pocket_jtag_flash", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let mut msg = format!(
+                    "{} {} on {} (exit {})",
+                    if res["success"].as_bool() == Some(true) {
+                        "programmed"
+                    } else {
+                        "programming FAILED:"
+                    },
+                    res["sof"].as_str().unwrap_or_default(),
+                    res["cable"].as_str().unwrap_or_default(),
+                    res["exit_code"]
+                );
+                for l in res["output_tail"].as_array().into_iter().flatten() {
+                    msg.push_str(&format!("\n  {}", l.as_str().unwrap_or_default()));
+                }
+                msg
+            })?;
+            if res["success"].as_bool() == Some(true) {
+                Ok(())
+            } else {
+                Err("the JTAG programmer failed".to_string())
+            }
+        }
+        other => Err(format!(
+            "unknown jtag subcommand '{other}' (expected probe or flash)"
         )),
     }
 }

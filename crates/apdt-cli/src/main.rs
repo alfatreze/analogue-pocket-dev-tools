@@ -137,6 +137,8 @@ pub(crate) fn positionals(args: &[String]) -> Vec<&str> {
                 | "--project"
                 | "--revision"
                 | "--cmd"
+                | "--cable"
+                | "--idcode"
                 | "--label"
                 | "--pid"
                 | "--log"
@@ -1283,7 +1285,7 @@ fn help() {
         "apdt — Analogue Pocket Dev Tools CLI & MCP Server (1:1 MCP parity)\n\
          \n\
          Commands:\n\
-           tools [--json]                         List all 43 MCP tools and their mapped CLI commands\n\
+           tools [--json]                         List all 45 MCP tools and their mapped CLI commands\n\
            call <tool> [<json>|--args-file <p>]   Invoke any MCP tool directly by name with JSON arguments\n\
            mcp [--http] [--port N] [--lan]        Start Model Context Protocol server (stdio or HTTP)\n\
            auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]\n\
@@ -1297,6 +1299,7 @@ fn help() {
            lint <package.zip|core-dir> [--json]\n\
            quartus-report [<dir>] [--map-rpt p] [--fit-rpt p] [--sta-rpt p] [--summary] [--ram-warnings] [--all-ram-warnings] [--json]\n\
            quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]\n\
+           jtag <probe|flash> ... [--json]        USB Blaster on the Quartus VM: probe the chain (Pocket IDCODE), flash a .sof\n\
            quartus-fit <config|start|status|history|cancel|adopt|events|watch|wait|pull|run> ... [--json]\n\
            card <list|check|install-plan|install|eject|role> ... [--json]\n\
            check-card <card-root> [--core-id id] [--only-issues] [--json]\n\
@@ -1364,6 +1367,7 @@ fn dispatch() -> Result<(), String> {
         "quartus-report" => run_quartus_report(rest, json),
         "quartus-compare" => run_quartus_compare(rest, json),
         "quartus-fit" => parity::run_quartus_fit(rest, json),
+        "jtag" => parity::run_jtag(rest, json),
         "report-code" => run_report_code(rest, json),
         "settings" => run_settings(rest, json),
         "screenshots" => run_screenshots(rest, json),

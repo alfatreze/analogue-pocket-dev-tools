@@ -24,7 +24,9 @@ use std::{
 
 pub const VM_CONFIG_FILE: &str = "quartus_vm.json";
 pub const DEFAULT_LOCK_FILE: &str = "/tmp/apdt-quartus-fit.lock";
-pub const DEFAULT_JOBS_DIR: &str = "/tmp/apdt-quartus-jobs";
+/// Job records live in `/var/tmp`, which survives a VM reboot (unlike `/tmp`); the lock, slots and
+/// queue stay in `/tmp`, where a reboot clearing them is the right behaviour.
+pub const DEFAULT_JOBS_DIR: &str = "/var/tmp/apdt-quartus-jobs";
 pub const DEFAULT_OUTPUT_SUBDIR: &str = "output_files";
 const DEFAULT_TAIL_LINES: usize = 40;
 const MAX_TAIL_LINES: usize = 500;
@@ -248,7 +250,12 @@ impl SshTransport for SystemSshTransport {
             .spawn()
             .map_err(|e| TauError::e(ErrorCode::Io, format!("failed to launch ssh: {e}")))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(remote_script.as_bytes())?;
+            stdin.write_all(remote_script.as_bytes()).map_err(|e| {
+                TauError::e(
+                    ErrorCode::Io,
+                    format!("failed to send the script to ssh ({}): {e}", conn.host),
+                )
+            })?;
         }
         let output = child
             .wait_with_output()
@@ -825,7 +832,13 @@ pub fn read_vm_config(cfg_dir: &Path) -> Result<QuartusVmConfig, TauError> {
             )
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(QuartusVmConfig::default()),
-        Err(e) => Err(e.into()),
+        Err(e) => Err(TauError::e(
+            ErrorCode::Io,
+            format!(
+                "cannot read Quartus VM config '{}': {e} (check permissions or override the directory with APDT_CONFIG_DIR)",
+                path.display()
+            ),
+        )),
     }
 }
 
@@ -5023,6 +5036,8 @@ pub struct PullFitInput {
     pub remote_output_subdir: Option<String>,
     pub local_out_dir: String,
     pub include_rbf: bool,
+    /// Also pull `*.sof` (shortcut for an `extra_files` entry of `*.sof`).
+    pub include_sof: bool,
     pub extra_files: Vec<String>,
     pub baseline_dir: Option<String>,
     pub summary: Option<bool>,
@@ -5153,6 +5168,9 @@ pub fn pull_fit<T: SshTransport>(
     let mut clean_extra_files = Vec::with_capacity(input.extra_files.len());
     for pat in &input.extra_files {
         clean_extra_files.push(validate_pull_glob(pat)?);
+    }
+    if input.include_sof && !clean_extra_files.iter().any(|p| p == "*.sof") {
+        clean_extra_files.push("*.sof".to_string());
     }
 
     let mut home_cache = None;
@@ -5411,7 +5429,7 @@ pub fn pull_fit<T: SshTransport>(
                 baseline_age_secs = Some(age);
                 if age > STALE_BASELINE_SECS {
                     baseline_warning = Some(format!(
-                        "baseline reports in {b} are {} old; the baseline may not match the current design.",
+                        "baseline reports in {b} are {} old (age of its newest *.rpt/*.summary file, by modification time); the baseline may not match the current design.",
                         human_age(age)
                     ));
                 }

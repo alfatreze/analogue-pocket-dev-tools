@@ -712,7 +712,7 @@ pub fn list_tools() -> Vec<Value> {
                     "remote_base_dir": { "type": "string", "description": "Remote parent directory on the VM where project directories are synced." },
                     "quartus_bin_dir": { "type": "string", "description": "Optional Quartus bin directory on the VM (auto-discovered if omitted)." },
                     "lock_file": { "type": "string", "description": "Shared VM flock lock path (default /tmp/apdt-quartus-fit.lock)." },
-                    "jobs_dir": { "type": "string", "description": "Remote detached job state directory (default /tmp/apdt-quartus-jobs)." },
+                    "jobs_dir": { "type": "string", "description": "Remote detached job state directory (default /var/tmp/apdt-quartus-jobs)." },
                     "sync_excludes": { "type": "array", "items": { "type": "string" } },
                     "max_concurrent": { "type": "integer", "minimum": 0, "maximum": 16, "description": "Fixed cap on fits running at once on the VM. 0 clears it so the limit is sized from the VM's cores and memory (default)." },
                     "mem_per_fit_mb": { "type": "integer", "minimum": 0, "description": "Estimated peak memory of one fit in MB (default 6144); a new fit starts only if this much plus the reserve is still free after the running fits reach their share. 0 restores the default." },
@@ -807,6 +807,38 @@ pub fn list_tools() -> Vec<Value> {
             ToolHints::destructive("Cancel VM Quartus Fit Job", true, false),
         ),
         tool_def(
+            "pocket_jtag_probe",
+            "List the JTAG cables and chain devices of a USB Blaster attached to the Quartus VM (jtagconfig over the stored SSH config) and report whether the Analogue Pocket's Cyclone V IDCODE (default 0x02B050DD) is on the chain. Read-only; never programs anything.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "idcode": { "type": "string", "description": "IDCODE to look for, 8 hex digits (default 02B050DD, the Pocket's 5CEBA4F23C8)." }
+                }
+            }),
+            ToolHints::read_only("Probe VM JTAG Chain"),
+        ),
+        tool_def(
+            "pocket_jtag_flash",
+            "Program a local .sof into the FPGA over JTAG: probes the chain first (refusing when the expected IDCODE is absent unless skip_idcode_check), uploads the file to the Quartus VM and runs quartus_pgm there. Volatile: the FPGA loses the design at power-off. Returns success, the exit code and the programmer output tail.",
+            json!({
+                "type": "object",
+                "required": ["sof"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "sof": { "type": "string", "description": "Local path of the .sof file (for example pulled with include_sof)." },
+                    "cable": { "type": "string", "description": "Cable name as pocket_jtag_probe prints it (default: the cable whose chain holds the expected IDCODE)." },
+                    "idcode": { "type": "string", "description": "Expected IDCODE, 8 hex digits (default 02B050DD)." },
+                    "skip_idcode_check": { "type": "boolean", "description": "Program even if the expected IDCODE is not on the chain (default false)." }
+                }
+            }),
+            ToolHints::write("Flash SOF Over VM JTAG", true),
+        ),
+        tool_def(
             "pocket_quartus_fit_adopt",
             "Register a Quartus run that was started OUTSIDE apdt (by hand on the VM, by another tool) as a job record, so pocket_quartus_fit_status/events/pull and cancel work on it by job_id. A detached watcher on the VM follows the run's Quartus processes (those whose working directory is remote_dir, or the given pid) and records the final state from the flow report (or the Analysis & Synthesis summary of a map-only run). A run that already finished is recorded from its reports. Returns the job_id and state; the entry also lands in the local registry so history and ETA include it.",
             json!({
@@ -878,6 +910,7 @@ pub fn list_tools() -> Vec<Value> {
                     "remote_output_subdir": { "type": "string", "description": "Output directory inside remote_dir (default 'output_files')." },
                     "local_out_dir": { "type": "string", "description": "Local destination directory where reports/.rbf are written." },
                     "include_rbf": { "type": "boolean", "description": "Also pull *.rbf bitstream files alongside .rpt reports (default false)." },
+                    "include_sof": { "type": "boolean", "description": "Also pull *.sof JTAG programming files (shortcut for extra_files ['*.sof'], default false); pairs with pocket_jtag_flash." },
                     "extra_files": { "type": "array", "items": { "type": "string" }, "description": "Additional filename/glob patterns relative to remote_output_dir (e.g. 'post_map_sta.log', '*.log') to copy alongside default .map/.fit/.sta/.asm.rpt files." },
                     "manifest": { "type": "boolean", "description": "Write <rbf filename>.json beside the pulled RBF (name, seed, macros, rbf_sha256, append, commit, rtl_dirty) from the job record, for the Tau Alpha packager. Needs include_rbf and job_id; errors when the job has no RBF or no recorded commit. The path is returned as rbf_manifest." },
                     "force_manifest": { "type": "boolean", "description": "Replace an existing <rbf>.json whose rbf_sha256 differs (default: refuse with a warning)." },
@@ -1942,6 +1975,37 @@ fn call_tool_inner(
             quartus_registry::annotate_status_json(&cfg_dir, &res, &mut out);
             json_tool_ok(&out)
         }
+        "pocket_jtag_probe" => {
+            let input = crate::jtag::JtagProbeInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                idcode: opt_str(args, "idcode").map(str::to_string),
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = crate::jtag::jtag_probe(&SystemSshTransport, &cfg_dir, &input)?;
+            json_tool_ok(&res)
+        }
+        "pocket_jtag_flash" => {
+            let input = crate::jtag::JtagFlashInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                sof: req_str(args, "sof")?.to_string(),
+                cable: opt_str(args, "cable").map(str::to_string),
+                idcode: opt_str(args, "idcode").map(str::to_string),
+                skip_idcode_check: opt_bool(args, "skip_idcode_check").unwrap_or(false),
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = crate::jtag::jtag_flash(&SystemSshTransport, &cfg_dir, &input)?;
+            json_tool_ok(&res)
+        }
         "pocket_quartus_fit_adopt" => {
             let input = quartus_fit::AdoptFitInput {
                 host: opt_str(args, "host").map(str::to_string),
@@ -2007,6 +2071,7 @@ fn call_tool_inner(
                 remote_output_subdir: opt_str(args, "remote_output_subdir").map(str::to_string),
                 local_out_dir: req_str(args, "local_out_dir")?.to_string(),
                 include_rbf: opt_bool(args, "include_rbf").unwrap_or(false),
+                include_sof: opt_bool(args, "include_sof").unwrap_or(false),
                 extra_files: str_vec(args, "extra_files"),
                 baseline_dir: opt_str(args, "baseline_dir").map(str::to_string),
                 summary: opt_bool(args, "summary"),
