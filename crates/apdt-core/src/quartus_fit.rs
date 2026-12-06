@@ -4936,6 +4936,56 @@ pub struct PullFitResult {
     pub report: Option<QuartusReportSummary>,
     #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
     pub compare: Option<QuartusCompareSummary>,
+    /// Directory the comparison used as baseline (the pulled copy when `--baseline` was a job id).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub baseline_dir: Option<String>,
+    /// Age in seconds of the newest report file in the baseline directory.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub baseline_age_secs: Option<u64>,
+    /// Set when the baseline reports are older than [`STALE_BASELINE_SECS`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub baseline_warning: Option<String>,
+}
+
+/// A baseline whose newest report is older than this triggers a warning in the pull result.
+pub const STALE_BASELINE_SECS: u64 = 7 * 24 * 3600;
+
+/// Newest modification time (seconds since the epoch) of any `*.rpt` / `*.summary` file in `dir`
+/// or `dir/output_files`.
+fn newest_report_mtime(dir: &Path) -> Option<u64> {
+    let mut newest: Option<u64> = None;
+    for d in [dir.to_path_buf(), dir.join("output_files")] {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !(name.ends_with(".rpt") || name.ends_with(".summary")) {
+                continue;
+            }
+            if let Ok(t) = e.metadata().and_then(|m| m.modified())
+                && let Ok(d) = t.duration_since(std::time::UNIX_EPOCH)
+            {
+                newest = Some(newest.map_or(d.as_secs(), |n| n.max(d.as_secs())));
+            }
+        }
+    }
+    newest
+}
+
+fn human_age(secs: u64) -> String {
+    match secs {
+        s if s >= 2 * 86400 => format!("{} days", s / 86400),
+        s if s >= 3600 => format!("{} h", s / 3600),
+        s => format!("{} min", s / 60),
+    }
 }
 
 pub fn pull_fit<T: SshTransport>(
@@ -5166,7 +5216,75 @@ pub fn pull_fit<T: SshTransport>(
         None
     };
 
-    let compare = if let Some(ref base) = input.baseline_dir
+    // A baseline that is not an existing directory but is a valid job id is pulled next to the
+    // output directory (`<out>.baseline-<id>`, reused when already pulled).
+    let mut baseline_resolved: Option<String> = None;
+    if let Some(ref base) = input.baseline_dir
+        && has_rpt
+    {
+        let b = base.trim();
+        let looks_like_id = !b.contains('/') && !b.contains('\\') && validate_job_id(b).is_ok();
+        if !Path::new(b).exists() && looks_like_id {
+            let name = local_out
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "out".into());
+            let sibling = local_out.with_file_name(format!("{name}.baseline-{b}"));
+            if newest_report_mtime(&sibling).is_none() {
+                pull_fit(
+                    transport,
+                    cfg_dir,
+                    &PullFitInput {
+                        host: input.host.clone(),
+                        port: input.port,
+                        identity_file: input.identity_file.clone(),
+                        job_id: Some(b.to_string()),
+                        local_out_dir: sibling.to_string_lossy().into_owned(),
+                        summary: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .map_err(|e| {
+                    TauError::e(
+                        ErrorCode::NotFound,
+                        format!(
+                            "baseline '{b}' is not a directory and pulling it as a job id failed: {e}"
+                        ),
+                    )
+                })?;
+            }
+            baseline_resolved = Some(sibling.to_string_lossy().into_owned());
+        } else {
+            baseline_resolved = Some(base.clone());
+        }
+    }
+    let mut baseline_age_secs = None;
+    let mut baseline_warning = None;
+    if let Some(ref b) = baseline_resolved {
+        match newest_report_mtime(Path::new(b)) {
+            Some(m) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(m);
+                let age = now.saturating_sub(m);
+                baseline_age_secs = Some(age);
+                if age > STALE_BASELINE_SECS {
+                    baseline_warning = Some(format!(
+                        "baseline reports in {b} are {} old; the baseline may not match the current design.",
+                        human_age(age)
+                    ));
+                }
+            }
+            None => {
+                baseline_warning = Some(format!(
+                    "no report files (*.rpt, *.summary) found in baseline {b}; its age is unknown."
+                ));
+            }
+        }
+    }
+
+    let compare = if let Some(ref base) = baseline_resolved
         && has_rpt
     {
         tcc_guard::check_path_accessible_default(Path::new(base))?;
@@ -5212,6 +5330,9 @@ pub fn pull_fit<T: SshTransport>(
         manifest: manifest_path,
         report,
         compare,
+        baseline_dir: baseline_resolved,
+        baseline_age_secs,
+        baseline_warning,
     })
 }
 

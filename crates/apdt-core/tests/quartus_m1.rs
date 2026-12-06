@@ -1145,3 +1145,69 @@ mod upload_retry {
         assert!(!e.message.contains("attempts"));
     }
 }
+
+fn fit_rpt_mock() -> PullMock {
+    PullMock {
+        record: vec![
+            ("meta.env", meta_env("succeeded")),
+            ("exit_code", "0\n".into()),
+        ],
+        reports: vec![("x.fit.rpt", "Fitter report\n")],
+        meta: meta_env("succeeded"),
+    }
+}
+
+#[test]
+fn pull_baseline_accepts_a_job_id_and_reports_its_age() {
+    let cfg = pull_cfg();
+    let root = Scratch::new("pullbaseid");
+    let out = root.path().join("cand");
+    let res = quartus_fit::pull_fit(
+        &fit_rpt_mock(),
+        cfg.path(),
+        &PullFitInput {
+            job_id: Some("fit-1-x".into()),
+            local_out_dir: out.to_string_lossy().into_owned(),
+            baseline_dir: Some("fit-0-base".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b = res.baseline_dir.expect("baseline resolved");
+    assert!(b.ends_with("cand.baseline-fit-0-base"), "{b}");
+    assert!(Path::new(&b).join("x.fit.rpt").is_file());
+    assert!(res.compare.is_some());
+    assert!(res.baseline_age_secs.unwrap() < 600);
+    assert!(res.baseline_warning.is_none());
+}
+
+#[test]
+fn pull_baseline_directory_older_than_a_week_warns() {
+    let cfg = pull_cfg();
+    let root = Scratch::new("pullbasestale");
+    let base = root.path().join("old");
+    fs::create_dir_all(&base).unwrap();
+    let f = base.join("x.fit.rpt");
+    fs::write(&f, "Fitter report\n").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 86400);
+    fs::File::options()
+        .write(true)
+        .open(&f)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let res = quartus_fit::pull_fit(
+        &fit_rpt_mock(),
+        cfg.path(),
+        &PullFitInput {
+            job_id: Some("fit-1-x".into()),
+            local_out_dir: root.path().join("cand").to_string_lossy().into_owned(),
+            baseline_dir: Some(base.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(res.baseline_age_secs.unwrap() >= 9 * 86400 - 5);
+    let w = res.baseline_warning.expect("stale warning");
+    assert!(w.contains("9 days"), "{w}");
+}

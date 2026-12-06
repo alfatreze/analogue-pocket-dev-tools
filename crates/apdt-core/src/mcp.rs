@@ -879,7 +879,7 @@ pub fn list_tools() -> Vec<Value> {
                     "local_out_dir": { "type": "string", "description": "Local destination directory where reports/.rbf are written." },
                     "include_rbf": { "type": "boolean", "description": "Also pull *.rbf bitstream files alongside .rpt reports (default false)." },
                     "extra_files": { "type": "array", "items": { "type": "string" }, "description": "Additional filename/glob patterns relative to remote_output_dir (e.g. 'post_map_sta.log', '*.log') to copy alongside default .map/.fit/.sta/.asm.rpt files." },
-                    "baseline_dir": { "type": "string", "description": "Optional baseline Quartus report directory to diff automatically via quartus_report::compare." },
+                    "baseline_dir": { "type": "string", "description": "Optional baseline to diff automatically via quartus_report::compare: a Quartus report directory, or a job id (pulled next to local_out_dir as <out>.baseline-<id>). The result reports baseline_age_secs and a baseline_warning when the newest baseline report is over 7 days old." },
                     "summary": { "type": "boolean", "description": "Use compact summary mode for auto-parsed report (default true)." }
                 }
             }),
