@@ -437,9 +437,10 @@ fn help_documents_events_watch_and_the_agent_recipes() {
 
 #[test]
 fn watch_extra_file_value_is_not_taken_for_a_job_id() {
-    let f = Fake::new("success_full", 4);
-    let out_dir = f.root.join("pulled");
-    let out_dir = out_dir.to_string_lossy().into_owned();
+    // The job never ends within the timeout, so no pull is attempted: only argument parsing is
+    // exercised. With `*.sof` taken for a second job id this fails with E41 instead of timing out.
+    let f = Fake::new("growing_log", 0);
+    let out_dir = f.root.join("pulled").to_string_lossy().into_owned();
     let o = f.qf(
         "watch",
         &[
@@ -450,9 +451,9 @@ fn watch_extra_file_value_is_not_taken_for_a_job_id() {
             "*.sof",
             "--glob",
             "*.rbf",
+            "--timeout-secs",
+            "1",
         ],
     );
-    let err = text(&o.stderr);
-    assert!(!err.contains("invalid job_id"), "{err}");
-    assert!(!err.contains("E41"), "{err}");
+    assert_eq!(code(&o), 20, "{}", text(&o.stderr));
 }
