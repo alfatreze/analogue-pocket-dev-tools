@@ -1427,6 +1427,10 @@ pub fn build_update_mif_snippet(
          if [ \"$#\" -eq 0 ] || {{ [ \"$#\" -eq 1 ] && [ ! -f \"$1\" ]; }}; then\n\
            printf 'apdt --update-mif: no MIF file matching %s in %s\\n' {qglob} \"$(pwd)\" >&2\n\
            ls -1 db/*.mif 2>/dev/null >&2 || true\n\
+           APDT_ELSEWHERE=$(find . -maxdepth 4 -path '*/db/*.mif' 2>/dev/null | head -n 5)\n\
+           if [ -n \"$APDT_ELSEWHERE\" ]; then\n\
+             printf 'apdt --update-mif: MIF files exist deeper under %s; --remote-dir must be the directory holding the .qpf and db/ (or pass --project <subdir>/<name>.qpf):\\n%s\\n' \"$(pwd)\" \"$APDT_ELSEWHERE\" >&2\n\
+           fi\n\
            exit 1\n\
          fi\n\
          if [ \"$#\" -gt 1 ]; then\n\

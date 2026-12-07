@@ -612,11 +612,15 @@ pub fn run_card(args: &[String], json_out: bool) -> Result<(), String> {
                     res["core_id"].as_str().unwrap_or_default(),
                     res["verified_files"].as_u64().unwrap_or(0)
                 );
+                let sidecars = res["appledouble_removed"].as_u64().unwrap_or(0);
+                let mut line = base;
                 if skipped > 0 {
-                    format!("{base} · skipped {skipped} asset(s)")
-                } else {
-                    base
+                    line.push_str(&format!(" · skipped {skipped} asset(s)"));
                 }
+                if sidecars > 0 {
+                    line.push_str(&format!(" · removed {sidecars} macOS ._ sidecar(s)"));
+                }
+                line
             })
         }
         "eject" => {

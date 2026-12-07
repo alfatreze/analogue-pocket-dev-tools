@@ -90,6 +90,9 @@ pub struct InstallReport {
     pub bitstream_sha256s: BTreeMap<String, String>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub skipped_assets: Vec<String>,
+    /// macOS `._*` AppleDouble sidecars removed from beside the files and folders this install wrote.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub appledouble_removed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,6 +251,7 @@ pub fn execute_install_with_options(
     let mut verified_files = 0u64;
     let mut bitstream_sha256s = BTreeMap::new();
     let mut skipped_assets = Vec::new();
+    let mut written_paths: Vec<PathBuf> = Vec::new();
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -270,6 +274,7 @@ pub fn execute_install_with_options(
         }
         if entry.is_dir() {
             fs::create_dir_all(&dest)?;
+            written_paths.push(dest);
             continue;
         }
         if let Some(parent) = dest.parent() {
@@ -295,12 +300,26 @@ pub fn execute_install_with_options(
             ));
         }
         verified_files += 1;
+        written_paths.push(dest.clone());
         if rel_str.to_ascii_lowercase().ends_with(".rbf_r") {
             bitstream_sha256s.insert(rel_str, actual_sha);
         }
         files_written += 1;
     }
     skipped_assets.sort();
+
+    // macOS writes `._name` AppleDouble companions beside files copied onto FAT/exFAT cards. Remove
+    // only the companions of the files and folders this install wrote, never other `._` files.
+    let mut appledouble_removed = 0usize;
+    for path in &written_paths {
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+            let mut side = std::ffi::OsString::from("._");
+            side.push(name);
+            if fs::remove_file(parent.join(side)).is_ok() {
+                appledouble_removed += 1;
+            }
+        }
+    }
 
     let mut cleared_caches = Vec::new();
     for rel in update::CATALOG_CACHES {
@@ -320,6 +339,7 @@ pub fn execute_install_with_options(
         cleared_caches,
         bitstream_sha256s,
         skipped_assets,
+        appledouble_removed,
     })
 }
 

@@ -1283,3 +1283,33 @@ fn taud_extended_tags_ct_trk_and_short_code_parity() {
         taud::parse_short_code(&String::from_utf8(bad).unwrap()).expect_err("typo fails CRC16");
     assert_eq!(bad_err.code(), ErrorCode::InvalidTaudRecord);
 }
+
+#[test]
+fn core_install_removes_only_the_appledouble_sidecars_of_files_it_wrote() {
+    let dir = ScratchDir::new("apdt-core-install-ad");
+    let pkg_dir = dir.path().join("pkg");
+    create_minimal_core_package(&pkg_dir);
+    let packed =
+        core_pack::pack_folder(&pkg_dir, &dir.path().join("zips"), Limits::default()).unwrap();
+    let card = dir.path().join("card");
+    fs::create_dir_all(card.join("Cores/dev.TestCore")).unwrap();
+    fs::create_dir_all(card.join("Platforms")).unwrap();
+    // As macOS leaves them beside copied files, plus an unrelated user file that must stay.
+    fs::write(card.join("Cores/dev.TestCore/._core.json"), b"ad").unwrap();
+    fs::write(card.join("Platforms/._test.json"), b"ad").unwrap();
+    fs::write(card.join("Platforms/._unrelated.txt"), b"keep").unwrap();
+
+    let plan = core_install::plan_install(&packed.zip, &card).unwrap();
+    let report = core_install::execute_install(
+        &packed.zip,
+        &card,
+        &dir.path().join("backups"),
+        &plan.id,
+        "20261201-130000",
+    )
+    .unwrap();
+    assert!(!card.join("Cores/dev.TestCore/._core.json").exists());
+    assert!(!card.join("Platforms/._test.json").exists());
+    assert!(card.join("Platforms/._unrelated.txt").exists());
+    assert_eq!(report.appledouble_removed, 2);
+}
