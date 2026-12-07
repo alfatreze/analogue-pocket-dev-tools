@@ -326,7 +326,17 @@ pub fn jtag_flash<T: SshTransport>(
 
     let staging = std::env::temp_dir().join(format!("apdt-jtag-{}-{stamp}", std::process::id()));
     fs::create_dir_all(&staging)?;
-    let upload = fs::copy(sof, staging.join(&file_name))
+    // A virus scanner can briefly hold a fresh file open on Windows (os error 32): retry the copy.
+    let copy = (0..5)
+        .map(|attempt| {
+            if attempt > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            fs::copy(sof, staging.join(&file_name))
+        })
+        .find(|r| r.is_ok())
+        .unwrap_or_else(|| fs::copy(sof, staging.join(&file_name)));
+    let upload = copy
         .map_err(TauError::from)
         .and_then(|_| transport.rsync_upload(&conn, &staging, &remote_dir, &[]));
     let _ = fs::remove_dir_all(&staging);
