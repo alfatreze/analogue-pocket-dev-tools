@@ -138,6 +138,8 @@ pub(crate) fn positionals(args: &[String]) -> Vec<&str> {
                 | "--revision"
                 | "--cmd"
                 | "--cable"
+                | "--extra-file"
+                | "--glob"
                 | "--grep"
                 | "--idcode"
                 | "--label"

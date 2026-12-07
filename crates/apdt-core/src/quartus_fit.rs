@@ -3876,48 +3876,139 @@ fn parse_fit_log_milestones(lines: &[&str]) -> LogMilestoneSnapshot {
     snap
 }
 
+/// Argument tokens of every Quartus tool invocation (`quartus_map`, `quartus_sh`, ...) in a
+/// process command line, each cut at the next shell separator or redirection. Anything outside
+/// those segments (the `bash -c` of a wrapper, `cd`, redirections) is ignored, so a wrapper's own
+/// `-c` or `2>&1` is never mistaken for a revision or project.
+fn quartus_tool_segments(cmd: &str) -> Vec<Vec<&str>> {
+    let unquote = |t: &str| t.trim_matches(|c| c == '\'' || c == '"').to_string();
+    let is_sep = |t: &str| {
+        let t = t.trim_matches(|c| c == '\'' || c == '"');
+        matches!(t, "&&" | "||" | ";" | "|" | "&")
+            || t.starts_with('>')
+            || t.contains(">&")
+            || t.starts_with("2>")
+    };
+    let mut segments = Vec::new();
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let name = unquote(tokens[i]);
+        let base = name.rsplit('/').next().unwrap_or(&name);
+        if base.starts_with("quartus_") {
+            let mut seg = Vec::new();
+            i += 1;
+            while i < tokens.len() && !is_sep(tokens[i]) {
+                let t = tokens[i];
+                let ends_cmd = t.ends_with(';') || t.ends_with('\'') || t.ends_with('"');
+                seg.push(
+                    t.trim_end_matches(';')
+                        .trim_matches(|c| c == '\'' || c == '"'),
+                );
+                i += 1;
+                if ends_cmd {
+                    break;
+                }
+            }
+            segments.push(seg);
+        } else {
+            i += 1;
+        }
+    }
+    segments
+}
+
 fn extract_project_and_revision(commands: &[&str]) -> (Option<String>, Option<String>) {
     let mut project: Option<String> = None;
     let mut revision: Option<String> = None;
 
     for cmd in commands {
-        let tokens: Vec<&str> = cmd.split_whitespace().collect();
-        let mut i = 0usize;
-        while i < tokens.len() {
-            let tok = tokens[i];
-            if tok == "-c" || tok == "--rev" {
-                if let Some(next) = tokens.get(i + 1)
-                    && revision.is_none()
-                {
-                    revision = Some((*next).to_string());
+        for tokens in quartus_tool_segments(cmd) {
+            let mut i = 0usize;
+            while i < tokens.len() {
+                let tok = tokens[i];
+                if tok == "-c" || tok == "--rev" {
+                    if let Some(next) = tokens.get(i + 1)
+                        && revision.is_none()
+                    {
+                        revision = Some((*next).to_string());
+                    }
+                    i += 2;
+                    continue;
                 }
-                i += 2;
-                continue;
-            }
-            if let Some(rev_val) = tok.strip_prefix("--rev=") {
-                if revision.is_none() && !rev_val.is_empty() {
-                    revision = Some(rev_val.to_string());
+                if let Some(rev_val) = tok.strip_prefix("--rev=") {
+                    if revision.is_none() && !rev_val.is_empty() {
+                        revision = Some(rev_val.to_string());
+                    }
+                    i += 1;
+                    continue;
+                }
+                if tok.ends_with(".qpf") && project.is_none() {
+                    let leaf = tok.rsplit('/').next().unwrap_or(tok);
+                    project = Some(leaf.to_string());
                 }
                 i += 1;
-                continue;
             }
-            if tok.ends_with(".qpf") && project.is_none() {
-                let leaf = tok.rsplit('/').next().unwrap_or(tok);
-                project = Some(leaf.to_string());
-            }
-            i += 1;
-        }
-        if project.is_none()
-            && let Some(last) = tokens.last()
-        {
-            let clean = last.trim();
-            if !clean.starts_with('-') && !clean.starts_with("quartus_") {
-                project = Some(clean.rsplit('/').next().unwrap_or(clean).to_string());
+            if project.is_none()
+                && let Some(last) = tokens
+                    .iter()
+                    .rev()
+                    .find(|t| !t.is_empty() && !t.ends_with(".tcl"))
+            {
+                let clean = last.trim();
+                let after_flag = tokens.len() >= 2
+                    && matches!(tokens[tokens.len() - 2], "-c" | "--rev" | "-t" | "--flow");
+                if !clean.starts_with('-') && !after_flag {
+                    project = Some(clean.rsplit('/').next().unwrap_or(clean).to_string());
+                }
             }
         }
     }
 
     (project, revision)
+}
+
+#[cfg(test)]
+mod project_parse_tests {
+    use super::extract_project_and_revision;
+
+    #[test]
+    fn a_wrapper_shell_line_does_not_leak_into_project_or_revision() {
+        let cmds = [
+            "bash -c cd /tmp/x/src/fpga && quartus_map -c ap_core_jtag ap_core > map.log 2>&1",
+            "/opt/q/bin/quartus_map -c ap_core_jtag ap_core",
+        ];
+        let (p, r) = extract_project_and_revision(&cmds);
+        assert_eq!(p.as_deref(), Some("ap_core"));
+        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
+    }
+
+    #[test]
+    fn the_outer_line_alone_gives_the_tool_arguments_not_bash_ones() {
+        let cmds = ["bash -c cd /tmp/d && quartus_map -c ap_core_jtag ap_core 2>&1"];
+        let (p, r) = extract_project_and_revision(&cmds);
+        assert_eq!(p.as_deref(), Some("ap_core"));
+        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
+    }
+
+    #[test]
+    fn ssh_wrapped_quoted_chains_and_qpf_arguments_still_parse() {
+        let cmds = [
+            "ssh host cd '/tmp/s' && '/q/bin/quartus_sh' -t apf/build_id_gen.tcl && /q/bin/quartus_map --read_settings_files=on -c ap_core_jtag ap_core && '/q/bin/quartus_sta' -t ../x.tcl > o.log 2>&1",
+            "quartus_sh --flow compile src/fpga/ap_core.qpf",
+        ];
+        let (p, r) = extract_project_and_revision(&cmds);
+        assert_eq!(p.as_deref(), Some("ap_core"));
+        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
+        let (p, r) =
+            extract_project_and_revision(&["quartus_sh --flow compile src/fpga/ap_core.qpf"]);
+        assert_eq!(p.as_deref(), Some("ap_core.qpf"));
+        assert_eq!(r, None);
+        assert_eq!(
+            extract_project_and_revision(&["bash -c sleep 5"]),
+            (None, None)
+        );
+    }
 }
 
 struct ParsedTelemetryBlock {

@@ -434,3 +434,25 @@ fn help_documents_events_watch_and_the_agent_recipes() {
         .unwrap();
     assert!(text(&o.stdout).contains("--queue-alert-mins"));
 }
+
+#[test]
+fn watch_extra_file_value_is_not_taken_for_a_job_id() {
+    let f = Fake::new("success_full", 4);
+    let out_dir = f.root.join("pulled");
+    let out_dir = out_dir.to_string_lossy().into_owned();
+    let o = f.qf(
+        "watch",
+        &[
+            JOB,
+            "--pull",
+            &out_dir,
+            "--extra-file",
+            "*.sof",
+            "--glob",
+            "*.rbf",
+        ],
+    );
+    let err = text(&o.stderr);
+    assert!(!err.contains("invalid job_id"), "{err}");
+    assert!(!err.contains("E41"), "{err}");
+}
