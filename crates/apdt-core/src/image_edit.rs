@@ -119,6 +119,15 @@ fn decode_png(bytes: &[u8]) -> Result<Rgba, TauError> {
     Ok(Rgba { w, h, data })
 }
 
+/// Width and height of a PNG without decoding its pixels.
+pub fn png_dimensions(bytes: &[u8]) -> Result<(usize, usize), TauError> {
+    let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+        .read_info()
+        .map_err(|e| TauError::e(ErrorCode::Io, format!("PNG: {e}")))?;
+    let i = reader.info();
+    Ok((i.width as usize, i.height as usize))
+}
+
 pub fn save_png(img: &Rgba, dest: &Path) -> Result<(), TauError> {
     if let Some(parent) = dest.parent()
         && !parent.as_os_str().is_empty()

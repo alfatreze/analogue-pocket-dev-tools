@@ -265,6 +265,16 @@ export function installDevMock(): void {
           return null;
         case 'pocket_image_read_data_url':
           return MOCK_PREVIEW_PNG;
+        case 'pocket_image_convert_data_url': {
+          const isIcon = args.slot === 'icon';
+          return {
+            slot: isIcon ? 'icon' : 'platform_banner',
+            width: isIcon ? 36 : 521,
+            height: isIcon ? 36 : 165,
+            bin_bytes: isIcon ? 2592 : 171930,
+            preview_data_url: MOCK_PREVIEW_PNG,
+          };
+        }
         case 'pocket_image_save_png':
           return args.destPath;
         case 'pocket_image_preview':

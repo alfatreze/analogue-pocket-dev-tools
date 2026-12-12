@@ -25,6 +25,16 @@ pub fn pocket_image_read_data_url(path: String) -> Result<String, TauError> {
     image_convert::read_image_data_url(Path::new(&path))
 }
 
+/// Writes a `.bin` from the PNG the editor composed at exactly the slot's size.
+#[tauri::command(async)]
+pub fn pocket_image_convert_data_url(
+    dest_path: String,
+    data_url: String,
+    slot: ImageSlot,
+) -> Result<ImageConvertPreview, TauError> {
+    image_convert::convert_data_url_to_pocket_bin(&data_url, Path::new(&dest_path), slot)
+}
+
 /// Saves the editor's PNG (data URL) to `dest_path`.
 #[tauri::command(async)]
 pub fn pocket_image_save_png(dest_path: String, data_url: String) -> Result<String, TauError> {

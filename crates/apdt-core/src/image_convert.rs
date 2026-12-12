@@ -121,6 +121,50 @@ pub fn convert_to_pocket_bin(
     })
 }
 
+/// Writes a Pocket `.bin` from the image the editor composed at exactly the slot's size
+/// (a `data:image/png;base64,` URL), so what was shown is what is encoded.
+pub fn convert_data_url_to_pocket_bin(
+    data_url: &str,
+    dest_path: &Path,
+    slot: ImageSlot,
+) -> Result<ImageConvertPreview, TauError> {
+    let b64 = data_url
+        .strip_prefix("data:image/png;base64,")
+        .ok_or_else(|| TauError::e(ErrorCode::InvalidPathReference, "Expected a PNG data URL."))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| {
+            TauError::e(
+                ErrorCode::InvalidPathReference,
+                format!("Bad image data: {e}"),
+            )
+        })?;
+    let (w, h) = crate::image_edit::png_dimensions(&bytes)?;
+    let (sw, sh) = slot.dimensions();
+    if (w as u32, h as u32) != (sw, sh) {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("The composed image is {w}x{h}; this slot needs exactly {sw}x{sh}."),
+        ));
+    }
+    let encoded = encode_slot_bytes(&bytes, slot, icon::Fit::Stretch)?;
+    if let Some(parent) = dest_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest_path, &encoded)?;
+    let (_, png) = decode_bin_to_png(&encoded)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    Ok(ImageConvertPreview {
+        slot,
+        width: sw,
+        height: sh,
+        bin_bytes: encoded.len(),
+        preview_data_url: format!("data:image/png;base64,{b64}"),
+    })
+}
+
 const MAX_EDITOR_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 
 /// Reads a PNG or JPEG as a `data:` URL for the image editor.

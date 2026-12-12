@@ -66,7 +66,7 @@
 
   const NAV: { id: Page; label: string; icon: string }[] = [
     { id: 'package-editor', label: 'Package Editor', icon: 'sliders-horizontal' },
-    { id: 'converter', label: 'Image Converter', icon: 'image' },
+    { id: 'converter', label: 'Image Editor', icon: 'image' },
     { id: 'builds', label: 'Builds', icon: 'file-zip' },
     { id: 'check', label: 'Check', icon: 'magnifying-glass' },
     { id: 'diagnostics', label: 'Diagnostics', icon: 'warning' },

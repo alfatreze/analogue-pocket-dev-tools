@@ -82,6 +82,8 @@ export const pocketImagePreview = (sourcePath: string, slot: ImageSlot, fit: Fit
   invoke<ImageConvertPreview>('pocket_image_preview', { sourcePath, slot, fit });
 export const pocketImageReadDataUrl = (path: string) =>
   invoke<string>('pocket_image_read_data_url', { path });
+export const pocketImageConvertDataUrl = (destPath: string, dataUrl: string, slot: ImageSlot) =>
+  invoke<ImageConvertPreview>('pocket_image_convert_data_url', { destPath, dataUrl, slot });
 export const pocketImageSavePng = (destPath: string, dataUrl: string) =>
   invoke<string>('pocket_image_save_png', { destPath, dataUrl });
 export const pocketImageConvert = (

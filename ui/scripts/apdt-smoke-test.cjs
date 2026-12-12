@@ -44,7 +44,7 @@ const ok = (msg) => {
   const navLabels = (await nav.locator('button').allInnerTexts()).map((s) => s.trim());
   assert.deepEqual(navLabels, [
     'Package Editor',
-    'Image Converter',
+    'Image Editor',
     'Builds',
     'Check',
     'Diagnostics',
@@ -349,32 +349,33 @@ const ok = (msg) => {
   await ghCard.getByRole('button', { name: 'Sign in with GitHub (OAuth)' }).waitFor({ state: 'visible' });
   ok('Disconnect clears linked account and reveals Sign in with GitHub (OAuth) CTA');
 
-  // Navigate to Image Converter and test both mode tabs
-  await nav.getByRole('button', { name: 'Image Converter', exact: true }).click();
+  // Navigate to the Image Editor and test both mode tabs
+  await nav.getByRole('button', { name: 'Image Editor', exact: true }).click();
   await p.locator('#conv-title').waitFor({ state: 'visible' });
-  const icTablist = p.getByRole('tablist', { name: 'Image converter mode' });
+  const icTablist = p.getByRole('tablist', { name: 'Image tool mode' });
   const icTabs = (await icTablist.getByRole('tab').allInnerTexts()).map((s) => s.trim());
-  assert.deepEqual(icTabs, ['PNG / JPEG → Pocket .bin', 'Inspect & Export .bin → PNG']);
+  assert.deepEqual(icTabs, ['Create .bin', 'Open .bin']);
   assert.equal(await icTablist.locator('[role="tab"] svg.tab-ic').count(), 2);
-  await p.locator('input[placeholder="/path/to/artwork.png"]').fill('/tmp/sample.png');
-  await p.locator('input[placeholder="/path/to/artwork.png"]').dispatchEvent('change');
-  await p.locator('img[alt="Converted Analogue Pocket monochrome preview"]').waitFor({ state: 'visible' });
-  // Image editor: open, draw a pixel, invert, undo, close
-  await p.getByRole('button', { name: 'Edit image…' }).click();
-  const edCanvas = p.locator('canvas.ie-canvas');
+  assert.equal(await p.getByRole('group', { name: 'What are you making' }).getByRole('button').count(), 2);
+  await p.getByRole('button', { name: 'Choose image…', exact: true }).first().waitFor({ state: 'visible' });
+  // The mock file dialog returns a path; place an image on the exact-size canvas, move it, scale it, undo.
+  await p.getByRole('button', { name: 'Choose image…', exact: true }).first().click();
+  const edCanvas = p.locator('canvas.cz-canvas');
   await edCanvas.waitFor({ state: 'visible' });
   const edBox = await edCanvas.boundingBox();
-  await p.mouse.click(edBox.x + 30, edBox.y + 30);
-  await p.getByRole('button', { name: 'Invert', exact: true }).click();
+  await p.mouse.move(edBox.x + edBox.width / 2, edBox.y + edBox.height / 2);
+  await p.mouse.down();
+  await p.mouse.move(edBox.x + edBox.width / 2 + 20, edBox.y + edBox.height / 2 + 10);
+  await p.mouse.up();
+  await p.getByRole('button', { name: 'Fill', exact: true }).click();
   await p.getByRole('button', { name: 'Undo', exact: true }).click();
-  await p.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await edCanvas.waitFor({ state: 'detached' });
-  ok('Image editor opens, edits and closes');
-  await p.getByRole('tab', { name: 'Inspect & Export .bin → PNG' }).click();
+  await p.getByRole('button', { name: 'Save .bin…' }).waitFor({ state: 'visible' });
+  ok('Image composer places, moves, scales and undoes on the exact-size canvas');
+  await p.getByRole('tab', { name: 'Open .bin' }).click();
   await p.locator('input[placeholder="/path/to/icon.bin"]').fill('/tmp/icon.bin');
-  await p.getByRole('button', { name: 'Inspect', exact: true }).click();
+  await p.getByRole('button', { name: 'Open', exact: true }).click();
   await p.locator('img[alt="Decoded Analogue Pocket .bin output"]').waitFor({ state: 'visible' });
-  ok('Image Converter renders both encode and inspect/export tabs cleanly');
+  ok('Image Editor renders both the create and open tabs cleanly');
 
   // Navigate through Builds and Check
   for (const [label, titleId] of [
