@@ -533,6 +533,44 @@ fn two_slots_run_two_fits_at_once_and_the_third_starts_when_one_finishes() {
 }
 
 #[test]
+fn a_force_start_marker_runs_a_queued_fit_past_the_full_slots() {
+    let _s = serial();
+    let vm = Vm::new();
+    let env = JobEnv {
+        meminfo: meminfo(vm.root.path(), 65536, 60000),
+        vm: &vm,
+        nproc: 16,
+        policy: CapacityPolicy {
+            max_concurrent: Some(1),
+            ..Default::default()
+        },
+    };
+    let mut a = env.spawn("fit-2-a", "sleep 12");
+    wait_for("the first fit to run", 15, || {
+        env.state("fit-2-a") == "running"
+    });
+    let mut b = env.spawn("fit-2-b", "sleep 1");
+    wait_for("the second fit to queue", 15, || {
+        env.state("fit-2-b") == "queued"
+    });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(env.state("fit-2-b"), "queued", "the only slot is taken");
+
+    fs::write(env.dir("fit-2-b").join("force_start"), "").unwrap();
+    wait_for("the forced fit to start alongside the first", 10, || {
+        env.state("fit-2-b") != "queued"
+    });
+    assert_eq!(
+        env.state("fit-2-a"),
+        "running",
+        "the first fit is not disturbed"
+    );
+    assert!(b.0.wait().unwrap().success());
+    assert_eq!(env.state("fit-2-b"), "succeeded");
+    assert!(a.0.wait().unwrap().success());
+}
+
+#[test]
 fn the_submit_policy_is_written_next_to_the_lock_file() {
     let _s = serial();
     let vm = Vm::new();

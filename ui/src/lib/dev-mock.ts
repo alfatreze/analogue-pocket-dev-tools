@@ -936,6 +936,24 @@ export function installDevMock(): void {
               },
             ],
           };
+        case 'quartus_vm_job_events':
+          return {
+            events: [
+              { kind: 'queued', ts: '2026-12-02T15:20:00Z', data: {} },
+              { kind: 'started', ts: '2026-12-02T15:24:10Z', data: { queue_wait_secs: 250 } },
+              { kind: 'phase_started', ts: '2026-12-02T15:24:10Z', data: { phase: 'map' } },
+              { kind: 'phase_finished', ts: '2026-12-02T15:31:02Z', data: { phase: 'map', elapsed_secs: 412, peak_memory: '2204 MB' } },
+              { kind: 'phase_started', ts: '2026-12-02T15:31:02Z', data: { phase: 'fit' } },
+              { kind: 'phase_finished', ts: '2026-12-02T16:22:40Z', data: { phase: 'fit', elapsed_secs: 3098, peak_memory: '5310 MB' } },
+              { kind: 'phase_started', ts: '2026-12-02T16:22:40Z', data: { phase: 'asm' } },
+              { kind: 'phase_finished', ts: '2026-12-02T16:23:30Z', data: { phase: 'asm', elapsed_secs: 50, peak_memory: '1180 MB' } },
+              { kind: 'phase_started', ts: '2026-12-02T16:23:30Z', data: { phase: 'sta' } },
+              { kind: 'phase_finished', ts: '2026-12-02T16:26:10Z', data: { phase: 'sta', elapsed_secs: 160, peak_memory: '1650 MB' } },
+              { kind: 'succeeded', ts: '2026-12-02T16:26:12Z', data: { exit_code: 0, duration_secs: 4322 } },
+            ],
+            terminal: true,
+          };
+        case 'quartus_vm_start_job_now':
         case 'quartus_vm_cancel_job':
           return {
             host: 'taualpha@127.0.0.1',

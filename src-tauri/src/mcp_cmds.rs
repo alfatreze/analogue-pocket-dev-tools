@@ -545,6 +545,37 @@ pub fn quartus_vm_cancel_job(job_id: String) -> Result<FitStatusResult, TauError
     quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &FitStatusInput::default())
 }
 
+/// Start one queued job now, past the queue and capacity limits (runs in parallel).
+#[tauri::command(async)]
+pub fn quartus_vm_start_job_now(job_id: String) -> Result<FitStatusResult, TauError> {
+    let cfg_dir = quartus_fit::resolve_default_config_dir();
+    quartus_fit::force_start_job(
+        &SystemSshTransport,
+        &cfg_dir,
+        &FitStatusInput {
+            job_id: Some(job_id),
+            ..Default::default()
+        },
+    )?;
+    quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &FitStatusInput::default())
+}
+
+/// Derived events of one job (phases with durations, queue wait, end state) for the job detail.
+#[tauri::command(async)]
+pub fn quartus_vm_job_events(job_id: String) -> Result<Value, TauError> {
+    let cfg_dir = quartus_fit::resolve_default_config_dir();
+    apdt_core::quartus_events::events_tool(
+        &SystemSshTransport,
+        &cfg_dir,
+        None,
+        None,
+        None,
+        &job_id,
+        0,
+        0,
+    )
+}
+
 struct KnownClient {
     id: &'static str,
     name: &'static str,

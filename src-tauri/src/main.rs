@@ -509,6 +509,8 @@ fn main() {
             mcp_cmds::quartus_vm_config_save,
             mcp_cmds::quartus_vm_status,
             mcp_cmds::quartus_vm_cancel_job,
+            mcp_cmds::quartus_vm_start_job_now,
+            mcp_cmds::quartus_vm_job_events,
             quartus_notify::quartus_notify_settings_get,
             quartus_notify::quartus_notify_settings_set,
             quartus_notify::quartus_notify_permission,

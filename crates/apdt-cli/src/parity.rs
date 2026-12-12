@@ -81,6 +81,10 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
     ),
     ("pocket_quartus_fit_cancel", "quartus-fit cancel <job-id>"),
     (
+        "pocket_quartus_fit_start_now",
+        "quartus-fit start-now <job-id>",
+    ),
+    (
         "pocket_quartus_fit_adopt",
         "quartus-fit adopt <remote-dir> [--label <tag>] [--pid <n>] [--log <remote-file>] [--agent <name>] [--project-name <name>] [--branch <name>]",
     ),
@@ -1201,6 +1205,7 @@ Subcommands:\n\
            [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine]   (list mode)\n\
   history  [--label-prefix <p>] [--project <name>] [--limit N]   (local registry; no VM contact)\n\
   cancel   <job-id>\n\
+  start-now <job-id>   (run a queued job now, in parallel with the running ones)\n\
   adopt    <remote-dir> [--label <tag>] [--pid <n>] [--log <remote-file>] [--agent <name>]\n\
            [--project-name <name>] [--branch <name>]   (register a run started outside apdt)\n\
   events   <job-id> [--after <seq>] [--wait-secs N]\n\
@@ -1285,6 +1290,9 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
         }
         "cancel" => {
             "usage: apdt quartus-fit cancel [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]"
+        }
+        "start-now" => {
+            "usage: apdt quartus-fit start-now [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]   (starts a QUEUED job now, past the queue order and capacity limits; fails if the job is not queued)"
         }
         "adopt" => QUARTUS_FIT_ADOPT_USAGE,
         "events" => quartus_watch::EVENTS_USAGE,
@@ -2053,6 +2061,24 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                 msg
             })
         }
+        "start-now" => {
+            let pos = positionals(rest);
+            let Some(id) = pos.first().copied() else {
+                return Err("usage: apdt quartus-fit start-now <job-id>".into());
+            };
+            let mut obj = Map::new();
+            attach_ssh_overrides(&mut obj, rest)?;
+            obj.insert("job_id".into(), json!(id));
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_start_now", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let job = &res["job"];
+                format!(
+                    "{} · state={} (started now, past the queue and capacity limits)",
+                    job["job_id"].as_str().unwrap_or(id),
+                    job["state"].as_str().unwrap_or("unknown")
+                )
+            })
+        }
         "status" | "cancel" => {
             let pos = positionals(rest);
             let cancel = sub == "cancel" || flag(rest, "--cancel");
@@ -2317,9 +2343,9 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             let outcome = wait_for_fit_job(rest, &job_id, &params, json_out)?;
             finish_fit_wait(rest, &job_id, Some(&started), outcome, &params, json_out)
         }
-        "" => Err("usage: apdt quartus-fit <config|start|status|history|cancel|adopt|events|watch|wait|pull|run> ...".into()),
+        "" => Err("usage: apdt quartus-fit <config|start|status|history|cancel|start-now|adopt|events|watch|wait|pull|run> ...".into()),
         other => Err(format!(
-            "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, adopt, events, watch, wait, pull, run)"
+            "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, start-now, adopt, events, watch, wait, pull, run)"
         )),
     }
 }

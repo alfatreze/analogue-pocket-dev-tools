@@ -1101,6 +1101,19 @@ export type FitStatusResult = {
   items?: FitItemsProgress | null;
 };
 
+export type FitEvent = {
+  kind: string;
+  ts: string;
+  msg?: string;
+  severity?: string;
+  data?: Record<string, unknown>;
+};
+
+export type FitEventsResult = {
+  events: FitEvent[];
+  terminal?: boolean;
+};
+
 export type FitEta = {
   finish_at: string;
   remaining_secs: number;

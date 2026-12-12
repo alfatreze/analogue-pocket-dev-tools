@@ -4633,6 +4633,100 @@ pub(crate) fn extract_section(stdout: &str, tag: &str) -> Vec<String> {
     out
 }
 
+/// Start a queued job now, past the queue order and the capacity limits, so it runs in parallel
+/// with whatever is already running. Only the named job is touched: its own job directory gets a
+/// `force_start` marker that its `run.sh` admission loop honours within a couple of seconds.
+/// Fails when the job is not queued. Returns the job status after the request.
+pub fn force_start_job<T: SshTransport>(
+    transport: &T,
+    cfg_dir: &Path,
+    input: &FitStatusInput,
+) -> Result<FitStatusResult, TauError> {
+    let raw_id = input
+        .job_id
+        .as_deref()
+        .ok_or_else(|| TauError::e(ErrorCode::InvalidPathReference, "start-now needs a job_id."))?;
+    let job_id = validate_job_id(raw_id)?;
+    let cfg = read_vm_config(cfg_dir)?;
+    let conn = conn_from_cfg_and_overrides(
+        &cfg,
+        input.host.as_deref(),
+        input.port,
+        input.identity_file.as_deref(),
+    )?;
+    let mut home_cache = None;
+    let raw_jobs = validate_remote_path(
+        cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
+        "jobs_dir",
+    )?;
+    let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
+    let job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
+    let script = format!(
+        "META={qmeta}\n\
+         if [ ! -f \"$META\" ]; then echo 'APDT_FORCE=missing'; exit 0; fi\n\
+         ST=$(awk -F= '/^STATE=/{{print $2}}' \"$META\" 2>/dev/null)\n\
+         if [ \"$ST\" != 'queued' ]; then echo \"APDT_FORCE=not_queued:$ST\"; exit 0; fi\n\
+         touch {qforce}\n\
+         i=0\n\
+         while [ \"$i\" -lt 10 ]; do\n\
+           ST=$(awk -F= '/^STATE=/{{print $2}}' \"$META\" 2>/dev/null)\n\
+           if [ \"$ST\" != 'queued' ]; then break; fi\n\
+           sleep 1; i=$((i+1))\n\
+         done\n\
+         echo 'APDT_FORCE=requested'\n",
+        qmeta = shell_quote(&format!("{job_dir}/meta.env")),
+        qforce = shell_quote(&format!("{job_dir}/force_start")),
+    );
+    let out = transport.run_ssh(&conn, &script)?;
+    if out.status != 0 {
+        return Err(TauError::e(
+            ErrorCode::Io,
+            format!(
+                "SSH start-now failed (exit {}): {}",
+                out.status,
+                out.stderr.trim()
+            ),
+        ));
+    }
+    let verdict = out
+        .stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("APDT_FORCE="))
+        .unwrap_or("")
+        .to_string();
+    if verdict == "missing" {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("job {job_id} has no record on the VM."),
+        ));
+    }
+    if let Some(state) = verdict.strip_prefix("not_queued:") {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!(
+                "job {job_id} is {} and not queued, so there is nothing to start.",
+                if state.is_empty() {
+                    "not waiting"
+                } else {
+                    state
+                }
+            ),
+        ));
+    }
+    check_status(
+        transport,
+        cfg_dir,
+        &FitStatusInput {
+            host: input.host.clone(),
+            port: input.port,
+            identity_file: input.identity_file.clone(),
+            job_id: Some(job_id),
+            tail_lines: Some(0),
+            ..Default::default()
+        },
+    )
+}
+
 /// One read-only SSH round trip for a single job: the `status` script plus optional
 /// `extras` shell (extra `---APDT_*---` sections). Returns the parsed status and raw stdout.
 #[allow(clippy::too_many_arguments)]

@@ -263,6 +263,10 @@ export const quartusNotifyPermission = () => invoke<string>('quartus_notify_perm
 export const quartusNotifyTakeFocus = () => invoke<string | null>('quartus_notify_take_focus');
 export const quartusVmCancelJob = (jobId: string) =>
   invoke<import('./types').FitStatusResult>('quartus_vm_cancel_job', { jobId });
+export const quartusVmStartJobNow = (jobId: string) =>
+  invoke<import('./types').FitStatusResult>('quartus_vm_start_job_now', { jobId });
+export const quartusVmJobEvents = (jobId: string) =>
+  invoke<import('./types').FitEventsResult>('quartus_vm_job_events', { jobId });
 
 export const skillOverview = () => invoke<SkillOverviewDto>('skill_overview');
 export const skillReadDoc = (target: string) => invoke<SkillDocContent>('skill_read_doc', { target });

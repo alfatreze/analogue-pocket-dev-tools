@@ -807,6 +807,21 @@ pub fn list_tools() -> Vec<Value> {
             ToolHints::destructive("Cancel VM Quartus Fit Job", true, false),
         ),
         tool_def(
+            "pocket_quartus_fit_start_now",
+            "Start ONE queued Quartus fit job right now, past the queue order and the capacity limits, so it runs in parallel with the fits already running. Use it when you accept the extra CPU and memory load (the VM can slow down or run out of memory). Only the named job is touched; it fails when the job is not queued. Same payload as pocket_quartus_fit_status (job state after the request).",
+            json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "job_id": { "type": "string", "description": "Job ID of a queued job (from pocket_quartus_fit_start or pocket_quartus_fit_status)." }
+                }
+            }),
+            ToolHints::write("Start Queued VM Quartus Fit Now", false),
+        ),
+        tool_def(
             "pocket_jtag_probe",
             "List the JTAG cables and chain devices of a USB Blaster attached to the Quartus VM (jtagconfig over the stored SSH config) and report whether the Analogue Pocket's Cyclone V IDCODE (default 0x02B050DD) is on the chain. Read-only; never programs anything.",
             json!({
@@ -1970,6 +1985,25 @@ fn call_tool_inner(
             };
             let cfg_dir = quartus_fit::resolve_default_config_dir();
             let res = quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &input)?;
+            quartus_registry::record_status(&cfg_dir, &res);
+            let mut out = serde_json::to_value(&res)
+                .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+            quartus_registry::annotate_status_json(&cfg_dir, &res, &mut out);
+            json_tool_ok(&out)
+        }
+        "pocket_quartus_fit_start_now" => {
+            let input = FitStatusInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                job_id: Some(req_str(args, "job_id")?.to_string()),
+                ..Default::default()
+            };
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::force_start_job(&SystemSshTransport, &cfg_dir, &input)?;
             quartus_registry::record_status(&cfg_dir, &res);
             let mut out = serde_json::to_value(&res)
                 .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;

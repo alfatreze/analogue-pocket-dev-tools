@@ -14,6 +14,7 @@
 //! VM-side files, all next to the configured lock file:
 //! - `<lock>.slots/<job_id>`: one file per running job (`PID`, `JOB_ID`, `LABEL`, `STARTED_AT`, `DIR`)
 //! - `<lock>.queue/<epoch>-<job_id>`: one ticket per waiting job (first ticket is next in line)
+//! - `<job dir>/force_start`: written by `start-now`; the job then skips the queue order and limits
 //! - `<lock>.policy`: the limits in effect (`CAP_*=` lines), rewritten by every submit
 //!
 //! A slot or ticket whose `PID` is gone (wrapper killed, VM rebooted) is ignored and removed by
@@ -301,6 +302,12 @@ admit_wait() {
   if command -v flock >/dev/null 2>&1; then HAVE_FLOCK=1; fi
   while :; do
     if [ -f "$JOB_DIR/canceled" ]; then break; fi
+    if [ -f "$JOB_DIR/force_start" ]; then
+      # `quartus-fit start-now`: the owner chose to run this job now, past the queue and the limits.
+      cap_put "$MY_SLOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BUILD_DIR"
+      rm -f "$MY_TICKET"
+      break
+    fi
     if [ "$HAVE_FLOCK" = "1" ]; then
       flock -x -n 9 || { sleep 1; continue; }
     fi

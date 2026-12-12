@@ -1,6 +1,6 @@
 # `apdt` CLI & MCP Server Reference
 
-Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.5.11`).
+Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.5.12`).
 
 > [!TIP]
 > Most `apdt` CLI subcommands accept `--json` for machine-readable output, the desktop app automatically keeps a user-writable `apdt` CLI synced into `PATH` from its bundled sidecar, and the MCP server exposes the exact same underlying `apdt-core` engine over **Streamable HTTP** (`127.0.0.1:41737/mcp`) and **stdio** (`apdt mcp`).
@@ -17,7 +17,7 @@ Complete developer reference for the **`apdt`** command-line interface and the b
   - [HTTP Endpoints & Limits](#http-endpoints--limits)
   - [Origin Security, Sessions & LAN Bearer Auth](#origin-security-sessions--lan-bearer-auth)
   - [Client Configuration Matrix](#client-configuration-matrix)
-- [3. MCP Tools Reference (45 Tools)](#3-mcp-tools-reference-45-tools)
+- [3. MCP Tools Reference (46 Tools)](#3-mcp-tools-reference-46-tools)
   - [Shared Object Schemas](#shared-object-schemas)
   - [Core Building & Quartus Analysis](#core-building--quartus-analysis)
   - [Package Authoring & Linting](#package-authoring--linting)
@@ -41,7 +41,7 @@ Complete developer reference for the **`apdt`** command-line interface and the b
 ### Global Behavior, Parity & Environment Variables
 
 - **Binary:** `apdt` (Unix) / `apdt.exe` (Windows), packaged separately in release archives or built with `cargo build --release --package apdt-cli`.
-- **1:1 MCP Parity Invariant:** Every one of the **45 MCP tools** has a dedicated first-class CLI command **and** can also be invoked generically via `apdt call <tool> [<json>|--args-file <path>|-]`. Parity between `mcp::list_tools()` and the CLI is enforced automatically in CI by `cli_and_mcp_stay_in_strict_1_to_1_parity`. Run `apdt tools` (`--json`) to inspect the full live mapping.
+- **1:1 MCP Parity Invariant:** Every one of the **46 MCP tools** has a dedicated first-class CLI command **and** can also be invoked generically via `apdt call <tool> [<json>|--args-file <path>|-]`. Parity between `mcp::list_tools()` and the CLI is enforced automatically in CI by `cli_and_mcp_stay_in_strict_1_to_1_parity`. Run `apdt tools` (`--json`) to inspect the full live mapping.
 - **Exit codes:** `0` on success; `1` on validation, I/O, network, or refusal error (diagnostic written as `error: <message>` to `stderr`).
 - **`--json` flag:** Supported on all subcommands except `mcp`. Emits pretty-printed JSON to `stdout` instead of human-readable text. (`apdt call` always emits pretty JSON.)
 - **`--help` / `-h` / `help`:** Prints CLI command summary (or subcommand usage when passed after any command/subcommand, e.g. `apdt quartus-fit --help`) and exits `0`.
@@ -198,6 +198,7 @@ apdt quartus-fit start  [--local-src <dir>] [--remote-dir <dir>] (--project <qpf
 apdt quartus-fit status [<job-id>] [--tail N] [--brief] [--cancel] [--limit N] [--state <s>] [--label-prefix <p>] [--project <name>] [--mine] [--json]
 apdt quartus-fit history [--label-prefix <p>] [--project <name>] [--limit N] [--json]
 apdt quartus-fit cancel <job-id> [--json]
+apdt quartus-fit start-now <job-id> [--json]
 apdt quartus-fit adopt  <remote-dir> [--label <tag>] [--pid <n>] [--log <remote-file>] [--agent <name>] [--project-name <name>] [--branch <name>] [--json]
 apdt quartus-fit events <job-id> [--after <seq>] [--wait-secs N] [--json]
 apdt quartus-fit watch  <job-id>... [--until <kinds>] [--stream] [--any] [--poll-secs N] [--timeout-secs N] [--max-unreachable-secs N] [--queue-alert-mins N] [--stall-mins N] [--pull <out-dir> [--output-subdir <dir>] [--include-rbf] [--include-sof] [--manifest [--force]] [--extra-file <glob>]... [--baseline <dir|job-id>] [--full]] [--json]
@@ -211,6 +212,8 @@ apdt quartus-fit run    [all `start` options] [--poll-secs N] [--timeout-secs N]
 **Module parameter overrides (`--set-param [SCOPE:]NAME=VALUE`, repeatable; MCP `set_params`, `set_param_via`).** Overrides a (nested) module parameter without touching your tree. `--set-param-via qsf` (default) writes `set_parameter -name NAME VALUE [-to SCOPE]` lines into the revision's QSF (`SCOPE` is an instance path such as `top:u_gpu|raster:u1`; no scope means the top-level entity) and the sources stay untouched. When the compile ends, the log gets `apdt: set-param … confirmed in the map report` or `Warning (apdt): set-param … not confirmed: …` (the map report's parameter tables must list the value; a `localparam` or an inlined constant cannot be overridden this way, and vectors are listed in binary, so they show as unconfirmed). The warning never changes the job's exit status. `--set-param-via source` instead rewrites the default value of the one matching `parameter` declaration in the VM copy of the `.v`/`.sv` sources (`SCOPE` is the module name; limited to the `--verilog` files when given); it needs `python3` on the VM, fails the job before the compile unless exactly one declaration matches, and writes nothing when any override fails. Values may only contain letters, digits and `_ . + -` (plus `'` for the source method, e.g. `8'd5`). The overrides are validated before the sync, stored in the job record and the local registry (`set_param`), and shown in `history`.
 
 **Brief status.** `status <job-id> --brief` prints one line (state, current phase with its elapsed time, total elapsed, exit code, ETA) and does not fetch the log tail; without a job id it prints the capacity line and one such line per queued or running fit. It is a CLI formatting option over the same `pocket_quartus_fit_status` call (MCP clients pass `tail_lines: 0` and read `active_fits` and `eta`).
+
+**Running queued jobs in parallel.** A queued fit normally waits for a free slot. `apdt quartus-fit start-now <job-id>` (MCP `pocket_quartus_fit_start_now`, and the **Start** button next to a queued job in the app) starts that one job immediately, ignoring the queue order and the CPU/memory limits, so it runs alongside the running fits. It fails when the job is not queued.
 
 **Map-only runs, estimates and adoption.** `start`/`run --map-only` runs only Analysis & Synthesis (`quartus_map <project> [-c <rev>]`) for `--project`/`--top`; it cannot be combined with `--cmd` or `--update-mif`. Pass `--pull <dir>` to `run` to fetch the `.map.rpt` and print its summary. Map-only runs get their own duration estimate, separate from full compiles. `start` and `run` print the queue position, the estimated start (when queued) and the estimated finish in local time, from the median of the last three finished fits with the same label family and project (`est`; nothing is shown without such a fit). `apdt quartus-fit adopt <remote-dir> --label <tag> [--pid <n>] [--log <remote-file>] [--project-name <name>]` registers a run that was started outside apdt: the job gets a record on the VM and in the local registry, a detached watcher records the end, and `status`, `wait`, `events`, `pull` and `cancel` then work on its job id. `cancel` terminates the followed process (the oldest Quartus process of the run). Without `--log` the job has no phase or progress detail.
 
@@ -482,7 +485,7 @@ One-click configuration in the **MCP & Skill** tab writes the native JSON format
 
 ---
 
-## 3. MCP Tools Reference (45 Tools)
+## 3. MCP Tools Reference (46 Tools)
 
 Every tool exposes flat, strictly typed JSON Schema (`object`/`string`/`integer`/`boolean`/`array`/`enum`, with **no** `oneOf`, `const`, or union type arrays) and standard MCP `annotations`:
 
@@ -544,6 +547,7 @@ All fields optional; omitted fields stay untouched:
 | `pocket_quartus_fit_cancel` | **D** | `job_id` | `host`, `port`, `identity_file`. Cancels exactly the named job (SIGTERM to that job's own `child.pid` and wrapper process group, plus the `canceled` marker); never lists, never touches another job, the lock or foreign processes. Same result payload as `pocket_quartus_fit_status`. `status` with `cancel: true` keeps working. CLI: `quartus-fit cancel <job-id>`. |
 | `pocket_jtag_probe` | **RO** | *(none)* | `host`, `port`, `identity_file`, `idcode` (8 hex digits, default `02B050DD`, the Pocket's Cyclone V). Runs `jtagconfig` on the Quartus VM over the stored SSH config and returns the cables, their chain devices, `device_found` / `device_cable` for the expected IDCODE and a `message`. Never programs anything. |
 | `pocket_jtag_flash` | **W/Idem** | `sof` | `host`, `port`, `identity_file`, `cable`, `idcode`, `skip_idcode_check`. Probes first and refuses when the expected IDCODE is not on the chain (unless `skip_idcode_check`), uploads the local `.sof` to the VM and runs `quartus_pgm -m jtag -o "p;<file>"` on the chosen cable (default: the one holding the expected device). Volatile: the FPGA loses the design at power-off. Returns `success`, `exit_code` and the programmer output tail. |
+| `pocket_quartus_fit_start_now` | **W** | `job_id` | `host`, `port`, `identity_file`. Starts exactly the named **queued** job now, past the queue order and the capacity limits, so it runs in parallel with the fits already running (the VM may slow down or run out of memory; that is the caller's choice). Writes a `force_start` marker in that job's own directory, which its admission loop honours within about two seconds; errors when the job is not queued. Same result payload as `pocket_quartus_fit_status`. CLI: `quartus-fit start-now <job-id>`. |
 | `pocket_quartus_fit_adopt` | **W** | `remote_dir` | `host`, `port`, `identity_file`, `label`, `pid`, `log_file`, `agent`, `project_name`, `git_branch`. Registers a Quartus run that was started outside apdt as a job record so `status`, `events`, `pull` and `cancel` work on it by `job_id`. A detached watcher on the VM follows the run's Quartus processes (those whose working directory is `remote_dir`, or `pid`) and records the final state from the flow report, or from the Analysis & Synthesis summary of a map-only run. A run that already finished is recorded from its reports. |
 | `pocket_quartus_fit_status` | **RO** | *(none)* | `host`, `port`, `identity_file`, `job_id`, `tail_lines`, `cancel`, and list filters `limit` (default 20, max 200), `state`, `label_prefix`, `project`, `mine`. Checks single-job state (`queued`/`running`/`succeeded`/`failed`/`canceled`/`lost`) + `log_tail`, cancels a job, or lists recent jobs, `lock_holder`, `active_processes` (with OS owner & `apdt`/`external` attribution), `active_fits` (grouped compile phase stepper, active stage, elapsed duration per phase, `.flow.rpt` Peak Memory / Avg CPUs, Fitter sub-steps, and `fit.log` milestones), and `resources` (CPU cores/load, RAM/swap, disk usage, top folder `du` sizes). |
 | `pocket_quartus_fit_pull` | **W/Idem** | `local_out_dir` (+ `job_id` or `remote_dir`) | `host`, `port`, `identity_file`, `remote_output_subdir`, `include_rbf`, `extra_files` (`string[]` extra globs/files alongside the default `.map/.fit/.sta/.asm.rpt`, `*.summary`, `*.flow.rpt`, `*.smsg`, `*.done`), `baseline_dir`, `summary`, `manifest`, `force_manifest`. Searches `output_files/` → project root → newest `*.fit/map/sta.rpt` discovered recursively under `remote_dir` (depth 6), failing explicitly if 0 files match (a failed job whose record was pulled succeeds with `reports: 0`), writes `_apdt_job/` (job record + `manifest.json`), and automatically runs `quartus_report::analyze` (plus `compare` if `baseline_dir` is set). |

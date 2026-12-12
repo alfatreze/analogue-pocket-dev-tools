@@ -10,6 +10,8 @@
     quartusNotifySettingsSet,
     quartusNotifyTakeFocus,
     quartusVmCancelJob,
+    quartusVmJobEvents,
+    quartusVmStartJobNow,
     quartusVmConfigGet,
     quartusVmStatus,
   } from './tau-api';
@@ -17,6 +19,7 @@
   import type {
     ActiveFitSummary,
     FitDetailItem,
+    FitEventsResult,
     FitJobSummary,
     FitPhaseInfo,
     FitStatusResult,
@@ -62,6 +65,123 @@
   let status: FitStatusResult | null = null;
   let loading = false;
   let cancelingJobId = '';
+  let startingJobId = '';
+
+  type PhaseRow = { id: string; secs: number | null; peak: string | null; done: boolean };
+  type JobSummary = {
+    phases: PhaseRow[];
+    queueSecs: number | null;
+    runSecs: number | null;
+    totalSecs: number | null;
+    firstError: string | null;
+    failReason: string | null;
+    phaseAtEnd: string | null;
+    settings: 'confirmed' | 'mismatch' | null;
+  };
+  let detailOpen: Record<string, boolean> = {};
+  let detailLoading: Record<string, boolean> = {};
+  let detailError: Record<string, string> = {};
+  let details: Record<string, JobSummary> = {};
+
+  const TERMINAL_STATES = ['succeeded', 'failed', 'canceled', 'lost'];
+  const isFinished = (job: FitJobSummary) => TERMINAL_STATES.includes(job.state);
+
+  function secsBetween(a: string | null | undefined, b: string | null | undefined): number | null {
+    if (!a || !b) return null;
+    const x = Date.parse(a);
+    const y = Date.parse(b);
+    return Number.isFinite(x) && Number.isFinite(y) && y >= x ? Math.round((y - x) / 1000) : null;
+  }
+
+  /** `1h 12m 05s`, `4m 20s`, `38s`. */
+  function fmtDur(secs: number | null | undefined): string {
+    if (secs == null) return '—';
+    const s = Math.max(0, Math.round(secs));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(r).padStart(2, '0')}s`;
+    if (m > 0) return `${m}m ${String(r).padStart(2, '0')}s`;
+    return `${r}s`;
+  }
+
+  /** Queue wait, run time and total from the job's own timestamps (no extra VM call). */
+  function jobTimes(job: FitJobSummary) {
+    const queue = secsBetween(job.queued_at, job.started_at);
+    const run = secsBetween(job.started_at, job.finished_at);
+    const total = secsBetween(job.queued_at, job.finished_at) ?? (queue != null && run != null ? queue + run : null);
+    return { queue, run, total };
+  }
+
+  function summarize(job: FitJobSummary, res: FitEventsResult): JobSummary {
+    const evs = res.events ?? [];
+    const num = (v: unknown) => (typeof v === 'number' ? v : null);
+    const str = (v: unknown) => (typeof v === 'string' && v ? v : null);
+    const times = jobTimes(job);
+    const started = evs.find((e) => e.kind === 'started');
+    const end = evs.find((e) => TERMINAL_STATES.includes(e.kind));
+    const phases: PhaseRow[] = [];
+    for (const e of evs) {
+      const id = str(e.data?.phase);
+      if (!id) continue;
+      if (e.kind === 'phase_started') {
+        phases.push({ id, secs: null, peak: null, done: false });
+      } else if (e.kind === 'phase_finished') {
+        const open = [...phases].reverse().find((p) => p.id === id && !p.done);
+        const row = open ?? { id, secs: null, peak: null, done: false };
+        row.secs = num(e.data?.elapsed_secs);
+        row.peak = str(e.data?.peak_memory);
+        row.done = true;
+        if (!open) phases.push(row);
+      }
+    }
+    const errEv = evs.find((e) => e.kind === 'error_seen');
+    const firstErr = str(end?.data?.first_error) ?? str(errEv?.data?.message);
+    const settingsEv = evs.find((e) => e.kind === 'settings_confirmed' || e.kind === 'settings_mismatch');
+    return {
+      phases,
+      queueSecs: num(started?.data?.queue_wait_secs) ?? times.queue,
+      runSecs: num(end?.data?.duration_secs) ?? times.run,
+      totalSecs: times.total,
+      firstError: firstErr,
+      failReason: str(end?.data?.fail_reason),
+      phaseAtEnd: str(end?.data?.phase_at_end),
+      settings: settingsEv ? (settingsEv.kind === 'settings_confirmed' ? 'confirmed' : 'mismatch') : null,
+    };
+  }
+
+  async function toggleDetail(job: FitJobSummary) {
+    const id = job.job_id;
+    detailOpen = { ...detailOpen, [id]: !detailOpen[id] };
+    if (!detailOpen[id] || details[id] || detailLoading[id]) return;
+    detailLoading = { ...detailLoading, [id]: true };
+    detailError = { ...detailError, [id]: '' };
+    try {
+      const res = await quartusVmJobEvents(id);
+      details = { ...details, [id]: summarize(job, res) };
+    } catch (e) {
+      detailError = { ...detailError, [id]: errorMessage(e) };
+    } finally {
+      detailLoading = { ...detailLoading, [id]: false };
+    }
+  }
+
+  async function startJobNow(jobId: string) {
+    startingJobId = jobId;
+    sshError = '';
+    try {
+      status = await quartusVmStartJobNow(jobId);
+      lastUpdated = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    } catch (e) {
+      sshError = errorMessage(e);
+    } finally {
+      startingJobId = '';
+    }
+  }
   let sshError = '';
   let lastUpdated = '';
 
@@ -1456,20 +1576,99 @@
                         {#if job.started_at} · Started {job.started_at}{/if}
                         {#if job.finished_at} · Finished {job.finished_at}{/if}
                       </small>
+                      {#if isFinished(job)}
+                        {@const t = jobTimes(job)}
+                        {#if t.run != null || t.queue != null}
+                          <div class="qv-job-chips">
+                            {#if t.run != null}<span class="qv-chip"><b>Ran</b> {fmtDur(t.run)}</span>{/if}
+                            {#if t.queue != null && t.queue > 0}<span class="qv-chip"><b>Queued</b> {fmtDur(t.queue)}</span>{/if}
+                            {#if t.total != null}<span class="qv-chip"><b>Total</b> {fmtDur(t.total)}</span>{/if}
+                          </div>
+                        {/if}
+                      {/if}
                       {#if job.remote_dir}
                         <small class="qv-job-dir" title={job.remote_dir}>{job.remote_dir}</small>
                       {/if}
                     </div>
-                    {#if job.state === 'queued' || job.state === 'running'}
-                      <Button
-                        variant="danger"
-                        size="sm"
-                        disabled={cancelingJobId === job.job_id}
-                        on:click={() => cancelJob(job.job_id)}
-                      >
-                        <Icon name="prohibit" size={14} />
-                        {cancelingJobId === job.job_id ? 'Canceling…' : 'Cancel'}
-                      </Button>
+                    <div class="qv-job-actions">
+                      {#if job.state === 'queued'}
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          disabled={startingJobId === job.job_id || cancelingJobId === job.job_id}
+                          title="Run this job now, in parallel with the fits already running, ignoring the queue order and the CPU/memory limit. The VM may slow down or run out of memory."
+                          on:click={() => startJobNow(job.job_id)}
+                        >
+                          <Icon name="play" size={14} />
+                          {startingJobId === job.job_id ? 'Starting…' : 'Start now'}
+                        </Button>
+                      {/if}
+                      {#if isFinished(job)}
+                        <Button variant="ghost" size="sm" on:click={() => toggleDetail(job)}>
+                          <Icon name={detailOpen[job.job_id] ? 'caret-down' : 'caret-right'} size={14} />
+                          Details
+                        </Button>
+                      {/if}
+                      {#if job.state === 'queued' || job.state === 'running'}
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          disabled={cancelingJobId === job.job_id || startingJobId === job.job_id}
+                          on:click={() => cancelJob(job.job_id)}
+                        >
+                          <Icon name="prohibit" size={14} />
+                          {cancelingJobId === job.job_id ? 'Canceling…' : 'Cancel'}
+                        </Button>
+                      {/if}
+                    </div>
+                    {#if isFinished(job) && detailOpen[job.job_id]}
+                      {@const d = details[job.job_id]}
+                      {@const jt = jobTimes(job)}
+                      <div class="qv-job-detail">
+                        {#if detailLoading[job.job_id]}
+                          <p class="qv-empty-note">Reading the job record from the VM…</p>
+                        {:else if detailError[job.job_id]}
+                          <p class="qv-empty-note">Could not read details: {detailError[job.job_id]}</p>
+                        {:else if d}
+                          <div class="qv-stats">
+                            <div><small>Result</small><strong>{job.state}{#if job.exit_code != null} · exit {job.exit_code}{/if}</strong></div>
+                            <div><small>Total</small><strong>{fmtDur(d.totalSecs ?? jt.total)}</strong></div>
+                            <div><small>Waited in queue</small><strong>{fmtDur(d.queueSecs)}</strong></div>
+                            <div><small>Compile time</small><strong>{fmtDur(d.runSecs)}</strong></div>
+                          </div>
+                          {#if d.phases.length}
+                            {@const maxSecs = Math.max(1, ...d.phases.map((p) => p.secs ?? 0))}
+                            {@const sumSecs = d.phases.reduce((a, p) => a + (p.secs ?? 0), 0)}
+                            <div class="qv-phases">
+                              {#each d.phases as p}
+                                <div class="qv-phase-row {stageClass(p.id)}">
+                                  <span class="qv-phase-name">{stageShortName(p.id, p.id)}</span>
+                                  <div class="qv-phase-track">
+                                    <div class="qv-phase-fill" style={`width:${p.secs != null ? Math.max(3, Math.round((p.secs / maxSecs) * 100)) : 0}%`}></div>
+                                  </div>
+                                  <span class="qv-phase-time">
+                                    {p.done ? fmtDur(p.secs) : 'stopped here'}
+                                    {#if p.secs != null && sumSecs > 0}<small>{Math.round((p.secs / sumSecs) * 100)}%</small>{/if}
+                                  </span>
+                                  <span class="qv-phase-mem">{p.peak ? `peak ${p.peak}` : ''}</span>
+                                </div>
+                              {/each}
+                            </div>
+                          {:else}
+                            <p class="qv-empty-note">No compile phases were recorded for this job.</p>
+                          {/if}
+                          {#if d.settings}
+                            <small class="qv-job-meta">Requested settings {d.settings === 'confirmed' ? 'confirmed in the Synthesis report' : 'did not match the Synthesis report'}.</small>
+                          {/if}
+                          {#if job.state !== 'succeeded' && (d.firstError || d.failReason || d.phaseAtEnd)}
+                            <div class="qv-job-error">
+                              {#if d.phaseAtEnd}<div><b>Ended during:</b> {stageShortName(d.phaseAtEnd, d.phaseAtEnd)}</div>{/if}
+                              {#if d.failReason}<div><b>Reason:</b> {d.failReason}</div>{/if}
+                              {#if d.firstError}<div><b>First error:</b> {d.firstError}</div>{/if}
+                            </div>
+                          {/if}
+                        {/if}
+                      </div>
                     {/if}
                   </li>
                 {/each}
@@ -2200,6 +2399,24 @@
     border-top: 1px solid var(--border-subtle);
   }
   .qv-jobs li:first-child { border-top: none; padding-top: 0; }
+  .qv-jobs li { flex-wrap: wrap; }
+  .qv-job-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .qv-job-chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+  .qv-chip { font-size: 11.5px; padding: 1px 8px; border-radius: 999px; background: var(--bg-subtle); color: var(--text); font-variant-numeric: tabular-nums; }
+  .qv-chip b { font-weight: 600; color: var(--text-muted); margin-right: 3px; }
+  .qv-job-detail { flex-basis: 100%; display: grid; gap: 10px; padding: 10px 12px; border-radius: var(--ctrl-radius); background: var(--bg-subtle); }
+  .qv-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; }
+  .qv-stats div { display: grid; gap: 1px; }
+  .qv-stats small { font-size: 11px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .qv-stats strong { font-size: 14px; font-variant-numeric: tabular-nums; }
+  .qv-phases { display: grid; gap: 6px; }
+  .qv-phase-row { display: grid; grid-template-columns: 110px 1fr 120px 110px; align-items: center; gap: 10px; font-size: 12.5px; }
+  .qv-phase-track { height: 8px; border-radius: 999px; background: var(--bg); overflow: hidden; }
+  .qv-phase-fill { height: 100%; border-radius: 999px; background: var(--stage, var(--accent-solid)); }
+  .qv-phase-time { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+  .qv-phase-time small { margin-left: 6px; font-weight: 400; color: var(--text-muted); }
+  .qv-phase-mem { color: var(--text-muted); font-size: 11.5px; white-space: nowrap; }
+  .qv-job-error { display: grid; gap: 2px; font-size: 12.5px; padding: 8px 10px; border-radius: var(--ctrl-radius); border: 1px solid var(--border-subtle); }
   .qv-job-main { display: grid; gap: 3px; min-width: 0; }
   .qv-job-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
   .qv-exit { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
