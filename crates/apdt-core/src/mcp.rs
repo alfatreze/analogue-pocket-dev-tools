@@ -967,6 +967,20 @@ pub fn list_tools() -> Vec<Value> {
             ToolHints::write("Convert Image to Pocket .bin", true),
         ),
         tool_def(
+            "pocket_edit_image",
+            "Edit a PNG, JPEG or Pocket .bin image pixel-exactly (nearest-neighbour, never smoothed) and write the result as a PNG, ready for pocket_convert_image. ops are applied in order: flip-h, flip-v, rotate-cw, rotate-ccw, invert, grayscale, threshold[:N] (default 128), brightness:N, contrast:N (-100..100), crop:x,y,w,h, resize:WxH|icon|platform (stretch), fit:WxH|icon|platform (keeps the shape, transparent padding), pixel:x,y,#rrggbb|clear, rect:x,y,w,h,#rrggbb|clear, fill:x,y,#rrggbb|clear[,tolerance]. Returns {dest, width, height, ops_applied}. Same operations as the app's image editor.",
+            json!({
+                "type": "object",
+                "required": ["src", "dest", "ops"],
+                "properties": {
+                    "src": { "type": "string", "description": "PNG, JPEG or Pocket .bin (36x36 icon or 521x165 banner)." },
+                    "dest": { "type": "string", "description": "Output PNG path." },
+                    "ops": { "type": "array", "minItems": 1, "items": { "type": "string" }, "description": "Edits applied in order, e.g. [\"crop:2,2,32,32\", \"invert\", \"fit:icon\"]." }
+                }
+            }),
+            ToolHints::write("Edit Image Pixels", true),
+        ),
+        tool_def(
             "pocket_decode_bin",
             "Inspect an Analogue Pocket .bin bitmap and export it back to PNG.",
             json!({
@@ -2231,6 +2245,21 @@ fn call_tool_inner(
             let slot = parse_slot(opt_str(args, "slot").unwrap_or("icon"))?;
             let fit = parse_fit(opt_str(args, "fit"))?;
             let res = image_convert::convert_to_pocket_bin(src, dest, slot, fit)?;
+            json_tool_ok(&res)
+        }
+        "pocket_edit_image" => {
+            let src = Path::new(req_str(args, "src")?);
+            let dest = Path::new(req_str(args, "dest")?);
+            let ops: Vec<String> = args
+                .get("ops")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let res = crate::image_edit::edit_image(src, dest, &ops)?;
             json_tool_ok(&res)
         }
         "pocket_decode_bin" => {

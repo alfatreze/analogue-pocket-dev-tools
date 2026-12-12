@@ -31,6 +31,7 @@ pub mod github_oauth;
 pub mod icon;
 pub mod image;
 pub mod image_convert;
+pub mod image_edit;
 mod index_read;
 pub mod jtag;
 pub mod mcp;

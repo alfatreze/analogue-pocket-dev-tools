@@ -108,6 +108,10 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
         "pocket_convert_image",
         "convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch]",
     ),
+    (
+        "pocket_edit_image",
+        "edit-image <src> <dest.png> --op <edit>...",
+    ),
     ("pocket_decode_bin", "decode-bin <src.bin> <dest.png>"),
     ("pocket_list_mounted_cards", "card list"),
     (

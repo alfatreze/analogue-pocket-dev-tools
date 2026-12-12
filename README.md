@@ -2,7 +2,7 @@
 
 Cross-platform desktop app, `apdt` CLI, and built-in MCP server for authoring, testing, debugging, building, and publishing **Analogue Pocket** openFPGA cores.
 
-> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **46 MCP tools** in strict 1:1 CLI parity.
+> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **47 MCP tools** in strict 1:1 CLI parity.
 
 ## Download & Install
 
@@ -27,14 +27,14 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 ## What's Included
 
 - **Package Editor:** Open any core `.zip`, unpacked folder, or SD card core. Edit metadata, hardware capabilities (`Dock`, `Analog Out`, `Link Port`, `Sleep`, cartridge adapter), artwork, ecosystem metadata (`updaters.json`, `instance-packager.json`), raw `.rbf` -> `.rbf_r` replacement bitstreams, and config JSON files alongside a live **openFPGA Library** card preview, then save `.zip`, export to Builds, or submit to `openfpga-library/analogue-pocket` from the **Export** tab.
-- **Image Converter:** Convert PNG or JPEG artwork (`contain`, `cover`, `stretch`) into Analogue Pocket 16bpp monochrome `.bin` assets (`Cores/<id>/icon.bin` at `36x36` or `Platforms/_images/<platform>.bin` at `521x165`), batch convert folders, or inspect and export `.bin` files back to PNG.
+- **Image Converter:** Convert PNG or JPEG artwork (`contain`, `cover`, `stretch`) into Analogue Pocket 16bpp monochrome `.bin` assets (`Cores/<id>/icon.bin` at `36x36` or `Platforms/_images/<platform>.bin` at `521x165`), batch convert folders, edit the artwork first in a built-in pixel editor (draw, fill, crop, flip, rotate, invert, threshold, nearest-neighbour resize, undo, and a Pocket view), or inspect and export `.bin` files back to PNG. The same edits are scriptable with `apdt edit-image`.
 - **Builds:** Manage build series, track versions, carry forward assets, and install builds directly to a Pocket SD card with backups and SHA-256 verification.
 - **Check:** Validate packages and installed cores on an SD card before booting on hardware, and diagnose common "not in menu" issues.
 - **Diagnostics:** Scan `/System/Logs` and `/Memories/Screenshots`, decode `TAUD1` QR / `TPG` / `pocket-testkit` pixel-grid reports, inspect `interact_persist.json`, export offline diagnostic `.zip` bundles, and mark cards as Real or Test (`.omega-role`).
 - **Quartus VM:** Dedicated monitor and configuration view for shared SSH Linux/UTM Quartus build VMs — live CPU load, memory pressure, and disk space meters with alerts, per-folder disk footprint breakdown, active Quartus process attribution (`apdt` jobs vs external users), detached `flock`-queued job cancellation, per-batch item progress and `waiting on` blockers, history-based ETA (labelled `est`), job notifications (finished, error seen, queued too long, VM unreachable), and 10s auto-refresh.
 - **Menu-bar popover:** A glass popover from the tray icon shows simplified Quartus VM usage and fit progress, the MCP server status with an on/off toggle, and an update notice. The tray icon and the Dock icon carry a colored count of busy VM cores (green, blue, yellow, red by load). Optional background polling keeps both current while the popover is closed.
 - **Quartus fits widget (macOS):** a small, medium and large desktop widget shows the fits in progress: a segmented progress bar per fit, phases, ETA (`est`), batch items and an error marker, rotating through several fits. Turn it on in **Settings → macOS widget**; it is off by default. See [`src-tauri/widget/README.md`](src-tauri/widget/README.md).
-- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **46 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
+- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **47 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
 - **Skill & KB:** Bundled, GitHub-auto-updating `analogue-pocket-dev` openFPGA skill and evidence-graded Knowledge Base (`http://127.0.0.1:41737/skill/SKILL.md`), with full-text search and trust-level filtering shown straight on **Browse**, a **Learn & Pull Requests** tab for `/learn` submissions, and a separate **Sync** tab for updates, the direct HTTP URL, and local skill folders.
 - **Built-in Auto-Updates:** Automatically checks GitHub Releases for new desktop versions, includes an in-app **Release History & Changelog** viewer, verifies `SHA256SUMS.txt` and bundle signatures, and updates & relaunches in-place.
 
@@ -73,7 +73,7 @@ One-click setup buttons for local MCP clients live in **MCP Server**, and one-cl
 
 Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan] [--token SECRET]`.
 
-The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **46 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
+The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **47 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
 
 ## CLI Quick Reference
 
@@ -91,6 +91,7 @@ apdt package <open|edit> ... [--json]
 apdt reverse-rbf <src.rbf> <dest.rbf_r> [--known-hash sha256] [--json]
 apdt verify-bitstream <source> [<target.rbf_r> | --card root --core-id id] [--json]
 apdt convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch] [--json]
+apdt edit-image <src> <dest.png> --op <edit>... [--json]
 apdt decode-bin <src.bin> <dest.png> [--json]
 apdt lint <package.zip|core-dir> [--json]
 apdt quartus-report [<dir>] [--summary] [--ram-warnings] [--all-ram-warnings] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]

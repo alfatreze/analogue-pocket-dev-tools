@@ -359,6 +359,17 @@ const ok = (msg) => {
   await p.locator('input[placeholder="/path/to/artwork.png"]').fill('/tmp/sample.png');
   await p.locator('input[placeholder="/path/to/artwork.png"]').dispatchEvent('change');
   await p.locator('img[alt="Converted Analogue Pocket monochrome preview"]').waitFor({ state: 'visible' });
+  // Image editor: open, draw a pixel, invert, undo, close
+  await p.getByRole('button', { name: 'Edit image…' }).click();
+  const edCanvas = p.locator('canvas.ie-canvas');
+  await edCanvas.waitFor({ state: 'visible' });
+  const edBox = await edCanvas.boundingBox();
+  await p.mouse.click(edBox.x + 30, edBox.y + 30);
+  await p.getByRole('button', { name: 'Invert', exact: true }).click();
+  await p.getByRole('button', { name: 'Undo', exact: true }).click();
+  await p.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await edCanvas.waitFor({ state: 'detached' });
+  ok('Image editor opens, edits and closes');
   await p.getByRole('tab', { name: 'Inspect & Export .bin → PNG' }).click();
   await p.locator('input[placeholder="/path/to/icon.bin"]').fill('/tmp/icon.bin');
   await p.getByRole('button', { name: 'Inspect', exact: true }).click();

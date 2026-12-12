@@ -19,6 +19,19 @@ pub fn pocket_image_preview(
     image_convert::preview_conversion(&bytes, slot, fit)
 }
 
+/// The image as a data URL for the in-app editor.
+#[tauri::command(async)]
+pub fn pocket_image_read_data_url(path: String) -> Result<String, TauError> {
+    image_convert::read_image_data_url(Path::new(&path))
+}
+
+/// Saves the editor's PNG (data URL) to `dest_path`.
+#[tauri::command(async)]
+pub fn pocket_image_save_png(dest_path: String, data_url: String) -> Result<String, TauError> {
+    image_convert::write_png_from_data_url(Path::new(&dest_path), &data_url)?;
+    Ok(dest_path)
+}
+
 #[tauri::command(async)]
 pub fn pocket_image_convert(
     source_path: String,

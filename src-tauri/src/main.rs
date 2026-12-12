@@ -482,6 +482,8 @@ fn main() {
             role_cmds::set_confirm_real_card,
             image_convert_cmds::pocket_image_preview,
             image_convert_cmds::pocket_image_convert,
+            image_convert_cmds::pocket_image_read_data_url,
+            image_convert_cmds::pocket_image_save_png,
             image_convert_cmds::pocket_image_batch_convert,
             image_convert_cmds::pocket_bin_inspect,
             image_convert_cmds::pocket_bin_export_png,

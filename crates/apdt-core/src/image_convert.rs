@@ -121,6 +121,60 @@ pub fn convert_to_pocket_bin(
     })
 }
 
+const MAX_EDITOR_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Reads a PNG or JPEG as a `data:` URL for the image editor.
+pub fn read_image_data_url(path: &Path) -> Result<String, TauError> {
+    let len = fs::metadata(path)?.len();
+    if len > MAX_EDITOR_IMAGE_BYTES {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("{} is larger than 25 MB.", path.display()),
+        ));
+    }
+    let bytes = fs::read(path)?;
+    let mime = if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) {
+        "image/jpeg"
+    } else {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "The editor opens PNG and JPEG files only.",
+        ));
+    };
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(format!("data:{mime};base64,{b64}"))
+}
+
+/// Writes the PNG the image editor produced (a `data:image/png;base64,` URL) to `dest`.
+pub fn write_png_from_data_url(dest: &Path, data_url: &str) -> Result<(), TauError> {
+    let b64 = data_url
+        .strip_prefix("data:image/png;base64,")
+        .ok_or_else(|| TauError::e(ErrorCode::InvalidPathReference, "Expected a PNG data URL."))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| {
+            TauError::e(
+                ErrorCode::InvalidPathReference,
+                format!("Bad image data: {e}"),
+            )
+        })?;
+    if !bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "The edited image is not a PNG.",
+        ));
+    }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dest, bytes)?;
+    Ok(())
+}
+
 pub fn inspect_pocket_bin(bin_path: &Path) -> Result<BinInspectResult, TauError> {
     let bytes = fs::read(bin_path)?;
     let (slot, png) = decode_bin_to_png(&bytes)?;

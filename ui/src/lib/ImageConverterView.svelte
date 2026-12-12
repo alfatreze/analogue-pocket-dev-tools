@@ -2,12 +2,15 @@
   import { open as pick, save as saveAs } from '@tauri-apps/plugin-dialog';
   import { Badge, Button, EmptyState, Tabs } from '@ui';
   import { errorMessage } from './backend';
+  import ImageEditor from './ImageEditor.svelte';
   import {
     pocketBinExportPng,
     pocketBinInspect,
     pocketImageBatchConvert,
     pocketImageConvert,
     pocketImagePreview,
+    pocketImageReadDataUrl,
+    pocketImageSavePng,
   } from './tau-api';
   import type {
     BatchItemResult,
@@ -31,6 +34,7 @@
       detail: '521×165 monochrome (171,930 bytes)',
     },
   ];
+  const SLOT_SIZE: Record<ImageSlot, [number, number]> = { icon: [36, 36], platform_banner: [521, 165] };
   const FITS: { id: Fit; label: string }[] = [
     { id: 'contain', label: 'Contain (letterbox / pillbox)' },
     { id: 'cover', label: 'Cover (crop to fill)' },
@@ -46,6 +50,41 @@
   let convertNotice = '';
   let error = '';
   let busy = false;
+
+  // Image editor state
+  let editorSrc = '';
+  let editorOpen = false;
+  let editorSaving = false;
+
+  async function openEditor() {
+    if (!sourcePath.trim()) return;
+    error = '';
+    try {
+      editorSrc = await pocketImageReadDataUrl(sourcePath.trim());
+      editorOpen = true;
+    } catch (e) {
+      error = errorMessage(e);
+    }
+  }
+
+  async function saveEdited(dataUrl: string) {
+    editorSaving = true;
+    try {
+      const base = sourcePath.trim().replace(/\.edited(?=\.[^.]+$)/, '').replace(/\.[^.]+$/, '');
+      const out = `${base}.edited.png`;
+      await pocketImageSavePng(out, dataUrl);
+      sourcePath = out;
+      editorOpen = false;
+      convertNotice = `Saved edited image ${out}; the preview uses it now.`;
+      await refreshPreview();
+      convertNotice = `Saved edited image ${out}; the preview uses it now.`;
+    } catch (e) {
+      error = errorMessage(e);
+      editorOpen = false;
+    } finally {
+      editorSaving = false;
+    }
+  }
 
   // Batch state
   let batchSources: string[] = [];
@@ -255,6 +294,7 @@
             <input autocorrect="off" autocapitalize="none" spellcheck={false} bind:value={sourcePath} placeholder="/path/to/artwork.png" on:change={refreshPreview} />
           </label>
           <Button variant="ghost" on:click={chooseSource}>Choose image…</Button>
+          <Button variant="ghost" disabled={!sourcePath.trim() || busy} on:click={openEditor}>Edit image…</Button>
         </div>
 
         <div class="ic-row">
@@ -347,6 +387,18 @@
     </div>
   {/if}
 </section>
+
+{#if editorOpen}
+  <ImageEditor
+    src={editorSrc}
+    targetW={SLOT_SIZE[slot][0]}
+    targetH={SLOT_SIZE[slot][1]}
+    targetLabel={slot === 'icon' ? 'Core Icon' : 'Platform Banner'}
+    busy={editorSaving}
+    onSave={saveEdited}
+    onCancel={() => (editorOpen = false)}
+  />
+{/if}
 
 <style>
   .ic-grid{display:grid;grid-template-columns:1.25fr .85fr;gap:32px;padding-top:24px;align-items:start}

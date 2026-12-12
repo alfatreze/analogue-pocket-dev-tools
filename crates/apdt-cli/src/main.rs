@@ -141,6 +141,7 @@ pub(crate) fn positionals(args: &[String]) -> Vec<&str> {
                 | "--extra-file"
                 | "--glob"
                 | "--grep"
+                | "--op"
                 | "--idcode"
                 | "--label"
                 | "--pid"
@@ -228,6 +229,28 @@ fn run_convert_image(args: &[String], json: bool) -> Result<(), String> {
         format!(
             "wrote {dest} ({}x{}, {} bytes)",
             res.width, res.height, res.bin_bytes
+        )
+    })
+}
+
+const EDIT_IMAGE_USAGE: &str = "usage: apdt edit-image <src> <dest.png> --op <edit> [--op <edit>]... [--json]\n  edits (applied in order): flip-h flip-v rotate-cw rotate-ccw invert grayscale threshold[:N] brightness:N contrast:N\n    crop:x,y,w,h  resize:WxH|icon|platform  fit:WxH|icon|platform  pixel:x,y,#rrggbb|clear  rect:x,y,w,h,#rrggbb|clear  fill:x,y,#rrggbb|clear[,tol]\n  src may be a PNG, JPEG or Pocket .bin; dest is a PNG (feed it to convert-image)";
+
+fn run_edit_image(args: &[String], json: bool) -> Result<(), String> {
+    let pos = positionals(args);
+    let src = pos.first().copied().ok_or(EDIT_IMAGE_USAGE)?;
+    let dest = pos.get(1).copied().ok_or(EDIT_IMAGE_USAGE)?;
+    let ops: Vec<String> = values(args, "--op")
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let res = apdt_core::image_edit::edit_image(Path::new(src), Path::new(dest), &ops)
+        .map_err(|e| e.to_string())?;
+    emit(json, &res, || {
+        format!(
+            "wrote {dest} ({}x{}) after {}",
+            res.width,
+            res.height,
+            res.ops_applied.join(", ")
         )
     })
 }
@@ -1336,7 +1359,7 @@ fn help() {
         "apdt — Analogue Pocket Dev Tools CLI & MCP Server (1:1 MCP parity)\n\
          \n\
          Commands:\n\
-           tools [--json]                         List all 46 MCP tools and their mapped CLI commands\n\
+           tools [--json]                         List all 47 MCP tools and their mapped CLI commands\n\
            call <tool> [<json>|--args-file <p>]   Invoke any MCP tool directly by name with JSON arguments\n\
            mcp [--http] [--port N] [--lan]        Start Model Context Protocol server (stdio or HTTP)\n\
            auth <status|login|logout> [--client-id ID] [--save-client-id] [--json]\n\
@@ -1346,6 +1369,7 @@ fn help() {
            reverse-rbf <src.rbf> <dest.rbf_r> [--known-hash sha256] [--json]\n\
            verify-bitstream <source> [<target.rbf_r> | --card root --core-id id] [--json]\n\
            convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch] [--json]\n\
+           edit-image <src> <dest.png> --op <edit>... [--json]   (pixel edits: flip, rotate, invert, crop, resize, fit, fill ...)\n\
            decode-bin <src.bin> <dest.png> [--json]\n\
            lint <package.zip|core-dir> [--json]\n\
            quartus-report [<dir>] [--map-rpt p] [--fit-rpt p] [--sta-rpt p] [--summary] [--ram-warnings] [--all-ram-warnings] [--json]\n\
@@ -1411,6 +1435,7 @@ fn dispatch() -> Result<(), String> {
         "reverse-rbf" => run_reverse_rbf(rest, json),
         "verify-bitstream" => parity::run_verify_bitstream(rest, json),
         "convert-image" => run_convert_image(rest, json),
+        "edit-image" => run_edit_image(rest, json),
         "decode-bin" => run_decode_bin(rest, json),
         "lint" => run_lint(rest, json),
         "card" => parity::run_card(rest, json),

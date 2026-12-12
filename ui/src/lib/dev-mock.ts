@@ -263,6 +263,10 @@ export function installDevMock(): void {
         case 'set_confirm_real_card':
           confirmReal = Boolean(args.confirm);
           return null;
+        case 'pocket_image_read_data_url':
+          return MOCK_PREVIEW_PNG;
+        case 'pocket_image_save_png':
+          return args.destPath;
         case 'pocket_image_preview':
         case 'pocket_image_convert': {
           const isIcon = args.slot === 'icon';

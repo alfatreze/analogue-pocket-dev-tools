@@ -1,6 +1,6 @@
 # `apdt` CLI & MCP Server Reference
 
-Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.5.12`).
+Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.6.0`).
 
 > [!TIP]
 > Most `apdt` CLI subcommands accept `--json` for machine-readable output, the desktop app automatically keeps a user-writable `apdt` CLI synced into `PATH` from its bundled sidecar, and the MCP server exposes the exact same underlying `apdt-core` engine over **Streamable HTTP** (`127.0.0.1:41737/mcp`) and **stdio** (`apdt mcp`).
@@ -17,7 +17,7 @@ Complete developer reference for the **`apdt`** command-line interface and the b
   - [HTTP Endpoints & Limits](#http-endpoints--limits)
   - [Origin Security, Sessions & LAN Bearer Auth](#origin-security-sessions--lan-bearer-auth)
   - [Client Configuration Matrix](#client-configuration-matrix)
-- [3. MCP Tools Reference (46 Tools)](#3-mcp-tools-reference-46-tools)
+- [3. MCP Tools Reference (47 Tools)](#3-mcp-tools-reference-47-tools)
   - [Shared Object Schemas](#shared-object-schemas)
   - [Core Building & Quartus Analysis](#core-building--quartus-analysis)
   - [Package Authoring & Linting](#package-authoring--linting)
@@ -41,7 +41,7 @@ Complete developer reference for the **`apdt`** command-line interface and the b
 ### Global Behavior, Parity & Environment Variables
 
 - **Binary:** `apdt` (Unix) / `apdt.exe` (Windows), packaged separately in release archives or built with `cargo build --release --package apdt-cli`.
-- **1:1 MCP Parity Invariant:** Every one of the **46 MCP tools** has a dedicated first-class CLI command **and** can also be invoked generically via `apdt call <tool> [<json>|--args-file <path>|-]`. Parity between `mcp::list_tools()` and the CLI is enforced automatically in CI by `cli_and_mcp_stay_in_strict_1_to_1_parity`. Run `apdt tools` (`--json`) to inspect the full live mapping.
+- **1:1 MCP Parity Invariant:** Every one of the **47 MCP tools** has a dedicated first-class CLI command **and** can also be invoked generically via `apdt call <tool> [<json>|--args-file <path>|-]`. Parity between `mcp::list_tools()` and the CLI is enforced automatically in CI by `cli_and_mcp_stay_in_strict_1_to_1_parity`. Run `apdt tools` (`--json`) to inspect the full live mapping.
 - **Exit codes:** `0` on success; `1` on validation, I/O, network, or refusal error (diagnostic written as `error: <message>` to `stderr`).
 - **`--json` flag:** Supported on all subcommands except `mcp`. Emits pretty-printed JSON to `stdout` instead of human-readable text. (`apdt call` always emits pretty JSON.)
 - **`--help` / `-h` / `help`:** Prints CLI command summary (or subcommand usage when passed after any command/subcommand, e.g. `apdt quartus-fit --help`) and exits `0`.
@@ -163,8 +163,11 @@ Convert host PNG/JPEG images to Analogue Pocket 16bpp monochrome `.bin` (`[brigh
 
 ```bash
 apdt convert-image <src> <dest.bin> [--slot icon|platform] [--fit contain|cover|stretch] [--json]
+apdt edit-image <src> <dest.png> --op <edit> [--op <edit>]... [--json]
 apdt decode-bin <src.bin> <dest.png> [--json]
 ```
+
+**Editing before converting.** `edit-image` (MCP `pocket_edit_image`, with an `ops` array) applies the same pixel-exact edits as the app's image editor to a PNG, JPEG or Pocket `.bin` and writes a PNG that `convert-image` can take. Edits run in the order given and never smooth the image (nearest-neighbour only): `flip-h`, `flip-v`, `rotate-cw`, `rotate-ccw`, `invert`, `grayscale`, `threshold[:N]` (default 128), `brightness:N` and `contrast:N` (-100..100), `crop:x,y,w,h`, `resize:WxH|icon|platform` (stretch), `fit:WxH|icon|platform` (keeps the shape, transparent padding), `pixel:x,y,#rrggbb|clear`, `rect:x,y,w,h,#rrggbb|clear`, `fill:x,y,#rrggbb|clear[,tolerance]`. Example: `apdt edit-image art.png icon.png --op crop:0,0,64,64 --op fit:icon --op threshold:128`. The result is `{dest, width, height, ops_applied}`; a bad edit names the failing step and changes nothing on disk.
 
 | Option | Values | Dimensions / Notes |
 | --- | --- | --- |
@@ -485,7 +488,7 @@ One-click configuration in the **MCP & Skill** tab writes the native JSON format
 
 ---
 
-## 3. MCP Tools Reference (46 Tools)
+## 3. MCP Tools Reference (47 Tools)
 
 Every tool exposes flat, strictly typed JSON Schema (`object`/`string`/`integer`/`boolean`/`array`/`enum`, with **no** `oneOf`, `const`, or union type arrays) and standard MCP `annotations`:
 
@@ -571,6 +574,7 @@ All fields optional; omitted fields stay untouched:
 | Tool | Hints | Required Params | Optional Params & Behavior |
 | --- | --- | --- | --- |
 | `pocket_convert_image` | **W/Idem** | `src`, `dest` | `slot` (`icon` \| `platform`), `fit` (`contain` \| `cover` \| `stretch`). Encodes PNG/JPEG into Analogue Pocket 16bpp monochrome `.bin`. |
+| `pocket_edit_image` | **W/Idem** | `src`, `dest`, `ops` | `ops` is an ordered list of edit strings (`flip-h`, `flip-v`, `rotate-cw`, `rotate-ccw`, `invert`, `grayscale`, `threshold[:N]`, `brightness:N`, `contrast:N`, `crop:x,y,w,h`, `resize:WxH\|icon\|platform`, `fit:WxH\|icon\|platform`, `pixel:x,y,#rrggbb\|clear`, `rect:x,y,w,h,#rrggbb\|clear`, `fill:x,y,#rrggbb\|clear[,tol]`). Reads a PNG, JPEG or Pocket `.bin`, edits it pixel-exactly and writes a PNG to `dest`; returns `{dest, width, height, ops_applied}`. CLI: `edit-image <src> <dest.png> --op <edit>...`. |
 | `pocket_decode_bin` | **W/Idem** | `src_bin`, `dest_png` | Inspects an existing Pocket `.bin` asset and exports a readable upright PNG preview. |
 
 ---
