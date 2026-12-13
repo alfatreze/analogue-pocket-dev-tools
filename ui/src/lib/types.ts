@@ -1002,6 +1002,8 @@ export type FitJobSummary = {
   paused_secs?: number;
   /** Position set by drag and drop / `quartus-fit reorder` (1 = next in line). */
   queue_rank?: number;
+  /** The job's own script understands Hold and queue order (older queued jobs ignore both). */
+  queue_ctl?: boolean;
 };
 
 export type VmProcessInfo = {

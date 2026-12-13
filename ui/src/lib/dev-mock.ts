@@ -935,6 +935,7 @@ export function installDevMock(): void {
                 finished_at: null,
                 exit_code: null,
                 queue_rank: 2,
+                queue_ctl: false,
               },
               {
                 job_id: 'fit-1796220900-gpu_int6_seed1',
@@ -949,6 +950,7 @@ export function installDevMock(): void {
                 finished_at: null,
                 exit_code: null,
                 queue_rank: 1,
+                queue_ctl: true,
               },
               {
                 job_id: 'fit-1796221500-gpu_int7_hold',
@@ -964,6 +966,7 @@ export function installDevMock(): void {
                 exit_code: null,
                 paused: true,
                 paused_secs: 190,
+                queue_ctl: true,
               },
               {
                 job_id: 'fit-1796215200-gpu_int5m',

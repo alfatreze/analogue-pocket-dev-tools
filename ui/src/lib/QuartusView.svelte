@@ -70,6 +70,17 @@
   let startingJobId = '';
   let pausingJobId = '';
   let reordering = false;
+  let notice: { tone: 'ok' | 'warn'; text: string } | null = null;
+  let noticeTimer: ReturnType<typeof setTimeout> | null = null;
+  function showNotice(tone: 'ok' | 'warn', text: string) {
+    notice = { tone, text };
+    if (noticeTimer) clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => (notice = null), tone === 'warn' ? 12000 : 6000);
+  }
+  const jobName = (id: string) => {
+    const j = status?.recent_jobs?.find((x) => x.job_id === id);
+    return j?.label || id;
+  };
   let dragId = '';
   let dropIndex = -1;
   /** The order just chosen, shown until the VM answers so the list does not jump back. */
@@ -189,6 +200,8 @@
   async function pauseJob(jobId: string, resume: boolean) {
     pausingJobId = jobId;
     sshError = '';
+    const before = status?.recent_jobs?.find((j) => j.job_id === jobId);
+    const name = jobName(jobId);
     try {
       status = await quartusVmPauseJob(jobId, resume);
       lastUpdated = new Date().toLocaleTimeString([], {
@@ -196,8 +209,29 @@
         minute: '2-digit',
         second: '2-digit',
       });
+      const after = status?.recent_jobs?.find((j) => j.job_id === jobId);
+      if (!after) {
+        showNotice('warn', `${name} is no longer in the job list (it may have started or finished).`);
+      } else if (!resume && !after.paused) {
+        showNotice('warn', `The VM did not confirm the pause of ${name}. Refresh and check its state.`);
+      } else if (resume && after.paused) {
+        showNotice('warn', `${name} is still paused on the VM. Refresh and try again.`);
+      } else if (!resume) {
+        const legacy = before?.state === 'queued' && after.queue_ctl === false;
+        showNotice(
+          legacy ? 'warn' : 'ok',
+          before?.state === 'running'
+            ? `Paused ${name}: it is frozen (memory kept, no CPU) until you resume it.`
+            : legacy
+              ? `Held ${name}, but it was queued by an older apdt, so the VM may still start it. Resubmit it to make Hold work.`
+              : `Held ${name}: it is out of the line, so the jobs behind it can start. Resume puts it back in its place.`,
+        );
+      } else {
+        showNotice('ok', `Resumed ${name}.`);
+      }
     } catch (e) {
       sshError = errorMessage(e);
+      showNotice('warn', `Could not ${resume ? 'resume' : 'pause'} ${name}: ${errorMessage(e)}`);
     } finally {
       pausingJobId = '';
     }
@@ -239,8 +273,25 @@
     try {
       status = await quartusVmReorderQueue(ids);
       lastUpdated = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      const queued = (status?.recent_jobs ?? []).filter((j) => j.state === 'queued');
+      const got = inStartOrder(queued, null)
+        .map((j) => j.job_id)
+        .filter((id) => ids.includes(id));
+      const want = ids.filter((id) => queued.some((j) => j.job_id === id));
+      const legacy = queued.filter((j) => want.includes(j.job_id) && j.queue_ctl === false);
+      if (got.join() !== want.join()) {
+        showNotice('warn', 'The VM did not keep the new order. Refresh and try again.');
+      } else if (legacy.length) {
+        showNotice(
+          'warn',
+          `Order saved, but ${legacy.map((j) => j.label || j.job_id).join(', ')} ${legacy.length === 1 ? 'was' : 'were'} queued by an older apdt, so the VM may not follow it for ${legacy.length === 1 ? 'that job' : 'those jobs'}. Resubmit to make it apply.`,
+        );
+      } else {
+        showNotice('ok', `Queue order saved: ${want.map(jobName).join(' › ')}.`);
+      }
     } catch (e) {
       sshError = errorMessage(e);
+      showNotice('warn', `Could not change the queue order: ${errorMessage(e)}`);
     } finally {
       localOrder = null;
       reordering = false;
@@ -1672,6 +1723,13 @@
               </div>
             </div>
 
+            {#if notice}
+              <div class="qv-notice {notice.tone}" role="status">
+                <span>{notice.text}</span>
+                <button type="button" aria-label="Dismiss" on:click={() => (notice = null)}>×</button>
+              </div>
+            {/if}
+
             {#if !runningJobs.length && !waitingJobs.length}
               <p class="qv-empty-note">
                 Nothing is running or waiting. Finished jobs are in the <button type="button" class="qv-link" on:click={() => (tab = 'history')}>History</button> tab.
@@ -1798,6 +1856,9 @@
                         {/if}
                         {#if etaLabel(job)}<span class="qv-chip qv-eta" title={status?.eta_by_job?.[job.job_id]?.basis}>{etaLabel(job)}</span>{/if}
                         {#each jobExtras(job) as extra}<span class="qv-chip">{extra}</span>{/each}
+                        {#if job.queue_ctl === false}
+                          <span class="qv-chip warn" title="This job was queued by an older apdt. Its script on the VM ignores Hold and the queue order; resubmit it to make them apply."><b>Older job</b> Hold and order may not apply</span>
+                        {/if}
                       </div>
                       <small class="qv-job-meta">
                         <code>{job.job_id}</code>
@@ -2776,7 +2837,13 @@
   .qv-qcard.drop-before::before, .qv-qcard.drop-after::after { content: ''; position: absolute; left: 0; right: 0; height: 3px; border-radius: 2px; background: var(--accent-solid); }
   .qv-qcard.drop-before::before { top: -2px; }
   .qv-qcard.drop-after::after { bottom: -2px; }
-  .qv-qcard.is-paused .qv-job-main { opacity: 0.8; }
+  .qv-qcard.is-paused { border-left: 3px solid var(--warn-solid, #d9a400); padding-left: 10px; background: color-mix(in srgb, var(--warn-solid, #d9a400) 7%, transparent); }
+  .qv-chip.warn { background: color-mix(in srgb, var(--warn-solid, #d9a400) 18%, var(--bg-subtle)); }
+  .qv-notice { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin: 8px 0 4px; padding: 8px 12px; border-radius: var(--ctrl-radius); font-size: 12.5px; border: 1px solid var(--border-subtle); background: var(--bg-subtle); }
+  .qv-notice.ok { border-color: color-mix(in srgb, var(--accent-solid) 45%, transparent); }
+  .qv-notice.warn { border-color: var(--warn-solid, #d9a400); background: color-mix(in srgb, var(--warn-solid, #d9a400) 12%, transparent); }
+  .qv-notice button { background: none; border: none; color: inherit; cursor: pointer; font-size: 16px; line-height: 1; padding: 0 2px; }
+  .qv-qcard.is-paused .qv-job-main { opacity: 0.9; }
   .qv-qcard .qv-job-main { flex: 1 1 280px; }
   .qv-qcard .qv-job-actions { margin-left: auto; }
   .qv-grip { width: 12px; height: 22px; flex: none; opacity: 0.55; background-image: radial-gradient(circle, currentColor 1.4px, transparent 1.6px); background-size: 6px 7px; color: var(--text-muted); }

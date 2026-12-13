@@ -2095,6 +2095,7 @@ pub fn render_run_script_full(
          STARTED_AT=$STARTED_AT\n\
          FINISHED_AT=$FINISHED_AT\n\
          WRAPPER_PID=$$\n\
+         QUEUE_CTL=1\n\
          FAIL_REASON=$FAIL_REASON\n\
          REQ_JSON=$REQ_JSON\n\
          EOF\n\
@@ -3089,6 +3090,12 @@ pub struct FitJobSummary {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub queue_rank: Option<u32>,
+    /// The job's own `run.sh` understands Hold and queue order (jobs queued by apdt before v0.6.2 ignore both).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub queue_ctl: bool,
 }
 
 #[cfg(feature = "serde")]
@@ -4258,7 +4265,7 @@ pub fn parse_active_fits(stdout: &str) -> Vec<ActiveFitSummary> {
     let jobs_meta: BTreeMap<String, JobMetaEntry> = extract_section(stdout, "JOBS")
         .into_iter()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.splitn(14, '|').collect();
+            let parts: Vec<&str> = line.splitn(15, '|').collect();
             let jid = parts.first()?.trim();
             if jid.is_empty() {
                 return None;
@@ -5109,6 +5116,7 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
                 .and_then(|v| v.parse::<u64>().ok())
                 .unwrap_or(0),
             queue_rank: None,
+            queue_ctl: false,
         }),
         log_tail,
         recent_jobs: Vec::new(),
@@ -5245,7 +5253,8 @@ pub fn check_status<T: SshTransport>(
              pz=0; pt=$(cat {qjobs}/\"$d\"/paused_total 2>/dev/null); pt=${{pt:-0}}\n\
              if [ -f {qjobs}/\"$d\"/hold ]; then pz=1; elif [ -f {qjobs}/\"$d\"/paused ]; then pz=1; ps0=$(cat {qjobs}/\"$d\"/paused 2>/dev/null); pt=$((pt+$(date +%s)-${{ps0:-0}})); fi\n\
              rk=$(cat {qjobs}/\"$d\"/rank 2>/dev/null)\n\
-             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$d\" \"$st\" \"$lb\" \"$rd\" \"$qa\" \"$ec\" \"$sa\" \"$fa\" \"$ag\" \"$pn\" \"$gb\" \"$pz\" \"$pt\" \"$rk\"\n\
+             qc=0; grep -q '^QUEUE_CTL=1' \"$m\" 2>/dev/null && qc=1\n\
+             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$d\" \"$st\" \"$lb\" \"$rd\" \"$qa\" \"$ec\" \"$sa\" \"$fa\" \"$ag\" \"$pn\" \"$gb\" \"$pz\" \"$pt\" \"$rk\" \"$qc\"\n\
            done\n\
          fi\n\
          echo '---APDT_JOBS_END---'\n\
@@ -5375,7 +5384,7 @@ pub fn check_status<T: SshTransport>(
 
     let mut recent_jobs = Vec::new();
     for line in extract_section(&out.stdout, "JOBS") {
-        let parts: Vec<&str> = line.splitn(11, '|').collect();
+        let parts: Vec<&str> = line.splitn(15, '|').collect();
         if parts.len() >= 2 && !parts[0].trim().is_empty() {
             recent_jobs.push(FitJobSummary {
                 job_id: parts[0].trim().to_string(),
@@ -5431,6 +5440,7 @@ pub fn check_status<T: SshTransport>(
                     .get(13)
                     .and_then(|s| s.trim().parse::<u32>().ok())
                     .filter(|_| parts[1].trim() == "queued"),
+                queue_ctl: parts.get(14).is_some_and(|s| s.trim() == "1"),
             });
         }
     }
