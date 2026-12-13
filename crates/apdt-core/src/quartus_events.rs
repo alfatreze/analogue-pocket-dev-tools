@@ -1619,7 +1619,9 @@ impl JobWatcher {
             };
             self.last_progress = Some(vm_now - idle);
         }
-        if grew || busy {
+        // A job the owner paused is frozen on purpose, so it is never reported as stalled.
+        let paused = poll.job.get("paused").and_then(Value::as_bool) == Some(true);
+        if grew || busy || paused {
             self.last_progress = Some(vm_now);
             self.stall_fired = false;
         }

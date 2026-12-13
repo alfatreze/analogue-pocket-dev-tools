@@ -822,6 +822,37 @@ pub fn list_tools() -> Vec<Value> {
             ToolHints::write("Start Queued VM Quartus Fit Now", false),
         ),
         tool_def(
+            "pocket_quartus_fit_pause",
+            "Pause (default) or resume ONE Quartus fit job. A queued job is held out of the line (the jobs behind it can start; resume puts it back in its old place). A running job is frozen with SIGSTOP and keeps its memory, so pausing frees CPU, not RAM; resume continues exactly where it stopped. The time spent paused is reported as paused_secs on the job. Fails when the job is not queued or running, was adopted from outside apdt, is already paused, or (with resume) is not paused. A paused job is never reported as stalled. Same payload as pocket_quartus_fit_status (job state after the change).",
+            json!({
+                "type": "object",
+                "required": ["job_id"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "job_id": { "type": "string", "description": "Job ID of a queued or running job (from pocket_quartus_fit_start or pocket_quartus_fit_status)." },
+                    "resume": { "type": "boolean", "description": "true to resume a paused job instead of pausing it (default false)." }
+                }
+            }),
+            ToolHints::write("Pause or Resume VM Quartus Fit Job", true),
+        ),
+        tool_def(
+            "pocket_quartus_fit_reorder",
+            "Change the order of the QUEUED Quartus fit jobs: the listed job_ids go to the front of the line in the order given (the first one starts first when a slot frees), and queued jobs you did not list follow in arrival order. Jobs that are not queued are skipped; nothing is started, paused or canceled. Fails when none of the jobs is queued. Same payload as pocket_quartus_fit_status in list mode; queued jobs carry queue_rank (1 = next).",
+            json!({
+                "type": "object",
+                "required": ["job_ids"],
+                "properties": {
+                    "host": { "type": "string" },
+                    "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                    "identity_file": { "type": "string" },
+                    "job_ids": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Queued job IDs in the order they should run." }
+                }
+            }),
+            ToolHints::write("Reorder Queued VM Quartus Fit Jobs", true),
+        ),
+        tool_def(
             "pocket_jtag_probe",
             "List the JTAG cables and chain devices of a USB Blaster attached to the Quartus VM (jtagconfig over the stored SSH config) and report whether the Analogue Pocket's Cyclone V IDCODE (default 0x02B050DD) is on the chain. Read-only; never programs anything.",
             json!({
@@ -2018,6 +2049,56 @@ fn call_tool_inner(
             };
             let cfg_dir = quartus_fit::resolve_default_config_dir();
             let res = quartus_fit::force_start_job(&SystemSshTransport, &cfg_dir, &input)?;
+            quartus_registry::record_status(&cfg_dir, &res);
+            let mut out = serde_json::to_value(&res)
+                .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+            quartus_registry::annotate_status_json(&cfg_dir, &res, &mut out);
+            json_tool_ok(&out)
+        }
+        "pocket_quartus_fit_pause" => {
+            let input = FitStatusInput {
+                host: opt_str(args, "host").map(str::to_string),
+                port: args
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok()),
+                identity_file: opt_str(args, "identity_file").map(str::to_string),
+                job_id: Some(req_str(args, "job_id")?.to_string()),
+                ..Default::default()
+            };
+            let resume = args.get("resume").and_then(Value::as_bool).unwrap_or(false);
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::pause_job(&SystemSshTransport, &cfg_dir, &input, resume)?;
+            quartus_registry::record_status(&cfg_dir, &res);
+            let mut out = serde_json::to_value(&res)
+                .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;
+            quartus_registry::annotate_status_json(&cfg_dir, &res, &mut out);
+            json_tool_ok(&out)
+        }
+        "pocket_quartus_fit_reorder" => {
+            let ids: Vec<String> = args
+                .get("job_ids")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let port = args
+                .get("port")
+                .and_then(Value::as_u64)
+                .and_then(|n| u16::try_from(n).ok());
+            let cfg_dir = quartus_fit::resolve_default_config_dir();
+            let res = quartus_fit::reorder_queue(
+                &SystemSshTransport,
+                &cfg_dir,
+                opt_str(args, "host"),
+                port,
+                opt_str(args, "identity_file"),
+                &ids,
+            )?;
             quartus_registry::record_status(&cfg_dir, &res);
             let mut out = serde_json::to_value(&res)
                 .map_err(|e| TauError::e(ErrorCode::Json, e.to_string()))?;

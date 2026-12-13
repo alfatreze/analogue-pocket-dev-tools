@@ -571,6 +571,78 @@ fn a_force_start_marker_runs_a_queued_fit_past_the_full_slots() {
 }
 
 #[test]
+fn a_held_queued_fit_steps_out_of_the_line_and_returns_on_resume() {
+    let _s = serial();
+    let vm = Vm::new();
+    let env = JobEnv {
+        meminfo: meminfo(vm.root.path(), 65536, 60000),
+        vm: &vm,
+        nproc: 16,
+        policy: CapacityPolicy {
+            max_concurrent: Some(1),
+            ..Default::default()
+        },
+    };
+    let mut a = env.spawn("fit-3-a", "sleep 6");
+    wait_for("the first fit to run", 15, || {
+        env.state("fit-3-a") == "running"
+    });
+    let mut b = env.spawn("fit-3-b", "true");
+    wait_for("the second fit to queue", 15, || {
+        env.state("fit-3-b") == "queued"
+    });
+    fs::write(env.dir("fit-3-b").join("hold"), "").unwrap();
+    wait_for("the held fit's ticket to be parked", 10, || {
+        env.dir("fit-3-b").join("held_ticket").exists()
+    });
+    let mut c = env.spawn("fit-3-c", "true");
+    assert!(a.0.wait().unwrap().success());
+    assert!(
+        c.0.wait().unwrap().success(),
+        "the fit behind the held one starts first"
+    );
+    assert_eq!(env.state("fit-3-c"), "succeeded");
+    assert_eq!(env.state("fit-3-b"), "queued", "the held fit keeps waiting");
+
+    fs::remove_file(env.dir("fit-3-b").join("hold")).unwrap();
+    assert!(b.0.wait().unwrap().success());
+    assert_eq!(env.state("fit-3-b"), "succeeded");
+    assert!(!env.dir("fit-3-b").join("held_ticket").exists());
+}
+
+#[test]
+fn a_rank_file_moves_a_later_queued_fit_ahead_of_an_earlier_one() {
+    let _s = serial();
+    let vm = Vm::new();
+    let env = JobEnv {
+        meminfo: meminfo(vm.root.path(), 65536, 60000),
+        vm: &vm,
+        nproc: 16,
+        policy: CapacityPolicy {
+            max_concurrent: Some(1),
+            ..Default::default()
+        },
+    };
+    let mut a = env.spawn("fit-4-a", "sleep 6");
+    wait_for("the first fit to run", 15, || {
+        env.state("fit-4-a") == "running"
+    });
+    let mut b = env.spawn("fit-4-b", "true");
+    wait_for("b to queue", 15, || env.state("fit-4-b") == "queued");
+    let mut c = env.spawn("fit-4-c", "true");
+    wait_for("c to queue", 15, || env.state("fit-4-c") == "queued");
+    // c was submitted last, but is ranked first.
+    fs::write(env.dir("fit-4-c").join("rank"), "000001").unwrap();
+    fs::write(env.dir("fit-4-b").join("rank"), "000002").unwrap();
+    assert!(a.0.wait().unwrap().success());
+    assert!(c.0.wait().unwrap().success(), "c runs first");
+    let c_done = env.state("fit-4-c");
+    assert_eq!(c_done, "succeeded");
+    assert!(b.0.wait().unwrap().success());
+    assert_eq!(env.state("fit-4-b"), "succeeded");
+}
+
+#[test]
 fn the_submit_policy_is_written_next_to_the_lock_file() {
     let _s = serial();
     let vm = Vm::new();

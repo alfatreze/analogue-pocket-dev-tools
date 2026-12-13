@@ -923,6 +923,49 @@ export function installDevMock(): void {
                 exit_code: null,
               },
               {
+                job_id: 'fit-1796221000-gpu_int6_seed2',
+                state: 'queued',
+                label: 'gpu_int6_seed2',
+                agent: 'codex',
+                project_name: 'dethrace-clash',
+                git_branch: 'feat/gpu-int6',
+                remote_dir: '/home/taualpha/fpga-builds/gpu_int6_seed2',
+                queued_at: '2026-12-03T11:40:00Z',
+                started_at: null,
+                finished_at: null,
+                exit_code: null,
+                queue_rank: 2,
+              },
+              {
+                job_id: 'fit-1796220900-gpu_int6_seed1',
+                state: 'queued',
+                label: 'gpu_int6_seed1',
+                agent: 'claude-code',
+                project_name: 'dethrace-clash',
+                git_branch: 'feat/gpu-int6',
+                remote_dir: '/home/taualpha/fpga-builds/gpu_int6_seed1',
+                queued_at: '2026-12-03T11:38:00Z',
+                started_at: null,
+                finished_at: null,
+                exit_code: null,
+                queue_rank: 1,
+              },
+              {
+                job_id: 'fit-1796221500-gpu_int7_hold',
+                state: 'queued',
+                label: 'gpu_int7_hold',
+                agent: 'claude-code',
+                project_name: 'dethrace-clash',
+                git_branch: 'feat/gpu-int7',
+                remote_dir: '/home/taualpha/fpga-builds/gpu_int7_hold',
+                queued_at: '2026-12-03T11:45:00Z',
+                started_at: null,
+                finished_at: null,
+                exit_code: null,
+                paused: true,
+                paused_secs: 190,
+              },
+              {
                 job_id: 'fit-1796215200-gpu_int5m',
                 state: 'succeeded',
                 label: 'gpu_int5m',
@@ -968,6 +1011,8 @@ export function installDevMock(): void {
             terminal: true,
           };
         case 'quartus_vm_start_job_now':
+        case 'quartus_vm_pause_job':
+        case 'quartus_vm_reorder_queue':
         case 'quartus_vm_cancel_job':
           return {
             host: 'taualpha@127.0.0.1',

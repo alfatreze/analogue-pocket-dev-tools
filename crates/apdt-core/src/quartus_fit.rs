@@ -2190,7 +2190,7 @@ $WH_LINE
 WHEOF
   fi
   cap_measure
-  WH_AHEAD=$(LC_ALL=C ls -1 "$CAP_QUEUE" 2>/dev/null | awk -v me="$TICKET_NAME" '$0<me' | wc -l | tr -d ' ')
+  WH_AHEAD=$(cap_queue_order | awk -v me="$TICKET_NAME" '$2==me{exit} {n++} END{print n+0}')
   if [ "${WH_AHEAD:-0}" -gt 0 ]; then WH_REASON="$WH_AHEAD more in line ahead of this fit"; else WH_REASON=$CAP_REASON; fi
   WH_REASON=$(json_safe "$WH_REASON")
   if [ "$WH_JOB" = "$JOB_ID" ]; then WH_JOB=''; WH_LABEL=''; WH_STARTED=''; fi
@@ -3074,6 +3074,26 @@ pub struct FitJobSummary {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub exit_code: Option<i32>,
+    /// The job is paused now: a queued job held out of the line, or a running one frozen with `SIGSTOP`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub paused: bool,
+    /// Total seconds this job has spent paused (including the current pause), so the time it really ran can be told.
+    #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+    pub paused_secs: u64,
+    /// Position set by `quartus-fit reorder` (1 = next in line); queued jobs without one follow in arrival order.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub queue_rank: Option<u32>,
+}
+
+#[cfg(feature = "serde")]
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -4238,7 +4258,7 @@ pub fn parse_active_fits(stdout: &str) -> Vec<ActiveFitSummary> {
     let jobs_meta: BTreeMap<String, JobMetaEntry> = extract_section(stdout, "JOBS")
         .into_iter()
         .filter_map(|line| {
-            let parts: Vec<&str> = line.splitn(11, '|').collect();
+            let parts: Vec<&str> = line.splitn(14, '|').collect();
             let jid = parts.first()?.trim();
             if jid.is_empty() {
                 return None;
@@ -4727,6 +4747,212 @@ pub fn force_start_job<T: SshTransport>(
     )
 }
 
+/// Put the listed queued jobs in this order at the front of the line (first id runs first when a slot frees).
+/// Each listed job that is still queued gets a `rank` file; queued jobs that are not listed lose any old rank
+/// and follow in arrival order. Jobs that are not queued (already running, finished, unknown) are skipped.
+/// Never starts, pauses or cancels anything. Returns the job list with the new order in `queue_rank`.
+pub fn reorder_queue<T: SshTransport>(
+    transport: &T,
+    cfg_dir: &Path,
+    host: Option<&str>,
+    port: Option<u16>,
+    identity_file: Option<&str>,
+    job_ids: &[String],
+) -> Result<FitStatusResult, TauError> {
+    if job_ids.is_empty() {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "reorder needs at least one job id, in the order the jobs should run.",
+        ));
+    }
+    let mut ids: Vec<String> = Vec::new();
+    for raw in job_ids {
+        let id = validate_job_id(raw)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let cfg = read_vm_config(cfg_dir)?;
+    let conn = conn_from_cfg_and_overrides(&cfg, host, port, identity_file)?;
+    let mut home_cache = None;
+    let raw_jobs = validate_remote_path(
+        cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
+        "jobs_dir",
+    )?;
+    let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
+    let script = format!(
+        "JD={qjobs}\n\
+         is_queued() {{ [ -f \"$JD/$1/meta.env\" ] && [ ! -f \"$JD/$1/exit_code\" ] && [ ! -f \"$JD/$1/canceled\" ] && [ \"$(awk -F= '/^STATE=/{{print $2}}' \"$JD/$1/meta.env\" 2>/dev/null)\" = 'queued' ]; }}\n\
+         i=0\n\
+         for id in {ids}; do\n\
+           if is_queued \"$id\"; then i=$((i+1)); printf '%06d' \"$i\" > \"$JD/$id/rank.tmp\" && mv \"$JD/$id/rank.tmp\" \"$JD/$id/rank\"; fi\n\
+         done\n\
+         for d in \"$JD\"/*/; do\n\
+           id=$(basename \"$d\")\n\
+           case \" {ids} \" in *\" $id \"*) continue ;; esac\n\
+           [ -f \"$JD/$id/rank\" ] && rm -f \"$JD/$id/rank\"\n\
+         done\n\
+         echo \"APDT_REORDER=$i\"\n",
+        qjobs = shell_quote(jobs_dir.trim_end_matches('/')),
+        ids = ids.join(" "),
+    );
+    let out = transport.run_ssh(&conn, &script)?;
+    if out.status != 0 {
+        return Err(TauError::e(
+            ErrorCode::Io,
+            format!(
+                "SSH reorder failed (exit {}): {}",
+                out.status,
+                out.stderr.trim()
+            ),
+        ));
+    }
+    let placed = out
+        .stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("APDT_REORDER="))
+        .and_then(|n| n.parse::<usize>().ok())
+        .unwrap_or(0);
+    if placed == 0 {
+        return Err(TauError::e(
+            ErrorCode::InvalidPathReference,
+            "none of the listed jobs is queued, so there is no queue order to change.",
+        ));
+    }
+    check_status(
+        transport,
+        cfg_dir,
+        &FitStatusInput {
+            host: host.map(str::to_string),
+            port,
+            identity_file: identity_file.map(str::to_string),
+            ..Default::default()
+        },
+    )
+}
+
+/// Pause or resume ONE job on the VM. A queued job gets a `hold` marker (its `run.sh` admission loop
+/// parks its ticket, so the jobs behind it can start, and re-queues it in its old place on resume). A
+/// running job has its whole process group frozen with `SIGSTOP` (`SIGCONT` resumes it), keeping its
+/// memory; the time spent paused is recorded so the time it really ran can be told. Fails for a job that
+/// is not queued or running, for one adopted from outside apdt (its wrapper is not Quartus), and for a
+/// resume of a job that is not paused. Returns the job status after the change.
+pub fn pause_job<T: SshTransport>(
+    transport: &T,
+    cfg_dir: &Path,
+    input: &FitStatusInput,
+    resume: bool,
+) -> Result<FitStatusResult, TauError> {
+    let verb = if resume { "resume" } else { "pause" };
+    let raw_id = input.job_id.as_deref().ok_or_else(|| {
+        TauError::e(
+            ErrorCode::InvalidPathReference,
+            format!("{verb} needs a job_id."),
+        )
+    })?;
+    let job_id = validate_job_id(raw_id)?;
+    let cfg = read_vm_config(cfg_dir)?;
+    let conn = conn_from_cfg_and_overrides(
+        &cfg,
+        input.host.as_deref(),
+        input.port,
+        input.identity_file.as_deref(),
+    )?;
+    let mut home_cache = None;
+    let raw_jobs = validate_remote_path(
+        cfg.jobs_dir.as_deref().unwrap_or(DEFAULT_JOBS_DIR),
+        "jobs_dir",
+    )?;
+    let jobs_dir = expand_remote_tilde(transport, &conn, &raw_jobs, &mut home_cache)?;
+    let job_dir = format!("{}/{job_id}", jobs_dir.trim_end_matches('/'));
+    let common = format!(
+        "META={qmeta}\n\
+         if [ ! -f \"$META\" ]; then echo 'APDT_PAUSE=missing'; exit 0; fi\n\
+         ST=$(awk -F= '/^STATE=/{{print $2}}' \"$META\" 2>/dev/null)\n\
+         WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' \"$META\" 2>/dev/null)\n\
+         if [ -f {qec} ] || [ -f {qcan} ]; then echo 'APDT_PAUSE=not_active'; exit 0; fi\n\
+         if grep -q '\"adopted\":true' \"$META\" 2>/dev/null; then echo 'APDT_PAUSE=adopted'; exit 0; fi\n",
+        qmeta = shell_quote(&format!("{job_dir}/meta.env")),
+        qec = shell_quote(&format!("{job_dir}/exit_code")),
+        qcan = shell_quote(&format!("{job_dir}/canceled")),
+    );
+    let action = if resume {
+        format!(
+            "if [ -f {qhold} ]; then rm -f {qhold}; echo 'APDT_PAUSE=resumed'; exit 0; fi\n\
+             if [ -f {qpz} ]; then\n\
+               SINCE=$(cat {qpz} 2>/dev/null); TOT=$(cat {qpzt} 2>/dev/null); NOW=$(date +%s)\n\
+               echo $(( ${{TOT:-0}} + NOW - ${{SINCE:-NOW}} )) > {qpzt}\n\
+               if [ -n \"$WPID\" ]; then kill -CONT -\"$WPID\" 2>/dev/null || kill -CONT \"$WPID\" 2>/dev/null || true; fi\n\
+               rm -f {qpz}\n\
+               echo 'APDT_PAUSE=resumed'; exit 0\n\
+             fi\n\
+             echo 'APDT_PAUSE=not_paused'\n",
+            qhold = shell_quote(&format!("{job_dir}/hold")),
+            qpz = shell_quote(&format!("{job_dir}/paused")),
+            qpzt = shell_quote(&format!("{job_dir}/paused_total")),
+        )
+    } else {
+        format!(
+            "if [ -f {qhold} ] || [ -f {qpz} ]; then echo 'APDT_PAUSE=already'; exit 0; fi\n\
+             if [ \"$ST\" = 'queued' ]; then touch {qhold}; echo 'APDT_PAUSE=paused'; exit 0; fi\n\
+             if [ \"$ST\" = 'running' ] && [ -n \"$WPID\" ] && kill -0 \"$WPID\" 2>/dev/null; then\n\
+               date +%s > {qpz}\n\
+               kill -STOP -\"$WPID\" 2>/dev/null || kill -STOP \"$WPID\" 2>/dev/null || true\n\
+               echo 'APDT_PAUSE=paused'; exit 0\n\
+             fi\n\
+             echo 'APDT_PAUSE=not_active'\n",
+            qhold = shell_quote(&format!("{job_dir}/hold")),
+            qpz = shell_quote(&format!("{job_dir}/paused")),
+        )
+    };
+    let out = transport.run_ssh(&conn, &format!("{common}{action}"))?;
+    if out.status != 0 {
+        return Err(TauError::e(
+            ErrorCode::Io,
+            format!(
+                "SSH {verb} failed (exit {}): {}",
+                out.status,
+                out.stderr.trim()
+            ),
+        ));
+    }
+    let verdict = out
+        .stdout
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("APDT_PAUSE="))
+        .unwrap_or("")
+        .to_string();
+    let refuse = |msg: String| Err(TauError::e(ErrorCode::InvalidPathReference, msg));
+    match verdict.as_str() {
+        "missing" => return refuse(format!("job {job_id} has no record on the VM.")),
+        "not_active" => {
+            return refuse(format!(
+                "job {job_id} is not queued or running, so there is nothing to {verb}."
+            ));
+        }
+        "adopted" => {
+            return refuse(format!(
+                "job {job_id} was adopted from a run started outside apdt, so apdt cannot {verb} it."
+            ));
+        }
+        "not_paused" => return refuse(format!("job {job_id} is not paused.")),
+        "already" => return refuse(format!("job {job_id} is already paused.")),
+        _ => {}
+    }
+    check_status(
+        transport,
+        cfg_dir,
+        &FitStatusInput {
+            host: input.host.clone(),
+            port: input.port,
+            identity_file: input.identity_file.clone(),
+            job_id: Some(job_id),
+            tail_lines: Some(0),
+            ..Default::default()
+        },
+    )
+}
+
 /// One read-only SSH round trip for a single job: the `status` script plus optional
 /// `extras` shell (extra `---APDT_*---` sections). Returns the parsed status and raw stdout.
 #[allow(clippy::too_many_arguments)]
@@ -4744,8 +4970,8 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
     let cancel_snippet = if cancel {
         format!(
             "touch {qcan}; \
-             if [ -f {qcpid} ]; then CPID=$(cat {qcpid} 2>/dev/null); [ -n \"$CPID\" ] && kill -TERM \"$CPID\" 2>/dev/null || true; fi; \
-             if [ -f {qmeta} ]; then WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null); [ -n \"$WPID\" ] && {{ kill -TERM -\"$WPID\" 2>/dev/null || kill -TERM \"$WPID\" 2>/dev/null || true; }}; fi;\n",
+             if [ -f {qcpid} ]; then CPID=$(cat {qcpid} 2>/dev/null); [ -n \"$CPID\" ] && {{ kill -TERM \"$CPID\" 2>/dev/null; kill -CONT \"$CPID\" 2>/dev/null; }} || true; fi; \
+             if [ -f {qmeta} ]; then WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null); [ -n \"$WPID\" ] && {{ kill -TERM -\"$WPID\" 2>/dev/null || kill -TERM \"$WPID\" 2>/dev/null || true; kill -CONT -\"$WPID\" 2>/dev/null || true; }}; fi;\n",
             qcan = shell_quote(&format!("{job_dir}/canceled")),
             qcpid = shell_quote(&format!("{job_dir}/child.pid")),
             qmeta = shell_quote(&format!("{job_dir}/meta.env")),
@@ -4770,6 +4996,9 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
          if [ -f {qcan} ]; then echo 'CANCELED=1'; else echo 'CANCELED=0'; fi\n\
          WPID=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' {qmeta} 2>/dev/null)\n\
          if [ -n \"$WPID\" ] && kill -0 \"$WPID\" 2>/dev/null; then echo 'ALIVE=1'; else echo 'ALIVE=0'; fi\n\
+         PZT=$(cat {qpzt} 2>/dev/null); PZT=${{PZT:-0}}\n\
+         if [ -f {qhold} ]; then echo 'PAUSED=1'; elif [ -f {qpz} ]; then echo 'PAUSED=1'; PZS=$(cat {qpz} 2>/dev/null); PZT=$((PZT+$(date +%s)-${{PZS:-0}})); else echo 'PAUSED=0'; fi\n\
+         echo \"PAUSED_SECS=$PZT\"\n\
          echo '---APDT_STATUS_END---'\n\
          echo '---APDT_LOG_START---'\n\
          if [ -f {qlog} ] && [ {tail_n} -gt 0 ]; then tail -n {tail_n} {qlog} | awk '{{print}}'; fi\n\
@@ -4782,6 +5011,9 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
         qmeta = shell_quote(&format!("{job_dir}/meta.env")),
         qec = shell_quote(&format!("{job_dir}/exit_code")),
         qcan = shell_quote(&format!("{job_dir}/canceled")),
+        qhold = shell_quote(&format!("{job_dir}/hold")),
+        qpz = shell_quote(&format!("{job_dir}/paused")),
+        qpzt = shell_quote(&format!("{job_dir}/paused_total")),
         qlog = shell_quote(&format!("{job_dir}/fit.log")),
         extras = extras,
     );
@@ -4846,6 +5078,8 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
     };
 
     let log_tail = extract_section(&out.stdout, "LOG");
+    let paused = st.get("PAUSED").is_some_and(|v| v == "1")
+        && matches!(state.as_str(), "queued" | "running");
 
     let result = FitStatusResult {
         host: conn.host.clone(),
@@ -4869,6 +5103,12 @@ pub(crate) fn job_status_roundtrip<T: SshTransport>(
             started_at: meta.get("STARTED_AT").filter(|s| !s.is_empty()).cloned(),
             finished_at: meta.get("FINISHED_AT").filter(|s| !s.is_empty()).cloned(),
             exit_code,
+            paused,
+            paused_secs: st
+                .get("PAUSED_SECS")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0),
+            queue_rank: None,
         }),
         log_tail,
         recent_jobs: Vec::new(),
@@ -5002,7 +5242,10 @@ pub fn check_status<T: SshTransport>(
              wp=$(awk -F= '/^WRAPPER_PID=/{{print $2}}' \"$m\" 2>/dev/null)\n\
              al=0; [ -n \"$wp\" ] && kill -0 \"$wp\" 2>/dev/null && al=1\n\
              if [ -f {qjobs}/\"$d\"/canceled ]; then st='canceled'; elif [ -z \"$ec\" ] && [ \"$al\" = \"0\" ] && [ \"$st\" != \"canceled\" ]; then st='lost'; fi\n\
-             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$d\" \"$st\" \"$lb\" \"$rd\" \"$qa\" \"$ec\" \"$sa\" \"$fa\" \"$ag\" \"$pn\" \"$gb\"\n\
+             pz=0; pt=$(cat {qjobs}/\"$d\"/paused_total 2>/dev/null); pt=${{pt:-0}}\n\
+             if [ -f {qjobs}/\"$d\"/hold ]; then pz=1; elif [ -f {qjobs}/\"$d\"/paused ]; then pz=1; ps0=$(cat {qjobs}/\"$d\"/paused 2>/dev/null); pt=$((pt+$(date +%s)-${{ps0:-0}})); fi\n\
+             rk=$(cat {qjobs}/\"$d\"/rank 2>/dev/null)\n\
+             printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\\n' \"$d\" \"$st\" \"$lb\" \"$rd\" \"$qa\" \"$ec\" \"$sa\" \"$fa\" \"$ag\" \"$pn\" \"$gb\" \"$pz\" \"$pt\" \"$rk\"\n\
            done\n\
          fi\n\
          echo '---APDT_JOBS_END---'\n\
@@ -5178,6 +5421,16 @@ pub fn check_status<T: SshTransport>(
                     .filter(|s| !s.is_empty())
                     .map(str::to_string),
                 exit_code: parts.get(5).and_then(|s| s.trim().parse::<i32>().ok()),
+                paused: parts.get(11).is_some_and(|s| s.trim() == "1")
+                    && matches!(parts[1].trim(), "queued" | "running"),
+                paused_secs: parts
+                    .get(12)
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+                    .unwrap_or(0),
+                queue_rank: parts
+                    .get(13)
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .filter(|_| parts[1].trim() == "queued"),
             });
         }
     }

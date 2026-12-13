@@ -14,6 +14,8 @@
 //! VM-side files, all next to the configured lock file:
 //! - `<lock>.slots/<job_id>`: one file per running job (`PID`, `JOB_ID`, `LABEL`, `STARTED_AT`, `DIR`)
 //! - `<lock>.queue/<epoch>-<job_id>`: one ticket per waiting job (first ticket is next in line)
+//! - `<job dir>/rank`: written by `reorder` (zero-padded position); queued jobs are admitted by rank, then arrival.
+//! - `<job dir>/hold`: written by `pause` on a queued job; its ticket is parked in `held_ticket` until `resume`.
 //! - `<job dir>/force_start`: written by `start-now`; the job then skips the queue order and limits
 //! - `<lock>.policy`: the limits in effect (`CAP_*=` lines), rewritten by every submit
 //!
@@ -292,6 +294,16 @@ cap_put() {
   CD=$( (cd "$3" 2>/dev/null && pwd -P) || printf '%s' "$3")
   printf 'PID=%s\nJOB_ID=%s\nLABEL=%s\nSTARTED_AT=%s\nDIR=%s\n' "$$" "$JOB_ID" "$CL" "$2" "$CD" > "$CT" 2>/dev/null && mv "$CT" "$1"
 }
+cap_queue_order() {
+  # One line per waiting ticket, in line order: the job's own `rank` file (written by `quartus-fit reorder`),
+  # else after every ranked job in arrival order. Parked (held) tickets are not in the queue at all.
+  QD="${JOB_DIR%/*}"
+  for CT in $(LC_ALL=C ls -1 "$CAP_QUEUE" 2>/dev/null); do
+    CJ=${CT#*-}
+    CR=$(cat "$QD/$CJ/rank" 2>/dev/null)
+    printf '%s %s\n' "${CR:-999999}" "$CT"
+  done | LC_ALL=C sort
+}
 admit_wait() {
   mkdir -p "$CAP_SLOTS" "$CAP_QUEUE" 2>/dev/null
   MY_TICKET="$CAP_QUEUE/$TICKET_NAME"
@@ -305,14 +317,25 @@ admit_wait() {
     if [ -f "$JOB_DIR/force_start" ]; then
       # `quartus-fit start-now`: the owner chose to run this job now, past the queue and the limits.
       cap_put "$MY_SLOT" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$BUILD_DIR"
-      rm -f "$MY_TICKET"
+      rm -f "$MY_TICKET" "$JOB_DIR/held_ticket" "$JOB_DIR/hold"
       break
+    fi
+    if [ -f "$JOB_DIR/hold" ]; then
+      # `quartus-fit pause` on a queued job: step out of the line (the ticket is parked, so the jobs behind
+      # can start) and keep waiting until `resume` removes the marker.
+      if [ -f "$MY_TICKET" ]; then mv "$MY_TICKET" "$JOB_DIR/held_ticket" 2>/dev/null; fi
+      sleep 2
+      continue
+    fi
+    if [ -f "$JOB_DIR/held_ticket" ]; then
+      # Resumed: the parked ticket keeps its name, so the job returns to its old place in the line.
+      mv "$JOB_DIR/held_ticket" "$MY_TICKET" 2>/dev/null
     fi
     if [ "$HAVE_FLOCK" = "1" ]; then
       flock -x -n 9 || { sleep 1; continue; }
     fi
     cap_prune
-    FIRST=$(LC_ALL=C ls -1 "$CAP_QUEUE" 2>/dev/null | head -n 1)
+    FIRST=$(cap_queue_order | head -n 1 | cut -d' ' -f2)
     ADMITTED=0
     if [ -z "$FIRST" ] || [ "$FIRST" = "$TICKET_NAME" ]; then
       cap_measure

@@ -460,14 +460,20 @@ const ok = (msg) => {
   await p.locator('.qv-split-timer').click();
   await p.getByRole('menuitemradio', { name: 'Off (Manual)' }).click();
   // Switch through Queue & Jobs, Disk & Folders, and VM Configuration tabs
-  await p.getByRole('tab', { name: /Queue & Jobs/ }).click();
-  await p.locator('.qv-jobs li').first().waitFor({ state: 'visible' });
+  await p.getByRole('tab', { name: /^Queue/ }).click();
+  await p.locator('.qv-queue-list li.running').first().waitFor({ state: 'visible' });
+  assert.equal(await p.locator('.qv-queue-list li.waiting').count(), 3, 'three jobs wait in the Queue tab');
+  assert.match(await p.locator('.qv-queue-list li.waiting').first().innerText(), /gpu_int6_seed1/, 'the ranked job is first in line');
+  assert.ok(await p.getByRole('button', { name: /Move .* down/ }).first().isEnabled(), 'waiting jobs can be moved without dragging');
+  assert.ok(await p.getByRole('button', { name: 'Pause' }).first().isVisible(), 'a running job can be paused');
+  await p.getByRole('tab', { name: /^History/ }).click();
+  await p.locator('.qv-jobs li.done').first().waitFor({ state: 'visible' });
   await p.getByRole('tab', { name: /Disk & Folders/ }).click();
   await p.locator('.qv-folders li').first().waitFor({ state: 'visible' });
   await p.getByRole('tab', { name: 'VM Configuration' }).click();
   await p.locator('#qvm-heading').waitFor({ state: 'visible' });
   await p.getByRole('tab', { name: /Live Monitor/ }).click();
-  ok('Quartus VM view renders visual compile phases, agent/branch tags, dismissable alerts, split refresh, and all 4 tabs');
+  ok('Quartus VM view renders visual compile phases, agent/branch tags, dismissable alerts, split refresh, and all 5 tabs');
 
   // Navigate to MCP Server view and exercise server toggle, Hide to Tray, and client connect
   await nav.getByRole('button', { name: 'MCP Server', exact: true }).click();

@@ -85,6 +85,14 @@ pub const CLI_MCP_PARITY: &[(&str, &str)] = &[
         "quartus-fit start-now <job-id>",
     ),
     (
+        "pocket_quartus_fit_pause",
+        "quartus-fit pause|resume <job-id>",
+    ),
+    (
+        "pocket_quartus_fit_reorder",
+        "quartus-fit reorder <job-id>...",
+    ),
+    (
         "pocket_quartus_fit_adopt",
         "quartus-fit adopt <remote-dir> [--label <tag>] [--pid <n>] [--log <remote-file>] [--agent <name>] [--project-name <name>] [--branch <name>]",
     ),
@@ -1210,6 +1218,9 @@ Subcommands:\n\
   history  [--label-prefix <p>] [--project <name>] [--limit N]   (local registry; no VM contact)\n\
   cancel   <job-id>\n\
   start-now <job-id>   (run a queued job now, in parallel with the running ones)\n\
+  pause    <job-id>    (hold a queued job out of the line, or freeze a running one; keeps its memory)\n\
+  resume   <job-id>    (continue a paused job)\n\
+  reorder  <job-id>... (put queued jobs in this order at the front of the line)\n\
   adopt    <remote-dir> [--label <tag>] [--pid <n>] [--log <remote-file>] [--agent <name>]\n\
            [--project-name <name>] [--branch <name>]   (register a run started outside apdt)\n\
   events   <job-id> [--after <seq>] [--wait-secs N]\n\
@@ -1297,6 +1308,15 @@ fn quartus_fit_subcommand_help(sub: &str) -> &'static str {
         }
         "start-now" => {
             "usage: apdt quartus-fit start-now [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]   (starts a QUEUED job now, past the queue order and capacity limits; fails if the job is not queued)"
+        }
+        "pause" => {
+            "usage: apdt quartus-fit pause [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]   (holds a QUEUED job out of the line, or freezes a RUNNING one with SIGSTOP; a running job keeps its memory; resume with `quartus-fit resume`)"
+        }
+        "resume" => {
+            "usage: apdt quartus-fit resume [--host <user@vm>] [--port <n>] [--identity <key>] <job-id> [--json]   (continues a job paused with `quartus-fit pause`)"
+        }
+        "reorder" => {
+            "usage: apdt quartus-fit reorder [--host <user@vm>] [--port <n>] [--identity <key>] <job-id>... [--json]   (the listed QUEUED jobs go to the front of the line in this order; unlisted queued jobs follow in arrival order; nothing is started or canceled)"
         }
         "adopt" => QUARTUS_FIT_ADOPT_USAGE,
         "events" => quartus_watch::EVENTS_USAGE,
@@ -2065,6 +2085,61 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
                 msg
             })
         }
+        "reorder" => {
+            let pos = positionals(rest);
+            if pos.is_empty() {
+                return Err("usage: apdt quartus-fit reorder <job-id>...".into());
+            }
+            let mut obj = Map::new();
+            attach_ssh_overrides(&mut obj, rest)?;
+            obj.insert("job_ids".into(), json!(pos));
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_reorder", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let mut q: Vec<(u64, String)> = res["recent_jobs"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter(|j| j["state"] == "queued")
+                            .map(|j| {
+                                (
+                                    j["queue_rank"].as_u64().unwrap_or(u64::MAX),
+                                    j["job_id"].as_str().unwrap_or("?").to_string(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                q.sort();
+                let line: Vec<String> = q.into_iter().map(|(_, id)| id).collect();
+                format!("queue order: {}", line.join(" > "))
+            })
+        }
+        "pause" | "resume" => {
+            let resume = sub == "resume";
+            let pos = positionals(rest);
+            let Some(id) = pos.first().copied() else {
+                return Err(format!("usage: apdt quartus-fit {sub} <job-id>"));
+            };
+            let mut obj = Map::new();
+            attach_ssh_overrides(&mut obj, rest)?;
+            obj.insert("job_id".into(), json!(id));
+            obj.insert("resume".into(), json!(resume));
+            let res = invoke_with_cli_callbacks("pocket_quartus_fit_pause", &Value::Object(obj))?;
+            emit(json_out, &res, || {
+                let job = &res["job"];
+                let paused = job["paused"].as_bool().unwrap_or(false);
+                format!(
+                    "{} · state={} · {}",
+                    job["job_id"].as_str().unwrap_or(id),
+                    job["state"].as_str().unwrap_or("unknown"),
+                    if paused {
+                        "paused (resume with: apdt quartus-fit resume <job-id>)"
+                    } else {
+                        "running or waiting again"
+                    }
+                )
+            })
+        }
         "start-now" => {
             let pos = positionals(rest);
             let Some(id) = pos.first().copied() else {
@@ -2347,9 +2422,9 @@ pub fn run_quartus_fit(args: &[String], json_out: bool) -> Result<(), String> {
             let outcome = wait_for_fit_job(rest, &job_id, &params, json_out)?;
             finish_fit_wait(rest, &job_id, Some(&started), outcome, &params, json_out)
         }
-        "" => Err("usage: apdt quartus-fit <config|start|status|history|cancel|start-now|adopt|events|watch|wait|pull|run> ...".into()),
+        "" => Err("usage: apdt quartus-fit <config|start|status|history|cancel|start-now|pause|resume|reorder|adopt|events|watch|wait|pull|run> ...".into()),
         other => Err(format!(
-            "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, start-now, adopt, events, watch, wait, pull, run)"
+            "unknown quartus-fit subcommand '{other}' (expected config, start, status, history, cancel, start-now, pause, resume, reorder, adopt, events, watch, wait, pull, run)"
         )),
     }
 }

@@ -2,7 +2,7 @@
 
 Cross-platform desktop app, `apdt` CLI, and built-in MCP server for authoring, testing, debugging, building, and publishing **Analogue Pocket** openFPGA cores.
 
-> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **47 MCP tools** in strict 1:1 CLI parity.
+> **Developer Reference:** See [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md) for complete documentation of every `apdt` CLI subcommand, flag, environment variable, MCP transport/security rule, resource, prompt, and all **49 MCP tools** in strict 1:1 CLI parity.
 
 ## Download & Install
 
@@ -31,10 +31,10 @@ xattr -cr "/Applications/Analogue Pocket Dev Tools.app"
 - **Builds:** Manage build series, track versions, carry forward assets, and install builds directly to a Pocket SD card with backups and SHA-256 verification.
 - **Check:** Validate packages and installed cores on an SD card before booting on hardware, and diagnose common "not in menu" issues.
 - **Diagnostics:** Scan `/System/Logs` and `/Memories/Screenshots`, decode `TAUD1` QR / `TPG` / `pocket-testkit` pixel-grid reports, inspect `interact_persist.json`, export offline diagnostic `.zip` bundles, and mark cards as Real or Test (`.omega-role`).
-- **Quartus VM:** Dedicated monitor and configuration view for shared SSH Linux/UTM Quartus build VMs — live CPU load, memory pressure, and disk space meters with alerts, per-folder disk footprint breakdown, active Quartus process attribution (`apdt` jobs vs external users), detached `flock`-queued job cancellation, per-batch item progress and `waiting on` blockers, history-based ETA (labelled `est`), job notifications (finished, error seen, queued too long, VM unreachable), and 10s auto-refresh.
+- **Quartus VM:** Dedicated monitor and configuration view for shared SSH Linux/UTM Quartus build VMs — live CPU load, memory pressure, and disk space meters with alerts, per-folder disk footprint breakdown, active Quartus process attribution (`apdt` jobs vs external users), separate **Queue** (running jobs and waiting ones you can drag into a new start order, hold, start now or cancel, and pause or resume a running fit) and **History** (finished jobs with ran/queued/paused/total times, phases and why a job failed) tabs, detached `flock`-queued job cancellation, per-batch item progress and `waiting on` blockers, history-based ETA (labelled `est`), job notifications (finished, error seen, queued too long, VM unreachable), and 10s auto-refresh.
 - **Menu-bar popover:** A glass popover from the tray icon shows simplified Quartus VM usage and fit progress, the MCP server status with an on/off toggle, and an update notice. The tray icon and the Dock icon carry a colored count of busy VM cores (green, blue, yellow, red by load). Optional background polling keeps both current while the popover is closed.
 - **Quartus fits widget (macOS):** a small, medium and large desktop widget shows the fits in progress: a segmented progress bar per fit, phases, ETA (`est`), batch items and an error marker, rotating through several fits. Turn it on in **Settings → macOS widget**; it is off by default. See [`src-tauri/widget/README.md`](src-tauri/widget/README.md).
-- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **47 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
+- **MCP Server:** Built-in Streamable HTTP MCP server (`http://127.0.0.1:41737/mcp`) exposing **49 tools** with one-click client configuration for Claude Code, Cursor, Codex, and Windsurf, LAN Bearer token auth, macOS Files & Folders permission shortcut, live request log, and optional background tray mode.
 - **Skill & KB:** Bundled, GitHub-auto-updating `analogue-pocket-dev` openFPGA skill and evidence-graded Knowledge Base (`http://127.0.0.1:41737/skill/SKILL.md`), with full-text search and trust-level filtering shown straight on **Browse**, a **Learn & Pull Requests** tab for `/learn` submissions, and a separate **Sync** tab for updates, the direct HTTP URL, and local skill folders.
 - **Built-in Auto-Updates:** Automatically checks GitHub Releases for new desktop versions, includes an in-app **Release History & Changelog** viewer, verifies `SHA256SUMS.txt` and bundle signatures, and updates & relaunches in-place.
 
@@ -73,7 +73,7 @@ One-click setup buttons for local MCP clients live in **MCP Server**, and one-cl
 
 Or run the standalone HTTP server from the terminal: `apdt mcp --http [--port 41737] [--lan] [--token SECRET]`.
 
-The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **47 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
+The MCP server implements MCP `2025-06-18` (with `2025-03-26` and `2024-11-05` fallback) and exposes **49 tools**, **5 resources**, **2 resource templates**, and **5 prompts**. See the full tool schemas, HTTP endpoints, security model, and client snippets in [`docs/CLI_AND_MCP.md`](docs/CLI_AND_MCP.md#2-mcp-architecture-transports--security).
 
 ## CLI Quick Reference
 
@@ -97,7 +97,7 @@ apdt lint <package.zip|core-dir> [--json]
 apdt quartus-report [<dir>] [--summary] [--ram-warnings] [--all-ram-warnings] [--max-unconstrained N] [--max-warnings N] [--max-ram-blocks N] [--no-clocks] [--json]
 apdt quartus-compare <baseline-dir> <candidate-dir> [--entries] [--max-ram-diffs N] [--include-unchanged-rams] [--json]
 apdt jtag <probe|flash> ... [--json]
-apdt quartus-fit <config|start|status|history|cancel|start-now|adopt|events|watch|wait|pull|run> ... [--json]
+apdt quartus-fit <config|start|status|history|cancel|start-now|pause|resume|reorder|adopt|events|watch|wait|pull|run> ... [--json]
 apdt card <list|check|install-plan|install|eject|role> ... [--json]
 apdt check-card <card-root> [--core-id id] [--only-issues] [--json]
 apdt report-code <image.png|jpg> [--native WxH] [--rows|--table] [--grep <text>] | --text 'TAUD1:...' | --code 'XXXXXX-...' [--json]

@@ -996,6 +996,12 @@ export type FitJobSummary = {
   started_at: string | null;
   finished_at: string | null;
   exit_code: number | null;
+  /** Paused now: a queued job held out of the line, or a running one frozen. */
+  paused?: boolean;
+  /** Total seconds spent paused (including the current pause). */
+  paused_secs?: number;
+  /** Position set by drag and drop / `quartus-fit reorder` (1 = next in line). */
+  queue_rank?: number;
 };
 
 export type VmProcessInfo = {

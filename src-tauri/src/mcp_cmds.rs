@@ -560,6 +560,29 @@ pub fn quartus_vm_start_job_now(job_id: String) -> Result<FitStatusResult, TauEr
     quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &FitStatusInput::default())
 }
 
+/// Pause or resume one job: a queued job is held out of the line, a running one is frozen (it keeps its memory).
+#[tauri::command(async)]
+pub fn quartus_vm_pause_job(job_id: String, resume: bool) -> Result<FitStatusResult, TauError> {
+    let cfg_dir = quartus_fit::resolve_default_config_dir();
+    quartus_fit::pause_job(
+        &SystemSshTransport,
+        &cfg_dir,
+        &FitStatusInput {
+            job_id: Some(job_id),
+            ..Default::default()
+        },
+        resume,
+    )?;
+    quartus_fit::check_status(&SystemSshTransport, &cfg_dir, &FitStatusInput::default())
+}
+
+/// Put the listed queued jobs in this order at the front of the line (drag and drop in the Queue tab).
+#[tauri::command(async)]
+pub fn quartus_vm_reorder_queue(job_ids: Vec<String>) -> Result<FitStatusResult, TauError> {
+    let cfg_dir = quartus_fit::resolve_default_config_dir();
+    quartus_fit::reorder_queue(&SystemSshTransport, &cfg_dir, None, None, None, &job_ids)
+}
+
 /// Derived events of one job (phases with durations, queue wait, end state) for the job detail.
 #[tauri::command(async)]
 pub fn quartus_vm_job_events(job_id: String) -> Result<Value, TauError> {

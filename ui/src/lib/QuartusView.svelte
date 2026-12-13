@@ -12,6 +12,8 @@
     quartusVmCancelJob,
     quartusVmJobEvents,
     quartusVmStartJobNow,
+    quartusVmPauseJob,
+    quartusVmReorderQueue,
     quartusVmConfigGet,
     quartusVmStatus,
   } from './tau-api';
@@ -32,7 +34,7 @@
 
   export let onStatusChange: (badge: 'idle' | 'busy' | 'warn' | 'err' | null) => void = () => {};
 
-  type TabId = 'monitor' | 'jobs' | 'folders' | 'config';
+  type TabId = 'monitor' | 'queue' | 'history' | 'folders' | 'config';
   type AlertItem = {
     id: string;
     signature: string;
@@ -66,6 +68,21 @@
   let loading = false;
   let cancelingJobId = '';
   let startingJobId = '';
+  let pausingJobId = '';
+  let reordering = false;
+  let dragId = '';
+  let dropIndex = -1;
+  /** The order just chosen, shown until the VM answers so the list does not jump back. */
+  let localOrder: string[] | null = null;
+  type HistoryFilter = 'all' | 'succeeded' | 'failed' | 'canceled' | 'lost';
+  const HISTORY_FILTERS: { id: HistoryFilter; label: string }[] = [
+    { id: 'all', label: 'All' },
+    { id: 'succeeded', label: 'Succeeded' },
+    { id: 'failed', label: 'Failed' },
+    { id: 'canceled', label: 'Canceled' },
+    { id: 'lost', label: 'Lost' },
+  ];
+  let historyFilter: HistoryFilter = 'all';
 
   type PhaseRow = { id: string; secs: number | null; peak: string | null; done: boolean };
   type JobSummary = {
@@ -108,9 +125,12 @@
   /** Queue wait, run time and total from the job's own timestamps (no extra VM call). */
   function jobTimes(job: FitJobSummary) {
     const queue = secsBetween(job.queued_at, job.started_at);
-    const run = secsBetween(job.started_at, job.finished_at);
-    const total = secsBetween(job.queued_at, job.finished_at) ?? (queue != null && run != null ? queue + run : null);
-    return { queue, run, total };
+    const paused = job.paused_secs ?? 0;
+    const wall = secsBetween(job.started_at, job.finished_at);
+    // Time spent paused is not compile time.
+    const run = wall != null ? Math.max(0, wall - paused) : null;
+    const total = secsBetween(job.queued_at, job.finished_at) ?? (queue != null && wall != null ? queue + wall : null);
+    return { queue, run, total, paused };
   }
 
   function summarize(job: FitJobSummary, res: FitEventsResult): JobSummary {
@@ -141,7 +161,7 @@
     return {
       phases,
       queueSecs: num(started?.data?.queue_wait_secs) ?? times.queue,
-      runSecs: num(end?.data?.duration_secs) ?? times.run,
+      runSecs: num(end?.data?.duration_secs) != null ? Math.max(0, (num(end?.data?.duration_secs) as number) - times.paused) : times.run,
       totalSecs: times.total,
       firstError: firstErr,
       failReason: str(end?.data?.fail_reason),
@@ -164,6 +184,108 @@
     } finally {
       detailLoading = { ...detailLoading, [id]: false };
     }
+  }
+
+  async function pauseJob(jobId: string, resume: boolean) {
+    pausingJobId = jobId;
+    sshError = '';
+    try {
+      status = await quartusVmPauseJob(jobId, resume);
+      lastUpdated = new Date().toLocaleTimeString([], {
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+    } catch (e) {
+      sshError = errorMessage(e);
+    } finally {
+      pausingJobId = '';
+    }
+  }
+  /** The job record for an id, from the status list (carries the paused flag). */
+  function jobRecord(id: string | null | undefined): FitJobSummary | undefined {
+    return id ? status?.recent_jobs?.find((j) => j.job_id === id) : undefined;
+  }
+  function isPaused(id: string | null | undefined): boolean {
+    return jobRecord(id)?.paused === true;
+  }
+  function pausedFor(id: string | null | undefined): number {
+    return jobRecord(id)?.paused_secs ?? 0;
+  }
+
+  /** How long ago an ISO time was, as `12m 04s`; `—` when unknown. */
+  function ago(iso: string | null | undefined): string {
+    if (!iso) return '—';
+    const t = Date.parse(iso);
+    return Number.isFinite(t) ? fmtDur(Math.max(0, Math.round((Date.now() - t) / 1000))) : '—';
+  }
+
+  /** Waiting jobs in start order: the order set by drag and drop (`queue_rank`), then arrival. */
+  function inStartOrder(jobs: FitJobSummary[], local: string[] | null): FitJobSummary[] {
+    const idx = (id: string) => (local ? local.indexOf(id) : -1);
+    return [...jobs].sort((a, b) => {
+      if (local && idx(a.job_id) >= 0 && idx(b.job_id) >= 0) return idx(a.job_id) - idx(b.job_id);
+      const ra = a.queue_rank ?? Number.MAX_SAFE_INTEGER;
+      const rb = b.queue_rank ?? Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      return (a.queued_at ?? '').localeCompare(b.queued_at ?? '') || a.job_id.localeCompare(b.job_id);
+    });
+  }
+
+  async function saveQueueOrder(ids: string[]) {
+    reordering = true;
+    localOrder = ids;
+    sshError = '';
+    try {
+      status = await quartusVmReorderQueue(ids);
+      lastUpdated = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    } catch (e) {
+      sshError = errorMessage(e);
+    } finally {
+      localOrder = null;
+      reordering = false;
+    }
+  }
+
+  function moveQueued(id: string, delta: number) {
+    const ids = waitingJobs.map((j) => j.job_id);
+    const from = ids.indexOf(id);
+    const to = from + delta;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    ids.splice(to, 0, ...ids.splice(from, 1));
+    void saveQueueOrder(ids);
+  }
+
+  function onQueueDragStart(e: DragEvent, id: string) {
+    dragId = id;
+    dropIndex = -1;
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', id);
+    }
+  }
+  function onQueueDragOver(e: DragEvent, idx: number) {
+    if (!dragId) return;
+    e.preventDefault();
+    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    dropIndex = e.clientY > r.top + r.height / 2 ? idx + 1 : idx;
+  }
+  function onQueueDragEnd() {
+    dragId = '';
+    dropIndex = -1;
+  }
+  function onQueueDrop(e: DragEvent) {
+    e.preventDefault();
+    const id = dragId;
+    const at = dropIndex;
+    onQueueDragEnd();
+    if (!id || at < 0) return;
+    const ids = waitingJobs.map((j) => j.job_id);
+    const from = ids.indexOf(id);
+    if (from < 0) return;
+    ids.splice(from, 1);
+    ids.splice(at > from ? at - 1 : at, 0, id);
+    if (ids.join() !== waitingJobs.map((j) => j.job_id).join()) void saveQueueOrder(ids);
   }
 
   async function startJobNow(jobId: string) {
@@ -257,7 +379,7 @@
       const id = await quartusNotifyTakeFocus();
       if (id) {
         focusJobId = id;
-        tab = 'jobs';
+        tab = recentJobs.find((j) => j.job_id === focusJobId && !isFinished(j)) ? 'queue' : 'history';
         void refreshStatus();
       }
     } catch {
@@ -758,6 +880,13 @@
   $: apdtProcs = procs.filter((p) => p.source === 'apdt');
   $: recentJobs = status?.recent_jobs ?? [];
   $: lostJobs = recentJobs.filter((j) => j.state === 'lost');
+  $: runningJobs = recentJobs.filter((j) => j.state === 'running');
+  $: waitingJobs = inStartOrder(
+    recentJobs.filter((j) => j.state === 'queued'),
+    localOrder,
+  );
+  $: historyAll = recentJobs.filter(isFinished);
+  $: historyJobs = historyFilter === 'all' ? historyAll : historyAll.filter((j) => j.state === historyFilter);
   $: activeJobsCount = recentJobs.filter((j) => j.state === 'running' || j.state === 'queued').length;
 
   $: memPct =
@@ -961,11 +1090,18 @@
         dot: Boolean(status?.vm_busy || visibleAlerts.some((a) => a.tone === 'danger' || a.tone === 'warn')),
       },
       {
-        id: 'jobs',
-        label: 'Queue & Jobs',
+        id: 'queue',
+        label: 'Queue',
         icon: 'list-bullets',
-        count: recentJobs.length || null,
+        count: runningJobs.length + waitingJobs.length || null,
         dot: activeJobsCount > 0,
+      },
+      {
+        id: 'history',
+        label: 'History',
+        icon: 'clock-counter-clockwise',
+        count: historyAll.length || null,
+        dot: lostJobs.length > 0,
       },
       {
         id: 'folders',
@@ -1236,6 +1372,21 @@
                         </div>
                         {#if fit.source === 'apdt' && fit.job_id}
                           <div class="qv-fit-act">
+                            {#if isPaused(fit.job_id)}
+                              <span class="qv-chip" title="Frozen: it keeps its memory but uses no CPU until resumed."><b>Paused</b> {fmtDur(pausedFor(fit.job_id))}</span>
+                            {/if}
+                            <Button
+                              variant={isPaused(fit.job_id) ? 'primary' : 'ghost'}
+                              size="sm"
+                              disabled={pausingJobId === fit.job_id || cancelingJobId === fit.job_id}
+                              title={isPaused(fit.job_id)
+                                ? 'Continue this fit where it stopped.'
+                                : 'Freeze this fit. It keeps its memory (RAM is not freed) but uses no CPU until resumed.'}
+                              on:click={() => fit.job_id && pauseJob(fit.job_id, isPaused(fit.job_id))}
+                            >
+                              <Icon name={isPaused(fit.job_id) ? 'play' : 'pause'} size={14} />
+                              {pausingJobId === fit.job_id ? '…' : isPaused(fit.job_id) ? 'Resume' : 'Pause'}
+                            </Button>
                             <Button
                               variant="danger"
                               size="sm"
@@ -1486,24 +1637,207 @@
               </div>
             {/if}
           </section>
-        {:else if tab === 'jobs'}
+        {:else if tab === 'queue'}
           <article class="qv-card">
             <div class="qv-card-head">
               <div>
-                <h2>Fit Queue &amp; Recent Jobs</h2>
-                <p class="qv-sub">Detached <code>apdt</code> jobs tracked on the VM.</p>
+                <h2>Queue</h2>
+                <p class="qv-sub">
+                  What is running and what is waiting for a slot. Drag a waiting job to change who starts next.
+                </p>
               </div>
               <div class="qv-head-badges">
-                {#if activeJobsCount > 0}
-                  <Badge tone="info">{activeJobsCount} active</Badge>
+                <Badge tone={runningJobs.length ? 'info' : 'neutral'}>{runningJobs.length} running</Badge>
+                <Badge tone={waitingJobs.length ? 'accent' : 'neutral'}>{waitingJobs.length} waiting</Badge>
+                {#if capacity}
+                  <Badge tone={capacity.can_start ? 'accent' : 'warn'}>
+                    {capacity.running}/{capacity.max_concurrent} fit slots
+                  </Badge>
                 {/if}
-                {#if lostJobs.length > 0}
-                  <Badge tone="warn">{lostJobs.length} lost</Badge>
-                {/if}
-                <Badge tone="neutral">{recentJobs.length} total</Badge>
               </div>
             </div>
 
+            {#if !runningJobs.length && !waitingJobs.length}
+              <p class="qv-empty-note">
+                Nothing is running or waiting. Finished jobs are in the <button type="button" class="qv-link" on:click={() => (tab = 'history')}>History</button> tab.
+              </p>
+            {/if}
+
+            {#if runningJobs.length}
+              <h3 class="qv-sub-head">Running</h3>
+              <ul class="qv-jobs qv-queue-list" aria-label="Running jobs">
+                {#each runningJobs as job (job.job_id)}
+                  {@const jag = agentBadgeInfo(job.agent, 'apdt', 'vm')}
+                  {@const fit = activeFits.find((f) => f.job_id === job.job_id)}
+                  <li class:qv-job-focus={focusJobId === job.job_id} class="qv-qcard running" class:is-paused={job.paused}>
+                    <div class="qv-job-main">
+                      <div class="qv-job-title">
+                        <Badge tone={job.paused ? 'warn' : 'info'}>{job.paused ? 'paused' : 'running'}</Badge>
+                        <span class={`qv-agent-pill sm ${jag.cls}`} title={jag.title}>
+                          <Icon name={jag.icon} size={12} />
+                          <span>{jag.label}</span>
+                        </span>
+                        <strong>{job.label || job.job_id}</strong>
+                        {#if job.project_name || job.git_branch}
+                          <span class="qv-branch-pill sm" title={[job.project_name, job.git_branch].filter(Boolean).join(' @ ')}>
+                            <Icon name="git-branch" size={11} />
+                            <span>
+                              {#if job.project_name}{job.project_name}{/if}{#if job.project_name && job.git_branch} · {/if}{#if job.git_branch}{job.git_branch}{/if}
+                            </span>
+                          </span>
+                        {/if}
+                      </div>
+                      <div class="qv-job-chips">
+                        {#if fit?.current_phase_label}<span class="qv-chip"><b>Stage</b> {fit.current_phase_label}</span>{/if}
+                        <span class="qv-chip"><b>Running</b> {fit?.total_elapsed ?? ago(job.started_at)}</span>
+                        {#if job.paused}
+                          <span class="qv-chip" title="Frozen: it keeps its memory but uses no CPU until resumed."><b>Paused</b> {fmtDur(job.paused_secs ?? 0)}</span>
+                        {:else if fit}
+                          <span class="qv-chip"><b>CPU</b> {fit.total_cpu_percent.toFixed(0)}%</span>
+                          <span class="qv-chip"><b>RAM</b> {fit.total_mem_percent.toFixed(1)}%</span>
+                        {/if}
+                        {#if etaLabel(job)}<span class="qv-chip qv-eta" title={status?.eta_by_job?.[job.job_id]?.basis}>{etaLabel(job)}</span>{/if}
+                        {#each jobExtras(job) as extra}<span class="qv-chip">{extra}</span>{/each}
+                      </div>
+                      <small class="qv-job-meta">
+                        <code>{job.job_id}</code>
+                        {#if job.started_at} · Started {job.started_at}{/if}
+                        {#if job.queued_at && job.started_at} · Waited {fmtDur(secsBetween(job.queued_at, job.started_at))}{/if}
+                      </small>
+                      {#if job.remote_dir}<small class="qv-job-dir" title={job.remote_dir}>{job.remote_dir}</small>{/if}
+                    </div>
+                    <div class="qv-job-actions">
+                      <Button
+                        variant={job.paused ? 'primary' : 'ghost'}
+                        size="sm"
+                        disabled={pausingJobId === job.job_id || cancelingJobId === job.job_id}
+                        title={job.paused
+                          ? 'Continue this fit where it stopped.'
+                          : 'Freeze this fit. It keeps its memory (RAM is not freed) but uses no CPU until resumed.'}
+                        on:click={() => pauseJob(job.job_id, !!job.paused)}
+                      >
+                        <Icon name={job.paused ? 'play' : 'pause'} size={14} />
+                        {pausingJobId === job.job_id ? '…' : job.paused ? 'Resume' : 'Pause'}
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        disabled={cancelingJobId === job.job_id || pausingJobId === job.job_id}
+                        on:click={() => cancelJob(job.job_id)}
+                      >
+                        <Icon name="prohibit" size={14} />
+                        {cancelingJobId === job.job_id ? 'Canceling…' : 'Cancel'}
+                      </Button>
+                    </div>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+
+            {#if waitingJobs.length}
+              <h3 class="qv-sub-head">Waiting <small>first in the list starts first</small></h3>
+              <ul class="qv-jobs qv-queue-list" aria-label="Waiting jobs, in start order" on:dragover|preventDefault on:drop={onQueueDrop}>
+                {#each waitingJobs as job, idx (job.job_id)}
+                  {@const jag = agentBadgeInfo(job.agent, 'apdt', 'vm')}
+                  {@const place = waitingJobs.slice(0, idx).filter((j) => !j.paused).length}
+                  <li
+                    class:qv-job-focus={focusJobId === job.job_id}
+                    class="qv-qcard waiting"
+                    class:is-paused={job.paused}
+                    class:dragging={dragId === job.job_id}
+                    class:drop-before={dragId && dropIndex === idx}
+                    class:drop-after={dragId && dropIndex === waitingJobs.length && idx === waitingJobs.length - 1}
+                    draggable={waitingJobs.length > 1 && !reordering}
+                    on:dragstart={(e) => onQueueDragStart(e, job.job_id)}
+                    on:dragover={(e) => onQueueDragOver(e, idx)}
+                    on:dragend={onQueueDragEnd}
+                  >
+                    <span class="qv-grip" class:off={waitingJobs.length < 2} title={waitingJobs.length > 1 ? 'Drag to change the start order' : ''} aria-hidden="true"></span>
+                    <span class="qv-pos" title={job.paused ? 'Held out of the line' : `Number ${place + 1} in line`}>{job.paused ? '–' : place + 1}</span>
+                    <div class="qv-job-main">
+                      <div class="qv-job-title">
+                        <Badge tone={job.paused ? 'warn' : place === 0 ? 'accent' : 'neutral'}>{job.paused ? 'held' : place === 0 ? 'next up' : 'waiting'}</Badge>
+                        <span class={`qv-agent-pill sm ${jag.cls}`} title={jag.title}>
+                          <Icon name={jag.icon} size={12} />
+                          <span>{jag.label}</span>
+                        </span>
+                        <strong>{job.label || job.job_id}</strong>
+                        {#if job.project_name || job.git_branch}
+                          <span class="qv-branch-pill sm" title={[job.project_name, job.git_branch].filter(Boolean).join(' @ ')}>
+                            <Icon name="git-branch" size={11} />
+                            <span>
+                              {#if job.project_name}{job.project_name}{/if}{#if job.project_name && job.git_branch} · {/if}{#if job.git_branch}{job.git_branch}{/if}
+                            </span>
+                          </span>
+                        {/if}
+                      </div>
+                      <div class="qv-job-chips">
+                        <span class="qv-chip"><b>Waiting</b> {ago(job.queued_at)}</span>
+                        {#if job.paused}
+                          <span class="qv-chip" title="Held out of the line until resumed; the jobs behind it can start."><b>Held</b> {fmtDur(job.paused_secs ?? 0)}</span>
+                        {:else if place === 0 && capacity && !capacity.can_start && capacity.reason}
+                          <span class="qv-chip" title="Why the next job has not started yet."><b>Blocked by</b> {capacity.reason}</span>
+                        {:else if place > 0}
+                          <span class="qv-chip"><b>Ahead</b> {place} {place === 1 ? 'job' : 'jobs'}</span>
+                        {/if}
+                        {#if etaLabel(job)}<span class="qv-chip qv-eta" title={status?.eta_by_job?.[job.job_id]?.basis}>{etaLabel(job)}</span>{/if}
+                        {#each jobExtras(job) as extra}<span class="qv-chip">{extra}</span>{/each}
+                      </div>
+                      <small class="qv-job-meta">
+                        <code>{job.job_id}</code>
+                        {#if job.queued_at} · Queued {job.queued_at}{/if}
+                      </small>
+                    </div>
+                    <div class="qv-job-actions">
+                      {#if waitingJobs.length > 1}
+                        <span class="qv-move" role="group" aria-label="Move in line">
+                          <button type="button" class="qv-move-btn up" title="Move up" aria-label={`Move ${job.label || job.job_id} up`} disabled={idx === 0 || reordering} on:click={() => moveQueued(job.job_id, -1)}>
+                            <Icon name="caret-down" size={14} />
+                          </button>
+                          <button type="button" class="qv-move-btn" title="Move down" aria-label={`Move ${job.label || job.job_id} down`} disabled={idx === waitingJobs.length - 1 || reordering} on:click={() => moveQueued(job.job_id, 1)}>
+                            <Icon name="caret-down" size={14} />
+                          </button>
+                        </span>
+                      {/if}
+                      <Button
+                        variant={job.paused ? 'primary' : 'ghost'}
+                        size="sm"
+                        disabled={pausingJobId === job.job_id || cancelingJobId === job.job_id || startingJobId === job.job_id}
+                        title={job.paused
+                          ? 'Put this job back in line, in its old place.'
+                          : 'Hold this job out of the line; the jobs behind it can start.'}
+                        on:click={() => pauseJob(job.job_id, !!job.paused)}
+                      >
+                        <Icon name={job.paused ? 'play' : 'pause'} size={14} />
+                        {pausingJobId === job.job_id ? '…' : job.paused ? 'Resume' : 'Hold'}
+                      </Button>
+                      <Button
+                        variant="primary"
+                        size="sm"
+                        disabled={startingJobId === job.job_id || cancelingJobId === job.job_id}
+                        title="Run this job now, in parallel with the fits already running, ignoring the queue order and the CPU/memory limit. The VM may slow down or run out of memory."
+                        on:click={() => startJobNow(job.job_id)}
+                      >
+                        <Icon name="play" size={14} />
+                        {startingJobId === job.job_id ? 'Starting…' : 'Start now'}
+                      </Button>
+                      <Button
+                        variant="danger"
+                        size="sm"
+                        disabled={cancelingJobId === job.job_id || startingJobId === job.job_id}
+                        on:click={() => cancelJob(job.job_id)}
+                      >
+                        <Icon name="prohibit" size={14} />
+                        {cancelingJobId === job.job_id ? 'Canceling…' : 'Cancel'}
+                      </Button>
+                    </div>
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+
+            <details class="qv-notify-wrap">
+              <summary>Notifications</summary>
             {#if notify}
               <div class="qv-notify">
                 <label class="qv-notify-toggle">
@@ -1537,22 +1871,46 @@
               </div>
             {/if}
 
-            {#if !recentJobs.length}
-              <p class="qv-empty-note">No <code>apdt quartus-fit</code> jobs recorded yet.</p>
+            </details>
+          </article>
+        {:else if tab === 'history'}
+          <article class="qv-card">
+            <div class="qv-card-head">
+              <div>
+                <h2>History</h2>
+                <p class="qv-sub">Finished <code>apdt</code> jobs on the VM: how each ended and where its time went.</p>
+              </div>
+              <div class="qv-head-badges">
+                {#if lostJobs.length > 0}
+                  <Badge tone="warn">{lostJobs.length} lost</Badge>
+                {/if}
+                <Badge tone="neutral">{historyAll.length} finished</Badge>
+              </div>
+            </div>
+
+            {#if historyAll.length}
+              <div class="qv-filter" role="group" aria-label="Show results">
+                {#each HISTORY_FILTERS as f}
+                  <button type="button" class:on={historyFilter === f.id} on:click={() => (historyFilter = f.id)}>
+                    {f.label}{#if f.id !== 'all'} <small>{historyAll.filter((j) => j.state === f.id).length}</small>{/if}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
+            {#if !historyAll.length}
+              <p class="qv-empty-note">No finished <code>apdt quartus-fit</code> jobs recorded yet.</p>
+            {:else if !historyJobs.length}
+              <p class="qv-empty-note">No jobs with this result.</p>
             {:else}
               <ul class="qv-jobs">
-                {#each recentJobs as job (job.job_id)}
+                {#each historyJobs as job (job.job_id)}
                   {@const jag = agentBadgeInfo(job.agent, 'apdt', 'vm')}
-                  <li class:qv-job-focus={focusJobId === job.job_id}>
+                  {@const t = jobTimes(job)}
+                  <li class:qv-job-focus={focusJobId === job.job_id} class="qv-qcard done">
                     <div class="qv-job-main">
                       <div class="qv-job-title">
                         <Badge tone={jobTone(job.state)}>{job.state}</Badge>
-                        {#if etaLabel(job)}
-                          <span class="qv-eta" title={status?.eta_by_job?.[job.job_id]?.basis}>{etaLabel(job)}</span>
-                        {/if}
-                        {#each jobExtras(job) as extra}
-                          <span class="qv-eta">{extra}</span>
-                        {/each}
                         <span class={`qv-agent-pill sm ${jag.cls}`} title={jag.title}>
                           <Icon name={jag.icon} size={12} />
                           <span>{jag.label}</span>
@@ -1566,60 +1924,32 @@
                             </span>
                           </span>
                         {/if}
-                        {#if job.exit_code != null}
-                          <span class="qv-exit">exit {job.exit_code}</span>
-                        {/if}
+                        {#if job.exit_code != null && job.exit_code !== 0}<span class="qv-exit">exit {job.exit_code}</span>{/if}
                       </div>
+                      <div class="qv-job-chips">
+                        {#if job.finished_at}<span class="qv-chip" title={job.finished_at}><b>Finished</b> {ago(job.finished_at)} ago</span>{/if}
+                        {#if t.run != null}<span class="qv-chip"><b>Ran</b> {fmtDur(t.run)}</span>{/if}
+                        {#if t.queue != null && t.queue > 0}<span class="qv-chip"><b>Queued</b> {fmtDur(t.queue)}</span>{/if}
+                        {#if t.paused > 0}<span class="qv-chip" title="Time the job was paused; not counted in Ran."><b>Paused</b> {fmtDur(t.paused)}</span>{/if}
+                        {#if t.total != null}<span class="qv-chip"><b>Total</b> {fmtDur(t.total)}</span>{/if}
+                      </div>
+                      {#if job.state === 'lost'}
+                        <small class="qv-job-note">Its process disappeared without a result (the VM restarted or it was killed).</small>
+                      {:else if job.state === 'canceled'}
+                        <small class="qv-job-note">Stopped by request{#if t.run != null} after {fmtDur(t.run)} of running{/if}.</small>
+                      {/if}
                       <small class="qv-job-meta">
                         <code>{job.job_id}</code>
-                        {#if job.queued_at} · Queued {job.queued_at}{/if}
                         {#if job.started_at} · Started {job.started_at}{/if}
                         {#if job.finished_at} · Finished {job.finished_at}{/if}
                       </small>
-                      {#if isFinished(job)}
-                        {@const t = jobTimes(job)}
-                        {#if t.run != null || t.queue != null}
-                          <div class="qv-job-chips">
-                            {#if t.run != null}<span class="qv-chip"><b>Ran</b> {fmtDur(t.run)}</span>{/if}
-                            {#if t.queue != null && t.queue > 0}<span class="qv-chip"><b>Queued</b> {fmtDur(t.queue)}</span>{/if}
-                            {#if t.total != null}<span class="qv-chip"><b>Total</b> {fmtDur(t.total)}</span>{/if}
-                          </div>
-                        {/if}
-                      {/if}
-                      {#if job.remote_dir}
-                        <small class="qv-job-dir" title={job.remote_dir}>{job.remote_dir}</small>
-                      {/if}
+                      {#if job.remote_dir}<small class="qv-job-dir" title={job.remote_dir}>{job.remote_dir}</small>{/if}
                     </div>
                     <div class="qv-job-actions">
-                      {#if job.state === 'queued'}
-                        <Button
-                          variant="primary"
-                          size="sm"
-                          disabled={startingJobId === job.job_id || cancelingJobId === job.job_id}
-                          title="Run this job now, in parallel with the fits already running, ignoring the queue order and the CPU/memory limit. The VM may slow down or run out of memory."
-                          on:click={() => startJobNow(job.job_id)}
-                        >
-                          <Icon name="play" size={14} />
-                          {startingJobId === job.job_id ? 'Starting…' : 'Start now'}
-                        </Button>
-                      {/if}
-                      {#if isFinished(job)}
-                        <Button variant="ghost" size="sm" on:click={() => toggleDetail(job)}>
-                          <Icon name={detailOpen[job.job_id] ? 'caret-down' : 'caret-right'} size={14} />
-                          Details
-                        </Button>
-                      {/if}
-                      {#if job.state === 'queued' || job.state === 'running'}
-                        <Button
-                          variant="danger"
-                          size="sm"
-                          disabled={cancelingJobId === job.job_id || startingJobId === job.job_id}
-                          on:click={() => cancelJob(job.job_id)}
-                        >
-                          <Icon name="prohibit" size={14} />
-                          {cancelingJobId === job.job_id ? 'Canceling…' : 'Cancel'}
-                        </Button>
-                      {/if}
+                      <Button variant="ghost" size="sm" on:click={() => toggleDetail(job)}>
+                        <Icon name={detailOpen[job.job_id] ? 'caret-down' : 'caret-right'} size={14} />
+                        {job.state === 'succeeded' ? 'Phases' : 'Why & phases'}
+                      </Button>
                     </div>
                     {#if isFinished(job) && detailOpen[job.job_id]}
                       {@const d = details[job.job_id]}
@@ -2417,6 +2747,34 @@
   .qv-phase-time small { margin-left: 6px; font-weight: 400; color: var(--text-muted); }
   .qv-phase-mem { color: var(--text-muted); font-size: 11.5px; white-space: nowrap; }
   .qv-job-error { display: grid; gap: 2px; font-size: 12.5px; padding: 8px 10px; border-radius: var(--ctrl-radius); border: 1px solid var(--border-subtle); }
+
+  .qv-sub-head { margin: 14px 0 6px; font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--text-muted); }
+  .qv-sub-head small { margin-left: 8px; font-weight: 400; text-transform: none; letter-spacing: 0; }
+  .qv-link { background: none; border: none; padding: 0; color: var(--accent-solid); cursor: pointer; font: inherit; text-decoration: underline; }
+  .qv-qcard { position: relative; display: flex; align-items: center; gap: 12px; }
+  .qv-qcard.waiting { padding-left: 4px; }
+  .qv-qcard.waiting[draggable='true'] { cursor: grab; }
+  .qv-qcard.dragging { opacity: 0.45; }
+  .qv-qcard.drop-before::before, .qv-qcard.drop-after::after { content: ''; position: absolute; left: 0; right: 0; height: 3px; border-radius: 2px; background: var(--accent-solid); }
+  .qv-qcard.drop-before::before { top: -2px; }
+  .qv-qcard.drop-after::after { bottom: -2px; }
+  .qv-qcard.is-paused .qv-job-main { opacity: 0.8; }
+  .qv-qcard .qv-job-main { flex: 1 1 280px; }
+  .qv-qcard .qv-job-actions { margin-left: auto; }
+  .qv-grip { width: 12px; height: 22px; flex: none; opacity: 0.55; background-image: radial-gradient(circle, currentColor 1.4px, transparent 1.6px); background-size: 6px 7px; color: var(--text-muted); }
+  .qv-grip.off { visibility: hidden; }
+  .qv-pos { flex: none; width: 26px; height: 26px; border-radius: 999px; display: grid; place-items: center; font-size: 12.5px; font-weight: 700; background: var(--bg-subtle); color: var(--text); font-variant-numeric: tabular-nums; }
+  .qv-move { display: inline-flex; gap: 2px; }
+  .qv-move-btn { display: grid; place-items: center; width: 26px; height: 26px; border: 1px solid var(--border-subtle); border-radius: var(--ctrl-radius); background: var(--bg); color: var(--text); cursor: pointer; }
+  .qv-move-btn.up :global(svg) { transform: rotate(180deg); }
+  .qv-move-btn:disabled { opacity: 0.35; cursor: default; }
+  .qv-job-note { font-size: 12px; color: var(--text-secondary); }
+  .qv-filter { display: flex; gap: 6px; flex-wrap: wrap; margin: 4px 0 12px; }
+  .qv-filter button { border: 1px solid var(--border-subtle); background: var(--bg); color: var(--text); border-radius: 999px; padding: 3px 11px; font-size: 12px; cursor: pointer; }
+  .qv-filter button.on { background: var(--accent-solid); border-color: var(--accent-solid); color: var(--on-accent, #fff); }
+  .qv-filter button small { opacity: 0.7; margin-left: 2px; }
+  .qv-notify-wrap { margin-top: 18px; }
+  .qv-notify-wrap > summary { cursor: pointer; font-size: 12.5px; font-weight: 600; color: var(--text-secondary); }
   .qv-job-main { display: grid; gap: 3px; min-width: 0; }
   .qv-job-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; }
   .qv-exit { font-size: 11.5px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
