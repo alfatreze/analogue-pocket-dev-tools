@@ -256,30 +256,45 @@
     void saveQueueOrder(ids);
   }
 
-  function onQueueDragStart(e: DragEvent, id: string) {
-    dragId = id;
-    dropIndex = -1;
-    if (e.dataTransfer) {
-      e.dataTransfer.effectAllowed = 'move';
-      e.dataTransfer.setData('text/plain', id);
+  // Pointer-based dragging (not HTML5 drag and drop, which the desktop webviews intercept for file drops).
+  let pendingId = '';
+  let dragStartY = 0;
+  function onQueuePointerDown(e: PointerEvent, id: string) {
+    if (e.button !== 0 || waitingJobs.length < 2 || reordering) return;
+    if ((e.target as HTMLElement).closest('button, a, input, select, summary, code')) return;
+    pendingId = id;
+    dragStartY = e.clientY;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  }
+  function onQueuePointerMove(e: PointerEvent) {
+    if (!pendingId) return;
+    if (!dragId) {
+      if (Math.abs(e.clientY - dragStartY) < 5) return;
+      dragId = pendingId;
     }
+    const items = Array.from(((e.currentTarget as HTMLElement).parentElement as HTMLElement).children) as HTMLElement[];
+    let at = items.length;
+    for (let i = 0; i < items.length; i++) {
+      const r = items[i].getBoundingClientRect();
+      if (e.clientY < r.top + r.height / 2) {
+        at = i;
+        break;
+      }
+    }
+    dropIndex = at;
   }
-  function onQueueDragOver(e: DragEvent, idx: number) {
-    if (!dragId) return;
-    e.preventDefault();
-    const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    dropIndex = e.clientY > r.top + r.height / 2 ? idx + 1 : idx;
-  }
-  function onQueueDragEnd() {
-    dragId = '';
-    dropIndex = -1;
-  }
-  function onQueueDrop(e: DragEvent) {
-    e.preventDefault();
+  function endQueueDrag(e: PointerEvent, commit: boolean) {
     const id = dragId;
     const at = dropIndex;
-    onQueueDragEnd();
-    if (!id || at < 0) return;
+    pendingId = '';
+    dragId = '';
+    dropIndex = -1;
+    try {
+      (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+    } catch {
+      /* capture already released */
+    }
+    if (!commit || !id || at < 0) return;
     const ids = waitingJobs.map((j) => j.job_id);
     const from = ids.indexOf(id);
     if (from < 0) return;
@@ -1736,7 +1751,7 @@
 
             {#if waitingJobs.length}
               <h3 class="qv-sub-head">Waiting <small>first in the list starts first</small></h3>
-              <ul class="qv-jobs qv-queue-list" aria-label="Waiting jobs, in start order" on:dragover|preventDefault on:drop={onQueueDrop}>
+              <ul class="qv-jobs qv-queue-list" class:sorting={!!dragId} aria-label="Waiting jobs, in start order">
                 {#each waitingJobs as job, idx (job.job_id)}
                   {@const jag = agentBadgeInfo(job.agent, 'apdt', 'vm')}
                   {@const place = waitingJobs.slice(0, idx).filter((j) => !j.paused).length}
@@ -1747,10 +1762,11 @@
                     class:dragging={dragId === job.job_id}
                     class:drop-before={dragId && dropIndex === idx}
                     class:drop-after={dragId && dropIndex === waitingJobs.length && idx === waitingJobs.length - 1}
-                    draggable={waitingJobs.length > 1 && !reordering}
-                    on:dragstart={(e) => onQueueDragStart(e, job.job_id)}
-                    on:dragover={(e) => onQueueDragOver(e, idx)}
-                    on:dragend={onQueueDragEnd}
+                    class:sortable={waitingJobs.length > 1}
+                    on:pointerdown={(e) => onQueuePointerDown(e, job.job_id)}
+                    on:pointermove={onQueuePointerMove}
+                    on:pointerup={(e) => endQueueDrag(e, true)}
+                    on:pointercancel={(e) => endQueueDrag(e, false)}
                   >
                     <span class="qv-grip" class:off={waitingJobs.length < 2} title={waitingJobs.length > 1 ? 'Drag to change the start order' : ''} aria-hidden="true"></span>
                     <span class="qv-pos" title={job.paused ? 'Held out of the line' : `Number ${place + 1} in line`}>{job.paused ? '–' : place + 1}</span>
@@ -2753,7 +2769,9 @@
   .qv-link { background: none; border: none; padding: 0; color: var(--accent-solid); cursor: pointer; font: inherit; text-decoration: underline; }
   .qv-qcard { position: relative; display: flex; align-items: center; gap: 12px; }
   .qv-qcard.waiting { padding-left: 4px; }
-  .qv-qcard.waiting[draggable='true'] { cursor: grab; }
+  .qv-qcard.waiting.sortable { cursor: grab; touch-action: pan-y; }
+  .qv-queue-list.sorting { user-select: none; cursor: grabbing; }
+  .qv-queue-list.sorting .qv-qcard { cursor: grabbing; }
   .qv-qcard.dragging { opacity: 0.45; }
   .qv-qcard.drop-before::before, .qv-qcard.drop-after::after { content: ''; position: absolute; left: 0; right: 0; height: 3px; border-radius: 2px; background: var(--accent-solid); }
   .qv-qcard.drop-before::before { top: -2px; }
