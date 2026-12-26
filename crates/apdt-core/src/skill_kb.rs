@@ -288,21 +288,8 @@ pub fn extract_repo_zip(
     }
 
     fs::create_dir_all(dest_root)?;
-    // Remove previous upstream directories while preserving `.apdt-learnings`, `.apdt-sync.json`, `.apdt-staging`.
-    for entry in fs::read_dir(dest_root)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with(".apdt-") {
-            continue;
-        }
-        let p = entry.path();
-        if p.is_dir() {
-            fs::remove_dir_all(&p)?;
-        } else {
-            fs::remove_file(&p)?;
-        }
-    }
+    // Remove the previous upstream files, but not the app's own `.apdt-*` files or the user's local ones.
+    crate::skill_install::clear_upstream_files(dest_root)?;
 
     for (rel, _) in &cleaned_entries {
         let src = staging.join(rel);

@@ -763,7 +763,7 @@
         <div class="sk-switch-row">
           <div>
             <strong>Auto-update from GitHub</strong>
-            <p class="sk-hint">Keep local skill documents and KB entries synced with upstream releases.</p>
+            <p class="sk-hint">Checks at launch and every 6 hours while the app runs. Your own entries, notes and downloaded docs in the skill folders are kept.</p>
           </div>
           <ToggleSwitch
             checked={skillData?.auto_update ?? true}
@@ -788,7 +788,7 @@
                   variant={target.installed ? 'primary' : 'ghost'}
                   size="xs"
                   on:click={() => syncSkillTarget(target.id, target.installed)}
-                  title={target.path}
+                  title={target.installed ? `Installed in ${target.path}. Click to remove it; your own entries come back when you sync it again.` : target.path}
                 >
                   {target.installed ? `${target.name} ✓` : `Sync ${target.name}`}
                 </Button>

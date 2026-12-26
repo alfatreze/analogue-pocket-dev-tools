@@ -52,6 +52,7 @@ pub mod quartus_widget;
 pub mod results;
 pub mod run_notes;
 pub mod screenshots;
+pub mod skill_install;
 pub mod skill_kb;
 pub mod storage;
 pub mod taud;

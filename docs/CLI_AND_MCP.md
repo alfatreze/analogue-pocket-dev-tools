@@ -1,6 +1,6 @@
 # `apdt` CLI & MCP Server Reference
 
-Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.6.3`).
+Complete developer reference for the **`apdt`** command-line interface and the built-in **Model Context Protocol (MCP)** server shipped in both the `apdt` binary and the **Analogue Pocket Dev Tools** desktop application (`v0.6.4`).
 
 > [!TIP]
 > Most `apdt` CLI subcommands accept `--json` for machine-readable output, the desktop app automatically keeps a user-writable `apdt` CLI synced into `PATH` from its bundled sidecar, and the MCP server exposes the exact same underlying `apdt-core` engine over **Streamable HTTP** (`127.0.0.1:41737/mcp`) and **stdio** (`apdt mcp`).
@@ -377,6 +377,8 @@ apdt skill queue-remove <id> --confirm [--json]
 apdt skill submit-pr    <id> --confirm [--json]
 ```
 
+`apdt skill sync` updates the app's own copy of the skill. The skill folders of Claude Code, Codex and Antigravity are updated by the desktop app at its next check (at launch, then every 6 hours while it runs, or **Check for Updates** in **Skill & KB**). Files that exist only in those folders are kept: `local-entries/`, `local/` and `INDEX.local.md` under `references/knowledge-base/`, and `references/docs-snapshot/` and `references/repo-src/`. The folder that was replaced is kept as one previous copy per client in `skills-previous/` in the app's data folder.
+
 ---
 
 ## 2. MCP Architecture, Transports & Security
@@ -628,7 +630,7 @@ All fields optional; omitted fields stay untouched:
 | --- | --- | --- | --- |
 | `pocket_skill_list` | **RO** | *(none)* | `kind` (`all\|skill\|reference\|kb`), `prefix`, `status` (`all\|hardware-validated\|source-verified\|docs-verified\|community-reported\|disputed\|refuted`), `limit` (`1..500`). Lists skill & KB docs. |
 | `pocket_skill_status` | **RO/Net** | *(none)* | `check_upstream` (`boolean`, default `false`). Returns active skill root, commit SHA, KB counts, queued learnings count, and optional GitHub drift status. |
-| `pocket_skill_sync` | **W/Idem/Net** | *(none)* | `force` (`boolean`), `check_only` (`boolean`). Pulls updates from `alfatreze/analogue-pocket-dev-skill` and merges upstream `INDEX.md` rows safely. |
+| `pocket_skill_sync` | **W/Idem/Net** | *(none)* | `force` (`boolean`), `check_only` (`boolean`). Pulls updates from `alfatreze/analogue-pocket-dev-skill` and merges upstream `INDEX.md` rows safely. Local-only files (`local-entries/`, `local/`, `INDEX.local.md`, `docs-snapshot/`, `repo-src/`) are kept. Served by the desktop app, it also updates the installed AI client skill folders. |
 | `pocket_skill_search` | **RO** | `query` | `status`, `limit` (`1..50`). Punctuation-tolerant search (`interact.json`, `KB-079`) ranked with evidence trust-tier weighting (`hardware-validated` > `source-verified` > `docs-verified` > `community-reported`). Returns `{ count, hits }`. |
 | `pocket_skill_read` | **RO** | `target` (or alias `path`) | Reads `SKILL.md`, `INDEX.md`, a KB ID (`KB-079`), or relative path inside the skill root (symlink & traversal confined). |
 | `pocket_skill_learn` | **W** | `kind` (`new_entry` \| `evidence_update`), `evidence` | `target_kb_id`, `title_contains` (**required** when `kind=evidence_update`), `title`, `status`, `confidence` (`low\|medium\|high`), `tags`, `applies_to`, `claim`, `how_to_validate`, `sources`, `local_only` (`boolean`), `project_note`, `private_patterns`. Queues validated draft and enforces public leak-guard (blocks local user paths, tokens/`sk-...`, `.apdt-private-patterns.txt`, `private_patterns`). |

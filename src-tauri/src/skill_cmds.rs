@@ -4,7 +4,7 @@
 
 use super::{config_dir, data_dir, github_cmds, mcp_cmds, read_prefs, write_prefs};
 use apdt_core::{
-    ErrorCode, TauError,
+    ErrorCode, TauError, skill_install,
     skill_kb::{
         self, LearningDraft, LearningKind, SKILL_NAME, SkillGitHubApi, SkillOverview,
         SkillPrOutcome, SkillSearchHit,
@@ -13,10 +13,12 @@ use apdt_core::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    env, fs,
+    env,
     io::Read,
     path::{Path, PathBuf},
+    sync::{Mutex, MutexGuard},
     thread,
+    time::{Duration, SystemTime},
 };
 
 #[derive(Serialize)]
@@ -126,38 +128,36 @@ fn inspect_targets() -> Vec<SkillSyncTarget> {
         .collect()
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<(), TauError> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.starts_with(".apdt-") || name_str.starts_with('.') {
-            continue;
-        }
-        let s = entry.path();
-        let d = dst.join(&name);
-        if s.is_dir() {
-            copy_dir_filtered(&s, &d)?;
-        } else {
-            fs::copy(&s, &d)?;
-        }
-    }
-    Ok(())
+/// Only one thread at a time changes the skill folders: the timed check, the button, MCP and the folder switches can overlap.
+static SYNC_LOCK: Mutex<()> = Mutex::new(());
+
+fn sync_lock() -> MutexGuard<'static, ()> {
+    SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn sync_one_target(src_skill_root: &Path, dst: &Path) -> Result<(), TauError> {
+/// Where the last replaced copy of a client's skill folder is kept.
+fn previous_copy(skill_root: &Path, target_id: &str) -> PathBuf {
+    skill_root
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(skill_root)
+        .join("skills-previous")
+        .join(target_id)
+}
+
+fn sync_one_target(src_skill_root: &Path, id: &str, dst: &Path) -> Result<(), TauError> {
     let _ = skill_kb::ensure_seeded(src_skill_root)?;
-    if dst.exists() {
-        fs::remove_dir_all(dst)?;
-    }
-    copy_dir_filtered(src_skill_root, dst)
+    skill_install::install(src_skill_root, dst, &previous_copy(src_skill_root, id))
 }
 
+/// Brings every installed client folder to the app's version, also when `apdt skill sync` updated the app's copy outside the app.
 fn resync_installed_targets(src_skill_root: &Path) {
-    for (_id, _name, path) in local_skill_targets() {
-        if path.join("SKILL.md").is_file() {
-            let _ = sync_one_target(src_skill_root, &path);
+    for (id, _name, path) in local_skill_targets() {
+        if path.join("SKILL.md").is_file()
+            && !skill_install::is_current(src_skill_root, &path)
+            && let Err(e) = sync_one_target(src_skill_root, id, &path)
+        {
+            eprintln!("skill folder {} not updated: {}", path.display(), e.message);
         }
     }
 }
@@ -236,9 +236,10 @@ pub(crate) fn sync_skill_from_dir(
     force: bool,
     check_only: bool,
 ) -> Result<Value, TauError> {
+    let _guard = sync_lock();
     let api = TauriSkillGitHub { token };
     let outcome = skill_kb::sync_from_github(root, &api, force, check_only)?;
-    if outcome.updated {
+    if !check_only {
         resync_installed_targets(root);
     }
     serde_json::to_value(outcome).map_err(|e| err(ErrorCode::Json, e.to_string()))
@@ -249,11 +250,10 @@ fn check_and_pull_github(
     token: Option<&str>,
     force: bool,
 ) -> Result<(bool, String, String), TauError> {
+    let _guard = sync_lock();
     let api = TauriSkillGitHub { token };
     let outcome = skill_kb::sync_from_github(root, &api, force, false)?;
-    if outcome.updated {
-        resync_installed_targets(root);
-    }
+    resync_installed_targets(root);
     Ok((
         outcome.updated,
         outcome.upstream_commit_sha,
@@ -261,16 +261,37 @@ fn check_and_pull_github(
     ))
 }
 
+const AUTO_UPDATE_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// Short against the interval and compared with the wall clock, so a check that fell due while the computer slept is made soon after.
+const AUTO_UPDATE_TICK: Duration = Duration::from_secs(10 * 60);
+
+/// Due at launch, after the interval, and when the clock was set back.
+fn check_due(last: Option<SystemTime>, now: SystemTime) -> bool {
+    last.is_none_or(|t| {
+        now.duration_since(t)
+            .map_or(true, |d| d >= AUTO_UPDATE_EVERY)
+    })
+}
+
+/// Checks GitHub at launch and then every few hours while the app runs.
 pub(crate) fn seed_and_maybe_autoupdate(app: tauri::AppHandle) {
     let root = skill_dir(&app);
-    let auto_update = read_prefs(&app)
-        .map(|p| p.skill_auto_update)
-        .unwrap_or(true);
     thread::spawn(move || {
         let _ = skill_kb::ensure_seeded(&root);
-        if auto_update {
-            let tok = github_cmds::resolve_token(&app);
-            let _ = check_and_pull_github(&root, tok.as_deref(), false);
+        let mut last: Option<SystemTime> = None;
+        loop {
+            // Read every time, so the switch works without a restart.
+            let enabled = read_prefs(&app)
+                .map(|p| p.skill_auto_update)
+                .unwrap_or(true);
+            if enabled && check_due(last, SystemTime::now()) {
+                last = Some(SystemTime::now());
+                let tok = github_cmds::resolve_token(&app);
+                if let Err(e) = check_and_pull_github(&root, tok.as_deref(), false) {
+                    eprintln!("skill update check failed: {}", e.message);
+                }
+            }
+            thread::sleep(AUTO_UPDATE_TICK);
         }
     });
 }
@@ -333,19 +354,18 @@ pub fn skill_sync_target(
     remove: bool,
 ) -> Result<Vec<SkillSyncTarget>, TauError> {
     let targets = local_skill_targets();
-    let Some((_id, _name, dst)) = targets.into_iter().find(|(id, _, _)| *id == target_id) else {
+    let _guard = sync_lock();
+    let Some((id, _name, dst)) = targets.into_iter().find(|(id, _, _)| *id == target_id) else {
         return Err(err(
             ErrorCode::InvalidPathReference,
             format!("Unknown local AI skill target '{target_id}'"),
         ));
     };
+    let root = skill_dir(&app);
     if remove {
-        if dst.exists() {
-            fs::remove_dir_all(&dst)?;
-        }
+        skill_install::uninstall(&dst, &previous_copy(&root, id))?;
     } else {
-        let root = skill_dir(&app);
-        sync_one_target(&root, &dst)?;
+        sync_one_target(&root, id, &dst)?;
     }
     Ok(inspect_targets())
 }
@@ -427,4 +447,26 @@ pub fn skill_learning_submit_pr(
     })?;
     let root = skill_dir(&app);
     submit_skill_pr_from_dir(&root, &token, &id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_skill_is_checked_at_launch_and_every_few_hours() {
+        let now = SystemTime::now();
+        assert!(check_due(None, now));
+        assert!(!check_due(Some(now), now + Duration::from_secs(3600)));
+        assert!(check_due(Some(now), now + AUTO_UPDATE_EVERY));
+        assert!(check_due(Some(now + Duration::from_secs(60)), now));
+    }
+
+    #[test]
+    fn the_previous_copy_is_outside_every_skills_folder() {
+        assert_eq!(
+            previous_copy(Path::new("/data/skills/analogue-pocket-dev"), "codex"),
+            Path::new("/data/skills-previous/codex")
+        );
+    }
 }
