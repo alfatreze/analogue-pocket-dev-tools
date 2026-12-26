@@ -3999,49 +3999,6 @@ fn extract_project_and_revision(commands: &[&str]) -> (Option<String>, Option<St
     (project, revision)
 }
 
-#[cfg(test)]
-mod project_parse_tests {
-    use super::extract_project_and_revision;
-
-    #[test]
-    fn a_wrapper_shell_line_does_not_leak_into_project_or_revision() {
-        let cmds = [
-            "bash -c cd /tmp/x/src/fpga && quartus_map -c ap_core_jtag ap_core > map.log 2>&1",
-            "/opt/q/bin/quartus_map -c ap_core_jtag ap_core",
-        ];
-        let (p, r) = extract_project_and_revision(&cmds);
-        assert_eq!(p.as_deref(), Some("ap_core"));
-        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
-    }
-
-    #[test]
-    fn the_outer_line_alone_gives_the_tool_arguments_not_bash_ones() {
-        let cmds = ["bash -c cd /tmp/d && quartus_map -c ap_core_jtag ap_core 2>&1"];
-        let (p, r) = extract_project_and_revision(&cmds);
-        assert_eq!(p.as_deref(), Some("ap_core"));
-        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
-    }
-
-    #[test]
-    fn ssh_wrapped_quoted_chains_and_qpf_arguments_still_parse() {
-        let cmds = [
-            "ssh host cd '/tmp/s' && '/q/bin/quartus_sh' -t apf/build_id_gen.tcl && /q/bin/quartus_map --read_settings_files=on -c ap_core_jtag ap_core && '/q/bin/quartus_sta' -t ../x.tcl > o.log 2>&1",
-            "quartus_sh --flow compile src/fpga/ap_core.qpf",
-        ];
-        let (p, r) = extract_project_and_revision(&cmds);
-        assert_eq!(p.as_deref(), Some("ap_core"));
-        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
-        let (p, r) =
-            extract_project_and_revision(&["quartus_sh --flow compile src/fpga/ap_core.qpf"]);
-        assert_eq!(p.as_deref(), Some("ap_core.qpf"));
-        assert_eq!(r, None);
-        assert_eq!(
-            extract_project_and_revision(&["bash -c sleep 5"]),
-            (None, None)
-        );
-    }
-}
-
 struct ParsedTelemetryBlock {
     is_apdt_job: bool,
     job_id: Option<String>,
@@ -6170,4 +6127,47 @@ fn build_pull_manifest(
         "apdt_commit": APDT_COMMIT,
         "files": files,
     })
+}
+
+#[cfg(test)]
+mod project_parse_tests {
+    use super::extract_project_and_revision;
+
+    #[test]
+    fn a_wrapper_shell_line_does_not_leak_into_project_or_revision() {
+        let cmds = [
+            "bash -c cd /tmp/x/src/fpga && quartus_map -c ap_core_jtag ap_core > map.log 2>&1",
+            "/opt/q/bin/quartus_map -c ap_core_jtag ap_core",
+        ];
+        let (p, r) = extract_project_and_revision(&cmds);
+        assert_eq!(p.as_deref(), Some("ap_core"));
+        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
+    }
+
+    #[test]
+    fn the_outer_line_alone_gives_the_tool_arguments_not_bash_ones() {
+        let cmds = ["bash -c cd /tmp/d && quartus_map -c ap_core_jtag ap_core 2>&1"];
+        let (p, r) = extract_project_and_revision(&cmds);
+        assert_eq!(p.as_deref(), Some("ap_core"));
+        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
+    }
+
+    #[test]
+    fn ssh_wrapped_quoted_chains_and_qpf_arguments_still_parse() {
+        let cmds = [
+            "ssh host cd '/tmp/s' && '/q/bin/quartus_sh' -t apf/build_id_gen.tcl && /q/bin/quartus_map --read_settings_files=on -c ap_core_jtag ap_core && '/q/bin/quartus_sta' -t ../x.tcl > o.log 2>&1",
+            "quartus_sh --flow compile src/fpga/ap_core.qpf",
+        ];
+        let (p, r) = extract_project_and_revision(&cmds);
+        assert_eq!(p.as_deref(), Some("ap_core"));
+        assert_eq!(r.as_deref(), Some("ap_core_jtag"));
+        let (p, r) =
+            extract_project_and_revision(&["quartus_sh --flow compile src/fpga/ap_core.qpf"]);
+        assert_eq!(p.as_deref(), Some("ap_core.qpf"));
+        assert_eq!(r, None);
+        assert_eq!(
+            extract_project_and_revision(&["bash -c sleep 5"]),
+            (None, None)
+        );
+    }
 }

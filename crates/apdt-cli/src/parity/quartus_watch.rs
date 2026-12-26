@@ -350,7 +350,7 @@ fn finish_watch(
                     WatchEnd::Matched(e) => Some(e.as_ref()),
                     _ => None,
                 };
-                let reason = matched.map_or_else(&states, |e| e.kind.clone());
+                let reason = matched.map_or_else(states, |e| e.kind.clone());
                 if json_out {
                     let mut obj = match matched {
                         Some(e) => e.to_json(),

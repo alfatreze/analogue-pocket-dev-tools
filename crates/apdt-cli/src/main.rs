@@ -369,7 +369,7 @@ fn run_report_code(args: &[String], json: bool) -> Result<(), String> {
         r.filter_rows(g);
     }
     let table = if rows && !json {
-        decoded.taud_report.as_mut().map(&finish)
+        decoded.taud_report.as_mut().map(finish)
     } else {
         None
     };
